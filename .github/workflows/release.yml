@@ -1,8 +1,6 @@
 name: Release & Distribution
 
 on:
-  release:
-    types: [published]
   push:
     tags:
       - 'v*.*.*'
@@ -13,10 +11,14 @@ on:
         required: true
         default: 'latest'
       dry_run:
-        description: 'Dry run (validate build and package without publishing to npm)'
+        description: 'Dry run (validate build and package without publishing to npm or GHCR)'
         type: boolean
         required: false
         default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -86,27 +88,47 @@ jobs:
       - name: Generate release tarball
         id: pack
         run: |
-          TARBALL=$(npm pack)
+          TARBALL=$(npm pack | tail -n 1)
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
 
       - name: Upload Tarball to GitHub Release Assets
-        if: github.event_name == 'release'
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          gh release upload ${{ github.event.release.tag_name }} ${{ steps.pack.outputs.tarball }} --clobber
+          TAG_NAME="${{ github.ref_name }}"
+          echo "Attaching release tarball ${{ steps.pack.outputs.tarball }} to tag $TAG_NAME"
+          gh release upload "$TAG_NAME" "${{ steps.pack.outputs.tarball }}" --clobber 2>/dev/null || \
+          gh release create "$TAG_NAME" "${{ steps.pack.outputs.tarball }}" --generate-notes --title "$TAG_NAME" || true
         env:
           GH_TOKEN: ${{ github.token }}
 
       - name: Publish to NPM (Real Run)
         if: ${{ !inputs.dry_run }}
         run: |
-          npm publish --provenance --access public --tag ${{ inputs.tag || 'latest' }}
+          if [ -z "${{ secrets.NPM_TOKEN }}" ]; then
+            echo "::error::NPM_TOKEN secret is not configured in repository secrets. Cannot publish to npm registry. Please add NPM_TOKEN in repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          # Determine whether to use cryptographic provenance attestation (--provenance)
+          # Note: npm registry requires public repository visibility for provenance attestations.
+          # If the repository is currently private, we publish without --provenance.
+          IS_PRIVATE="${{ github.event.repository.private }}"
+          EXTRA_ARGS=""
+          if [ "$IS_PRIVATE" != "true" ]; then
+            echo "Public repository detected: publishing with verifiable npm provenance attestation (--provenance)"
+            EXTRA_ARGS="--provenance"
+          else
+            echo "Private repository detected: publishing without --provenance (npm registry requires public source repo for provenance attestations)"
+          fi
+
+          npm publish $EXTRA_ARGS --access public --tag ${{ inputs.tag || 'latest' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Dry Run Notice
         if: ${{ inputs.dry_run }}
         run: |
-          echo "Dry run enabled: Verified tarball generation without pushing to registry."
+          echo "Dry run enabled: Tarball generated and validated without publishing to registry."
 
   publish-docker:
     name: Build & Push Docker Image to GHCR
@@ -116,6 +138,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute Lowercase Image Name
+        id: image_slug
+        run: |
+          # Docker tags strictly require lowercase repository paths
+          IMAGE_NAME=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -131,12 +160,12 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image_slug.outputs.image_name }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=branch
-            type=raw,value=latest,enable=${{ github.event_name == 'release' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v5

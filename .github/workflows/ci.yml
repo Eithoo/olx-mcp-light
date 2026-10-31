@@ -51,3 +51,8 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t olx-mcp-light:test .
+
+      - name: Smoke test Docker MCP stdio handshake
+        run: |
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke-client","version":"1.0.0"}}}' | docker run -i --rm olx-mcp-light:test | grep '"protocolVersion":"2024-11-05"'
+

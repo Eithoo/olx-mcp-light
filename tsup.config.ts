@@ -55,6 +55,14 @@ export default defineConfig({
   banner: {
     js: '#!/usr/bin/env node',
   },
+  onSuccess: async () => {
+    try {
+      const fs = await import('node:fs');
+      fs.chmodSync('dist/index.js', 0o755);
+    } catch {
+      // Ignored on non-POSIX platforms (e.g., Windows)
+    }
+  },
   plugins: [
     {
       name: 'modernize-es2022-declarations',

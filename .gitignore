@@ -4,5 +4,6 @@ coverage/
 .env
 .env.*
 *.log
+*.tgz
 .DS_Store
 Thumbs.db
