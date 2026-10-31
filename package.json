@@ -1,0 +1,64 @@
+{
+  "name": "olx-mcp-light",
+  "version": "1.0.0",
+  "description": "Ultra-lightweight, zero-browser Model Context Protocol (MCP) server for OLX marketplaces using HTTP/2 TLS fingerprint impersonation",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "olx-mcp-light": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "INSTALL.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "prepare": "npm run build",
+    "dev": "tsup --watch",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "demo:scanner": "node examples/deal-scanner.mjs --once"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Eithoo/olx-mcp-light.git"
+  },
+  "homepage": "https://github.com/Eithoo/olx-mcp-light#readme",
+  "bugs": {
+    "url": "https://github.com/Eithoo/olx-mcp-light/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mcp-server",
+    "olx",
+    "olx-pl",
+    "marketplace",
+    "got-scraping",
+    "lightweight"
+  ],
+  "author": "Dawid",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.10.2",
+    "got-scraping": "^4.1.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "tsup": "^8.4.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

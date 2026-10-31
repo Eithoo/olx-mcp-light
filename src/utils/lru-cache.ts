@@ -1,0 +1,103 @@
+/**
+ * @fileoverview Lightweight, zero-dependency Least Recently Used (LRU) cache with optional TTL.
+ *
+ * Designed for 24/7 homelab daemon stability so in-memory caches (location slugs,
+ * category IDs, breadcrumbs, and URL-to-offer-ID mappings) remain strictly bounded
+ * in heap memory regardless of uptime.
+ */
+
+interface CacheEntry<V> {
+  readonly value: V;
+  readonly expiresAt: number | null;
+}
+
+/**
+ * Bounded LRU cache backed by ES2022 `Map` insertion-order guarantees.
+ */
+export class LruCache<K, V> {
+  private readonly maxEntries: number;
+  private readonly defaultTtlMs: number | null;
+  private readonly store = new Map<K, CacheEntry<V>>();
+
+  /**
+   * Creates a bounded LRU cache.
+   *
+   * @param maxEntries - Maximum number of entries retained before evicting the least recently used key.
+   * @param defaultTtlMs - Optional time-to-live in milliseconds for cached entries.
+   */
+  constructor(maxEntries = 500, defaultTtlMs: number | null = null) {
+    if (maxEntries < 1) {
+      throw new RangeError('LruCache maxEntries must be at least 1.');
+    }
+    this.maxEntries = maxEntries;
+    this.defaultTtlMs = defaultTtlMs;
+  }
+
+  /**
+   * Retrieves a value by key and promotes it to most-recently-used position.
+   * Returns `undefined` if the key is absent or expired.
+   */
+  public get(key: K): V | undefined {
+    const entry = this.store.get(key);
+    if (!entry) {
+      return undefined;
+    }
+
+    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return undefined;
+    }
+
+    // Re-insert to refresh insertion order (most recently used at the end)
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.value;
+  }
+
+  /**
+   * Inserts or updates a key-value pair, evicting the oldest entry if capacity is exceeded.
+   */
+  public set(key: K, value: V, customTtlMs?: number): void {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+
+    const effectiveTtl = customTtlMs ?? this.defaultTtlMs;
+    const expiresAt = effectiveTtl !== null && effectiveTtl > 0 ? Date.now() + effectiveTtl : null;
+    this.store.set(key, { value, expiresAt });
+  }
+
+  /**
+   * Checks whether a non-expired entry exists for `key` without mutating recency order.
+   */
+  public has(key: K): boolean {
+    const entry = this.store.get(key);
+    if (!entry) {
+      return false;
+    }
+    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Removes all entries from the cache.
+   */
+  public clear(): void {
+    this.store.clear();
+  }
+
+  /**
+   * Current number of entries in the cache.
+   */
+  public get size(): number {
+    return this.store.size;
+  }
+}

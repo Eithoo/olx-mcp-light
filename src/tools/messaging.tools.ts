@@ -1,0 +1,93 @@
+/**
+ * @fileoverview MCP tool registrations for authenticated OLX Direct Messaging & Chat.
+ *
+ * Exposes:
+ * - `list_messages`
+ * - `read_thread`
+ * - `send_message`
+ */
+
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { DEFAULT_DOMAIN, SUPPORTED_DOMAINS } from '../config/domains.js';
+import type { MessagingService } from '../features/messaging.js';
+import { executeToolHandler } from './response.js';
+
+/**
+ * Registers the 3 buyer/seller direct messaging tools on the MCP server instance.
+ */
+export function registerMessagingTools(
+  server: McpServer,
+  messagingService: MessagingService
+): void {
+  server.tool(
+    'list_messages',
+    'List direct message conversation threads and unread counts for the authenticated OLX user.',
+    {
+      domain: z
+        .enum(SUPPORTED_DOMAINS)
+        .default(DEFAULT_DOMAIN)
+        .describe('OLX marketplace domain (default: olx.pl)'),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .default(20)
+        .describe('Maximum number of threads to return (default: 20)'),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .default(0)
+        .describe('Pagination offset (default: 0)'),
+    },
+    async ({ domain, limit, offset }) =>
+      executeToolHandler(() => messagingService.listThreads(domain, limit, offset))
+  );
+
+  server.tool(
+    'read_thread',
+    'Read chronological messages within a specific OLX chat conversation thread.',
+    {
+      thread_id: z
+        .string()
+        .min(1)
+        .describe('Conversation thread ID (obtained from list_messages)'),
+      domain: z
+        .enum(SUPPORTED_DOMAINS)
+        .default(DEFAULT_DOMAIN)
+        .describe('OLX marketplace domain (default: olx.pl)'),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .default(50)
+        .describe('Maximum number of messages to fetch (default: 50)'),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .default(0)
+        .describe('Pagination offset (default: 0)'),
+    },
+    async ({ thread_id, domain, limit, offset }) =>
+      executeToolHandler(() => messagingService.readThread(thread_id, domain, limit, offset))
+  );
+
+  server.tool(
+    'send_message',
+    'Send a direct message in an existing OLX conversation thread.',
+    {
+      thread_id: z.string().min(1).describe('Conversation thread ID'),
+      text: z.string().min(1).max(4000).describe('Message text to send'),
+      domain: z
+        .enum(SUPPORTED_DOMAINS)
+        .default(DEFAULT_DOMAIN)
+        .describe('OLX marketplace domain (default: olx.pl)'),
+    },
+    async ({ thread_id, text, domain }) =>
+      executeToolHandler(() => messagingService.sendMessage(thread_id, text, domain))
+  );
+}

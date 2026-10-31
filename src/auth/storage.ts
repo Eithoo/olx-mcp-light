@@ -1,0 +1,269 @@
+/**
+ * @fileoverview Atomic persistent storage for OLX OAuth 2.0 tokens and pending PKCE sessions.
+ *
+ * Credentials are stored in `~/.olx/auth.json` (or `process.env.OLX_AUTH_PATH`) with
+ * restrictive directory (`0o700`) and file (`0o600`) permissions. Writes are performed
+ * atomically via a temporary sibling file followed by `fs.rename` to prevent partial
+ * writes or corruption.
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DEFAULT_DOMAIN, type OlxDomain } from '../config/domains.js';
+
+/**
+ * OAuth 2.0 token set persisted for a specific OLX marketplace domain.
+ */
+export interface StoredTokenSet {
+  domain: OlxDomain;
+  accessToken: string;
+  refreshToken?: string;
+  tokenType: string;
+  /** Epoch timestamp in milliseconds when `accessToken` expires. */
+  expiresAt: number;
+  /** Epoch timestamp in milliseconds when the token set was acquired. */
+  obtainedAt: number;
+  scope?: string;
+}
+
+/**
+ * Ephemeral PKCE state persisted between `login_start` and `login_complete`.
+ */
+export interface PendingPkceSession {
+  domain: OlxDomain;
+  codeVerifier: string;
+  state: string;
+  redirectUri: string;
+  /** Epoch timestamp in milliseconds when `login_start` was invoked. */
+  createdAt: number;
+}
+
+/**
+ * On-disk JSON schema for `~/.olx/auth.json`.
+ * Includes top-level `access_token`, `refresh_token`, and `expires_at` mirrors for
+ * the active domain to maintain backwards compatibility with external scripts.
+ */
+export interface AuthStoreData {
+  version: 1;
+  activeDomain?: OlxDomain;
+  access_token?: string;
+  refresh_token?: string;
+  expires_at?: number;
+  tokens: Partial<Record<OlxDomain, StoredTokenSet>>;
+  pendingPkce: Partial<Record<OlxDomain, PendingPkceSession>>;
+}
+
+/**
+ * Manages reading, writing, and clearing OLX OAuth credentials on disk.
+ */
+export class AuthStorage {
+  private readonly filePath: string;
+  /** Sequential async lock preventing concurrent read-modify-write lost updates. */
+  private mutationLock: Promise<unknown> = Promise.resolve();
+
+  /**
+   * @param customFilePath - Optional override path for the auth JSON file.
+   *                         Defaults to `process.env.OLX_AUTH_PATH` or `~/.olx/auth.json`.
+   */
+  constructor(customFilePath?: string) {
+    this.filePath =
+      customFilePath ??
+      process.env.OLX_AUTH_PATH ??
+      path.join(os.homedir(), '.olx', 'auth.json');
+  }
+
+  /**
+   * Returns the resolved filesystem path of the credential store.
+   */
+  public getFilePath(): string {
+    return this.filePath;
+  }
+
+  /**
+   * Loads the credential store from disk, returning an empty initialized store if the file
+   * does not exist, is empty, or contains corrupted JSON.
+   */
+  public async load(): Promise<AuthStoreData> {
+    try {
+      const raw = await fs.readFile(this.filePath, 'utf-8');
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return {
+          version: 1,
+          tokens: {},
+          pendingPkce: {},
+        };
+      }
+
+      const parsed = JSON.parse(trimmed) as Partial<AuthStoreData> & {
+        domain?: OlxDomain;
+        token_type?: string;
+      };
+
+      const data: AuthStoreData = {
+        version: 1,
+        activeDomain: parsed.activeDomain ?? parsed.domain ?? DEFAULT_DOMAIN,
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token,
+        expires_at: parsed.expires_at,
+        tokens: parsed.tokens ? { ...parsed.tokens } : {},
+        pendingPkce: parsed.pendingPkce ? { ...parsed.pendingPkce } : {},
+      };
+
+      // Backwards compatibility when ~/.olx/auth.json contains only flat top-level fields
+      const fallbackDomain = data.activeDomain ?? DEFAULT_DOMAIN;
+      if (parsed.access_token && !data.tokens[fallbackDomain]) {
+        data.tokens[fallbackDomain] = {
+          domain: fallbackDomain,
+          accessToken: parsed.access_token,
+          refreshToken: parsed.refresh_token,
+          tokenType: parsed.token_type ?? 'Bearer',
+          expiresAt: parsed.expires_at ?? Date.now() + 3600_000,
+          obtainedAt: Date.now(),
+        };
+      }
+
+      return data;
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code === 'ENOENT' ||
+        error instanceof SyntaxError
+      ) {
+        return {
+          version: 1,
+          tokens: {},
+          pendingPkce: {},
+        };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Atomically persists the credential store to disk with `0o600` file permissions.
+   */
+  public async save(data: AuthStoreData): Promise<void> {
+    const dir = path.dirname(this.filePath);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+
+    const activeDomain = data.activeDomain ?? DEFAULT_DOMAIN;
+    const activeToken = data.tokens[activeDomain];
+
+    const payload: AuthStoreData = {
+      ...data,
+      version: 1,
+      activeDomain,
+      access_token: activeToken?.accessToken,
+      refresh_token: activeToken?.refreshToken,
+      expires_at: activeToken?.expiresAt,
+    };
+
+    const serialized = JSON.stringify(payload, null, 2);
+    const randomSuffix = crypto.randomBytes(6).toString('hex');
+    const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.${randomSuffix}.tmp`;
+
+    await fs.writeFile(tempPath, serialized, {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+
+    try {
+      await fs.rename(tempPath, this.filePath);
+    } catch {
+      // Fallback on Windows filesystems if atomic rename encounters transient lock
+      await fs.writeFile(this.filePath, serialized, {
+        encoding: 'utf-8',
+        mode: 0o600,
+      });
+      await fs.unlink(tempPath).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Retrieves the stored token set for `domain`, or `undefined` if not authenticated.
+   */
+  public async getTokens(domain: OlxDomain = DEFAULT_DOMAIN): Promise<StoredTokenSet | undefined> {
+    await this.mutationLock;
+    const store = await this.load();
+    return store.tokens[domain];
+  }
+
+  /**
+   * Saves a newly acquired or refreshed token set for its domain and clears any pending PKCE session.
+   */
+  public async saveTokens(tokenSet: StoredTokenSet): Promise<void> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      store.activeDomain = tokenSet.domain;
+      store.tokens[tokenSet.domain] = tokenSet;
+      delete store.pendingPkce[tokenSet.domain];
+      await this.save(store);
+    });
+  }
+
+  /**
+   * Saves a pending PKCE session initiated by `login_start`.
+   */
+  public async savePendingPkce(session: PendingPkceSession): Promise<void> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      store.activeDomain = session.domain;
+      store.pendingPkce[session.domain] = session;
+      await this.save(store);
+    });
+  }
+
+  /**
+   * Retrieves the pending PKCE session for `domain`, if any.
+   */
+  public async getPendingPkce(
+    domain: OlxDomain = DEFAULT_DOMAIN
+  ): Promise<PendingPkceSession | undefined> {
+    await this.mutationLock;
+    const store = await this.load();
+    return store.pendingPkce[domain];
+  }
+
+  /**
+   * Clears stored tokens and pending PKCE state for a single domain.
+   *
+   * @returns `true` if any credentials or pending state existed for `domain`.
+   */
+  public async clearDomain(domain: OlxDomain = DEFAULT_DOMAIN): Promise<boolean> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      const hadData = Boolean(store.tokens[domain] || store.pendingPkce[domain]);
+      delete store.tokens[domain];
+      delete store.pendingPkce[domain];
+      await this.save(store);
+      return hadData;
+    });
+  }
+
+  /**
+   * Clears all stored tokens and pending PKCE sessions across all domains.
+   */
+  public async clearAll(): Promise<void> {
+    return this.withMutationLock(async () => {
+      await this.save({
+        version: 1,
+        tokens: {},
+        pendingPkce: {},
+      });
+    });
+  }
+
+  /**
+   * Serializes read-modify-write operations in FIFO order so concurrent updates never overwrite each other.
+   */
+  private withMutationLock<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.mutationLock.then(operation, operation);
+    this.mutationLock = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+}

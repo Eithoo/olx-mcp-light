@@ -1,0 +1,339 @@
+/**
+ * @fileoverview South Asian and Southeast Asian OLX adapter (`PanameraAdapter`).
+ *
+ * Implements the Panamera REST API architecture powering:
+ * - India (`olx.in`)
+ * - Indonesia (`olx.co.id`)
+ *
+ * Endpoints:
+ * - Search: `GET /api/relevance/v4/search`
+ * - Item details: `GET /api/v2/items?ids={itemId}`
+ * - Seller listings: `GET /api/v2/users/{userId}/items`
+ */
+
+import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
+import type { OlxHttpClient } from '../http/client.js';
+import { OlxApiError } from '../http/errors.js';
+import type { PanameraItem, PanameraSearchResponse } from '../types/api.js';
+import type {
+  NormalizedListingDetails,
+  NormalizedListingSummary,
+  NormalizedParameter,
+  NormalizedPrice,
+  NormalizedSearchResult,
+  SearchListingsParams,
+  SortOption,
+} from '../types/domain.js';
+import { convertPriceFilter, safeConvertPrice } from '../utils/currency.js';
+import {
+  extractDomainFromUrl,
+  matchesTitleTokens,
+  parseListingIdOrUrl,
+  stripHtml,
+} from '../utils/formatters.js';
+import type { OlxAdapter, SellerListingsParams } from './base.js';
+
+/**
+ * Maps normalized sort options to Panamera `sorting` query parameter values.
+ */
+const PANAMERA_SORT_MAP: Readonly<Record<SortOption, string>> = Object.freeze({
+  newest: 'desc-creation',
+  relevance: 'relevance-score',
+  price_asc: 'asc-price',
+  price_desc: 'desc-price',
+});
+
+/**
+ * Adapter for OLX marketplaces running on the Panamera backend (`olx.in`, `olx.co.id`).
+ */
+export class PanameraAdapter implements OlxAdapter {
+  public readonly adapterName = 'panamera';
+  private readonly httpClient: OlxHttpClient;
+
+  constructor(httpClient: OlxHttpClient) {
+    this.httpClient = httpClient;
+  }
+
+  /**
+   * Searches listings on `olx.in` or `olx.co.id` via `/api/relevance/v4/search`,
+   * supporting cross-currency price conversion and optional full detail enrichment (`includeDetails`).
+   */
+  public async searchListings(params: SearchListingsParams): Promise<NormalizedSearchResult> {
+    const domain = params.domain ?? DEFAULT_DOMAIN;
+    const config = getDomainConfig(domain);
+    const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
+    const offset = Math.max(params.offset ?? 0, 0);
+    const page = Math.floor(offset / limit);
+    const needsClientFiltering = Boolean(params.excludePromoted || params.titleOnly);
+    const fetchSize = needsClientFiltering ? 50 : limit;
+
+    if (params.minPrice !== undefined || params.maxPrice !== undefined) {
+      convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency);
+    }
+
+    const priceFilter = params.currency?.trim()
+      ? convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency)
+      : undefined;
+    const effectiveMinPrice = priceFilter ? priceFilter.effectiveMinPrice : params.minPrice;
+    const effectiveMaxPrice = priceFilter ? priceFilter.effectiveMaxPrice : params.maxPrice;
+
+    const searchParams: Record<string, string | number | boolean | undefined> = {
+      query: params.query?.trim() || undefined,
+      location: params.cityId ?? params.regionId ?? config.defaultLocationId ?? '1000001',
+      page,
+      size: fetchSize,
+      sorting: params.sortBy ? PANAMERA_SORT_MAP[params.sortBy] : PANAMERA_SORT_MAP.newest,
+      category: params.categoryId,
+    };
+
+    if (effectiveMinPrice !== undefined || effectiveMaxPrice !== undefined) {
+      const min = effectiveMinPrice ?? '';
+      const max = effectiveMaxPrice ?? '';
+      searchParams.price = `${min}_to_${max}`;
+    }
+
+    const response = await this.httpClient.requestJson<PanameraSearchResponse>({
+      url: `${config.baseUrl}/api/relevance/v4/search`,
+      method: 'GET',
+      domain,
+      searchParams,
+    });
+
+    const items = Array.isArray(response.data) ? response.data : [];
+    let pairedEntries = items.map((item) => ({
+      item,
+      summary: this.normalizeItemSummary(item, domain),
+    }));
+
+    if (params.excludePromoted) {
+      pairedEntries = pairedEntries.filter(({ summary }) => !summary.isPromoted);
+    }
+
+    if (params.titleOnly && params.query?.trim()) {
+      const query = params.query.trim();
+      pairedEntries = pairedEntries.filter(({ summary }) => matchesTitleTokens(summary.title, query));
+    }
+
+    if (needsClientFiltering && pairedEntries.length > limit) {
+      pairedEntries = pairedEntries.slice(0, limit);
+    }
+
+    let listings: Array<NormalizedListingSummary | NormalizedListingDetails>;
+    if (params.includeDetails) {
+      const detailedResults: NormalizedListingDetails[] = [];
+      const batchSize = 5;
+      for (let i = 0; i < pairedEntries.length; i += batchSize) {
+        const batch = pairedEntries.slice(i, i + batchSize);
+        const resolvedBatch = await Promise.all(
+          batch.map(async ({ item }) => {
+            if (item.description !== undefined) {
+              return this.normalizeItemDetails(item, domain);
+            }
+            try {
+              return await this.getListingDetails(String(item.id), domain);
+            } catch {
+              return this.normalizeItemDetails(item, domain);
+            }
+          })
+        );
+        detailedResults.push(...resolvedBatch);
+      }
+      listings = detailedResults;
+    } else {
+      listings = pairedEntries.map(({ summary }) => summary);
+    }
+
+    if (priceFilter) {
+      listings = listings.map((listing) => ({
+        ...listing,
+        price: {
+          ...listing.price,
+          convertedAmount: safeConvertPrice(
+            listing.price.amount,
+            listing.price.currency,
+            priceFilter.originalCurrency
+          ),
+          convertedCurrency: priceFilter.originalCurrency,
+        },
+      }));
+    }
+
+    const totalCount = response.metadata?.total_ads ?? listings.length;
+
+    return {
+      domain,
+      query: params.query,
+      totalCount,
+      returnedCount: listings.length,
+      offset,
+      limit,
+      ...(priceFilter ? { priceFilter } : {}),
+      listings,
+    };
+  }
+
+  /**
+   * Fetches complete details for a single Panamera listing via `/api/v2/items?ids={itemId}`.
+   */
+  public async getListingDetails(
+    listingIdOrUrl: string,
+    domain: OlxDomain = DEFAULT_DOMAIN
+  ): Promise<NormalizedListingDetails> {
+    const effectiveDomain = extractDomainFromUrl(listingIdOrUrl) ?? domain;
+    const config = getDomainConfig(effectiveDomain);
+    const itemId = await this.resolveOfferId(listingIdOrUrl, effectiveDomain);
+
+    const response = await this.httpClient.requestJson<PanameraSearchResponse>({
+      url: `${config.baseUrl}/api/v2/items`,
+      method: 'GET',
+      domain: effectiveDomain,
+      searchParams: {
+        ids: itemId,
+      },
+    });
+
+    const item = response.data?.[0];
+    if (!item) {
+      throw new OlxApiError(
+        `Listing ${itemId} not found on ${effectiveDomain}`,
+        404,
+        `${config.baseUrl}/api/v2/items?ids=${itemId}`
+      );
+    }
+
+    return this.normalizeItemDetails(item, effectiveDomain);
+  }
+
+  /**
+   * Fetches active listings published by a specific seller via `/api/v2/users/{userId}/items`.
+   */
+  public async getSellerListings(params: SellerListingsParams): Promise<NormalizedSearchResult> {
+    const domain = params.domain ?? DEFAULT_DOMAIN;
+    const config = getDomainConfig(domain);
+    const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
+    const offset = Math.max(params.offset ?? 0, 0);
+
+    const response = await this.httpClient.requestJson<PanameraSearchResponse>({
+      url: `${config.baseUrl}/api/v2/users/${encodeURIComponent(String(params.userId))}/items`,
+      method: 'GET',
+      domain,
+      searchParams: {
+        limit,
+        offset,
+      },
+    });
+
+    const items = Array.isArray(response.data) ? response.data : [];
+    const listings = items.map((item) => this.normalizeItemSummary(item, domain));
+
+    return {
+      domain,
+      totalCount: response.metadata?.total_ads ?? listings.length,
+      returnedCount: listings.length,
+      offset,
+      limit,
+      listings,
+    };
+  }
+
+  /**
+   * Extracts a Panamera item ID from a raw ID string or `-iid-` listing URL.
+   */
+  public async resolveOfferId(listingIdOrUrl: string, _domain?: OlxDomain): Promise<string> {
+    const parsed = parseListingIdOrUrl(listingIdOrUrl);
+    return parsed.numericId ?? parsed.raw;
+  }
+
+  /**
+   * Normalizes a raw `PanameraItem` into a `NormalizedListingSummary`.
+   */
+  public normalizeItemSummary(item: PanameraItem, domain: OlxDomain): NormalizedListingSummary {
+    const config = getDomainConfig(domain);
+    const rawAmount = item.price?.value?.raw ?? null;
+    const currency = item.price?.value?.currency?.iso_4217 ?? config.currency;
+    const display =
+      item.price?.value?.display ??
+      (rawAmount !== null ? `${rawAmount} ${currency}` : 'Price not specified');
+
+    const price: NormalizedPrice = {
+      amount: rawAmount,
+      currency,
+      display,
+      negotiable: false,
+      free: rawAmount === 0,
+      exchange: false,
+    };
+
+    const loc = item.locations_resolved;
+    const city = loc?.ADMIN_LEVEL_3_name;
+    const district = loc?.SUBLOCALITY_LEVEL_1_name;
+    const region = loc?.ADMIN_LEVEL_1_name;
+    const fullLocation = [district, city, region].filter(Boolean).join(', ') || 'Unknown location';
+
+    const photos = (item.images ?? [])
+      .map((img) => img.full?.url ?? img.big?.url ?? img.url)
+      .filter((url): url is string => Boolean(url));
+
+    const slug =
+      item.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'item';
+
+    return {
+      id: String(item.id),
+      title: item.title,
+      url: `${config.baseUrl}/item/${slug}-iid-${item.id}`,
+      domain,
+      price,
+      location: {
+        city,
+        district,
+        region,
+        fullLocation,
+        latitude: item.locations?.[0]?.lat,
+        longitude: item.locations?.[0]?.lon,
+      },
+      createdAt: item.created_at ?? item.created_at_first ?? '',
+      thumbnailUrl: photos[0],
+      photosCount: photos.length,
+      isPromoted: Boolean(item.package_id),
+      isBusiness: item.user_type === 'business' || item.user_type === 'dealer',
+      deliveryAvailable: false,
+      seller: item.user_id
+        ? {
+            id: String(item.user_id),
+            name: 'OLX Seller',
+            isBusiness: item.user_type === 'business' || item.user_type === 'dealer',
+          }
+        : undefined,
+    };
+  }
+
+  /**
+   * Normalizes a raw `PanameraItem` into a `NormalizedListingDetails` object.
+   */
+  public normalizeItemDetails(item: PanameraItem, domain: OlxDomain): NormalizedListingDetails {
+    const summary = this.normalizeItemSummary(item, domain);
+    const photos = (item.images ?? [])
+      .map((img) => img.full?.url ?? img.big?.url ?? img.url)
+      .filter((url): url is string => Boolean(url));
+
+    const parameters: NormalizedParameter[] = (item.parameters ?? []).map((param) => ({
+      key: param.key ?? param.name ?? 'param',
+      name: param.name ?? param.key ?? 'Parameter',
+      value: param.formatted_value ?? param.value_name ?? param.value ?? '',
+      normalizedValue: param.value,
+    }));
+
+    return {
+      ...summary,
+      description: stripHtml(item.description),
+      photos,
+      parameters,
+      categoryId: item.category_id,
+      status: item.status?.status,
+      validToTime: item.valid_to,
+    };
+  }
+}

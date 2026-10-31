@@ -1,0 +1,354 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { PanameraAdapter } from '../../src/adapters/panamera.js';
+import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
+import { OlxApiError, OlxGeoBlockError } from '../../src/http/errors.js';
+import type { PanameraItem } from '../../src/types/api.js';
+
+describe('PanameraAdapter', () => {
+  let mockRequester: ReturnType<typeof vi.fn<HttpRequester>>;
+  let httpClient: OlxHttpClient;
+  let adapter: PanameraAdapter;
+
+  const mockPanameraItem: PanameraItem = {
+    id: '1729384950',
+    title: 'Maruti Suzuki Swift 2020 VXI',
+    description: '<p>Well maintained car.<br/>Single owner.</p>',
+    created_at: '2026-10-25T14:30:00+05:30',
+    valid_to: '2026-11-25T14:30:00+05:30',
+    user_id: '55667788',
+    user_type: 'business',
+    category_id: '84',
+    package_id: 'featured_ad',
+    status: {
+      status: 'active',
+    },
+    price: {
+      value: {
+        raw: 550000,
+        currency: {
+          iso_4217: 'INR',
+          pre: '₹',
+        },
+        display: '₹ 5,50,000',
+      },
+    },
+    images: [
+      {
+        id: 'img1',
+        url: 'https://apollo-singapore.akamaized.net/v1/files/img1/image',
+        full: {
+          url: 'https://apollo-singapore.akamaized.net/v1/files/img1/image;s=1080x1080',
+        },
+      },
+      {
+        id: 'img2',
+        url: 'https://apollo-singapore.akamaized.net/v1/files/img2/image',
+      },
+    ],
+    locations_resolved: {
+      COUNTRY_level_name: 'India',
+      ADMIN_LEVEL_1_name: 'Maharashtra',
+      ADMIN_LEVEL_3_name: 'Mumbai',
+      SUBLOCALITY_LEVEL_1_name: 'Andheri West',
+    },
+    locations: [
+      {
+        lat: 19.1136,
+        lon: 72.8697,
+      },
+    ],
+    parameters: [
+      {
+        key: 'year',
+        name: 'Year',
+        value: '2020',
+        formatted_value: '2020',
+      },
+      {
+        key: 'km_driven',
+        name: 'KM driven',
+        value: '35000',
+        formatted_value: '35,000 km',
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    mockRequester = vi.fn<HttpRequester>();
+    httpClient = new OlxHttpClient({
+      requester: mockRequester,
+      baseRetryDelayMs: 0,
+    });
+    adapter = new PanameraAdapter(httpClient);
+  });
+
+  describe('Search listings (/api/relevance/v4/search)', () => {
+    it('searches olx.in with proper query parameter translation', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [mockPanameraItem],
+          metadata: { total_ads: 42 },
+        }),
+      });
+
+      const result = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'swift car',
+        minPrice: 300000,
+        maxPrice: 600000,
+        sortBy: 'price_asc',
+        limit: 10,
+        offset: 20,
+        categoryId: '84',
+      });
+
+      expect(result.domain).toBe('olx.in');
+      expect(result.totalCount).toBe(42);
+      expect(result.returnedCount).toBe(1);
+      expect(result.listings[0]!.id).toBe('1729384950');
+      expect(result.listings[0]!.title).toBe('Maruti Suzuki Swift 2020 VXI');
+      expect(result.listings[0]!.price.amount).toBe(550000);
+      expect(result.listings[0]!.price.currency).toBe('INR');
+      expect(result.listings[0]!.price.display).toBe('₹ 5,50,000');
+      expect(result.listings[0]!.location.city).toBe('Mumbai');
+      expect(result.listings[0]!.location.district).toBe('Andheri West');
+      expect(result.listings[0]!.location.region).toBe('Maharashtra');
+      expect(result.listings[0]!.isPromoted).toBe(true);
+      expect(result.listings[0]!.isBusiness).toBe(true);
+      expect(result.listings[0]!.seller?.id).toBe('55667788');
+
+      const callArgs = mockRequester.mock.calls[0]![0];
+      expect(callArgs.url).toBe('https://www.olx.in/api/relevance/v4/search');
+      const searchParams = callArgs.searchParams as Record<string, unknown>;
+      expect(searchParams.query).toBe('swift car');
+      expect(searchParams.location).toBe('1000001');
+      expect(searchParams.size).toBe(10);
+      expect(searchParams.page).toBe(2);
+      expect(searchParams.sorting).toBe('asc-price');
+      expect(searchParams.price).toBe('300000_to_600000');
+      expect(searchParams.category).toBe('84');
+    });
+
+    it('searches olx.co.id with default Indonesian location and supports excludePromoted & titleOnly', async () => {
+      const organicItem: PanameraItem = {
+        ...mockPanameraItem,
+        id: '9001',
+        title: 'Honda Beat 2022 Murah',
+        package_id: null,
+        price: {
+          value: {
+            raw: 15000000,
+            currency: { iso_4217: 'IDR' },
+            display: 'Rp 15.000.000',
+          },
+        },
+      };
+      const promotedItem: PanameraItem = {
+        ...organicItem,
+        id: '9002',
+        title: 'Honda Beat 2023 Promoted',
+        package_id: 'boost_1',
+      };
+      const unrelatedTitleItem: PanameraItem = {
+        ...organicItem,
+        id: '9003',
+        title: 'Yamaha NMAX 2022',
+      };
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [organicItem, promotedItem, unrelatedTitleItem],
+          metadata: { total_ads: 3 },
+        }),
+      });
+
+      const result = await adapter.searchListings({
+        domain: 'olx.co.id',
+        query: 'Honda Beat',
+        sortBy: 'relevance',
+        excludePromoted: true,
+        titleOnly: true,
+      });
+
+      expect(result.domain).toBe('olx.co.id');
+      expect(result.listings).toHaveLength(1);
+      expect(result.listings[0]!.id).toBe('9001');
+      expect(result.listings[0]!.price.currency).toBe('IDR');
+
+      const callArgs = mockRequester.mock.calls[0]![0];
+      expect(callArgs.url).toBe('https://www.olx.co.id/api/relevance/v4/search');
+      const searchParams = callArgs.searchParams as Record<string, unknown>;
+      expect(searchParams.location).toBe('2000001');
+      expect(searchParams.sorting).toBe('relevance-score');
+      expect(searchParams.size).toBe(50);
+    });
+
+    it('falls back to /item/item-iid-{id} when title contains only non-Latin characters', () => {
+      const hindiItem: PanameraItem = {
+        ...mockPanameraItem,
+        id: '1729384950',
+        title: 'मारुति सुजुकी स्विफ्ट',
+      };
+      const summary = adapter.normalizeItemSummary(hindiItem, 'olx.in');
+      expect(summary.url).toBe('https://www.olx.in/item/item-iid-1729384950');
+    });
+  });
+
+  describe('Listing details (/api/v2/items)', () => {
+    it('fetches and normalizes listing details for an item and auto-detects domain from URL', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [mockPanameraItem],
+        }),
+      });
+
+      const details = await adapter.getListingDetails(
+        'https://www.olx.in/item/maruti-suzuki-swift-iid-1729384950',
+        'olx.pl'
+      );
+
+      expect(details.domain).toBe('olx.in');
+      expect(details.id).toBe('1729384950');
+      expect(details.description).toBe('Well maintained car.\nSingle owner.');
+      expect(details.photos[0]).toBe(
+        'https://apollo-singapore.akamaized.net/v1/files/img1/image;s=1080x1080'
+      );
+      expect(details.parameters.length).toBe(2);
+      expect(details.parameters[0]!.name).toBe('Year');
+      expect(details.parameters[0]!.value).toBe('2020');
+      expect(details.status).toBe('active');
+
+      const callArgs = mockRequester.mock.calls[0]![0];
+      expect(callArgs.url).toBe('https://www.olx.in/api/v2/items');
+      const searchParams = callArgs.searchParams as Record<string, unknown>;
+      expect(searchParams.ids).toBe('1729384950');
+    });
+
+    it('throws OlxApiError (404) if item array is empty', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [],
+        }),
+      });
+
+      await expect(adapter.getListingDetails('non-existent-id', 'olx.in')).rejects.toThrow(
+        OlxApiError
+      );
+    });
+  });
+
+  describe('Seller listings (/api/v2/users/{id}/items)', () => {
+    it('fetches listings for a specific seller', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [mockPanameraItem],
+          metadata: { total_ads: 15 },
+        }),
+      });
+
+      const result = await adapter.getSellerListings({
+        userId: '55667788',
+        domain: 'olx.in',
+        limit: 10,
+        offset: 0,
+      });
+
+      expect(result.domain).toBe('olx.in');
+      expect(result.totalCount).toBe(15);
+      expect(result.listings.length).toBe(1);
+
+      const callArgs = mockRequester.mock.calls[0]![0];
+      expect(callArgs.url).toBe('https://www.olx.in/api/v2/users/55667788/items');
+      const searchParams = callArgs.searchParams as Record<string, unknown>;
+      expect(searchParams.limit).toBe(10);
+      expect(searchParams.offset).toBe(0);
+    });
+  });
+
+  describe('OlxGeoBlockError detection', () => {
+    it('throws OlxGeoBlockError when Akamai HTML challenge is returned for olx.in', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 403,
+        headers: { 'content-type': 'text/html' },
+        body: '<!DOCTYPE html><html><head><title>Access Denied - Akamai</title></head><body>Reference-number 1234</body></html>',
+      });
+
+      await expect(
+        adapter.searchListings({
+          domain: 'olx.in',
+          query: 'laptop',
+        })
+      ).rejects.toThrow(OlxGeoBlockError);
+
+      try {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 403,
+          headers: { 'content-type': 'text/html' },
+          body: '<!DOCTYPE html><html><head><title>Access Denied - Akamai</title></head><body>Reference-number 1234</body></html>',
+        });
+        await adapter.searchListings({
+          domain: 'olx.in',
+          query: 'laptop',
+        });
+      } catch (err) {
+        expect(err).toBeInstanceOf(OlxGeoBlockError);
+        const geoErr = err as OlxGeoBlockError;
+        expect(geoErr.domain).toBe('olx.in');
+        expect(geoErr.code).toBe('OLX_GEO_BLOCKED');
+        expect(geoErr.message).toContain('OLX_PROXY_URL');
+      }
+    });
+
+    it('throws OlxGeoBlockError when HTML challenge is returned for olx.co.id in getListingDetails', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 403,
+        headers: { 'content-type': 'text/html' },
+        body: '<html><body>Cloudflare / Akamai Block reference-number</body></html>',
+      });
+
+      await expect(adapter.getListingDetails('12345', 'olx.co.id')).rejects.toThrow(
+        OlxGeoBlockError
+      );
+    });
+
+    it('detects uppercase AkamaiGHost HTML challenge (<HTML><HEAD><TITLE>Access Denied</TITLE>) for olx.in', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 403,
+        headers: { 'content-type': 'text/html' },
+        body: '<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied</H1>\nYou don\'t have permission to access "http://www.olx.in/api/relevance/v4/search" on this server.<P>\nReference&#32;&#35;18&#46;12345\n</BODY></HTML>',
+      });
+
+      await expect(
+        adapter.searchListings({
+          domain: 'olx.in',
+          query: 'laptop',
+        })
+      ).rejects.toThrow(OlxGeoBlockError);
+    });
+
+    it('detects uppercase HTML challenge for olx.co.id and throws OlxGeoBlockError', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 403,
+        headers: { 'content-type': 'text/html' },
+        body: '<HTML><BODY><TITLE>ACCESS DENIED</TITLE></BODY></HTML>',
+      });
+
+      await expect(
+        adapter.searchListings({
+          domain: 'olx.co.id',
+          query: 'laptop',
+        })
+      ).rejects.toThrow(OlxGeoBlockError);
+    });
+  });
+});

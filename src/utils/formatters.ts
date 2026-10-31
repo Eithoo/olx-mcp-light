@@ -1,0 +1,344 @@
+/**
+ * @fileoverview Text normalization, multi-alphabet transliteration, HTML stripping,
+ * CDN photo template resolution, and OLX listing URL/ID parsing utilities.
+ */
+
+import { SUPPORTED_DOMAINS, type OlxDomain } from '../config/domains.js';
+
+/**
+ * Common named HTML entities encountered in OLX offer descriptions.
+ */
+const HTML_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
+  '&nbsp;': ' ',
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&apos;': "'",
+  '&euro;': '€',
+  '&ndash;': '–',
+  '&mdash;': '—',
+  '&bull;': '•',
+  '&hellip;': '…',
+});
+
+/**
+ * Multi-alphabet character transliteration table mapping Polish, Romanian, Portuguese,
+ * and Cyrillic (Ukrainian, Bulgarian, Russian, Kazakh, Uzbek) characters to ASCII slugs.
+ */
+const CHAR_TRANSLITERATION_MAP: Readonly<Record<string, string>> = Object.freeze({
+  // Polish diacritics
+  ą: 'a',
+  ć: 'c',
+  ę: 'e',
+  ł: 'l',
+  ń: 'n',
+  ó: 'o',
+  ś: 's',
+  ź: 'z',
+  ż: 'z',
+  // Romanian diacritics (both comma-below and cedilla variants)
+  ă: 'a',
+  â: 'a',
+  î: 'i',
+  ș: 's',
+  ş: 's',
+  ț: 't',
+  ţ: 't',
+  // Portuguese diacritics
+  ã: 'a',
+  á: 'a',
+  à: 'a',
+  ç: 'c',
+  é: 'e',
+  ê: 'e',
+  í: 'i',
+  õ: 'o',
+  ô: 'o',
+  ú: 'u',
+  // Cyrillic alphabet (UA / BG / RU / KZ / UZ)
+  а: 'a',
+  б: 'b',
+  в: 'v',
+  г: 'g',
+  ґ: 'g',
+  д: 'd',
+  е: 'e',
+  є: 'ye',
+  ё: 'e',
+  ж: 'zh',
+  з: 'z',
+  и: 'i',
+  і: 'i',
+  ї: 'yi',
+  й: 'y',
+  к: 'k',
+  л: 'l',
+  м: 'm',
+  н: 'n',
+  о: 'o',
+  п: 'p',
+  р: 'r',
+  с: 's',
+  т: 't',
+  у: 'u',
+  ф: 'f',
+  х: 'kh',
+  ц: 'ts',
+  ч: 'ch',
+  ш: 'sh',
+  щ: 'shch',
+  ъ: '',
+  ы: 'y',
+  ь: '',
+  э: 'e',
+  ю: 'yu',
+  я: 'ya',
+});
+
+/**
+ * Canonical OLX URL slug aliases for major international city exonyms and regional prefixes.
+ */
+const CITY_SLUG_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  warsaw: 'warszawa',
+  cracow: 'krakow',
+  lisbon: 'lisboa',
+  bucharest: 'bucuresti',
+  kyiv: 'kiev',
+  kiiv: 'kiev',
+  kiyiv: 'kiev',
+  kyyiv: 'kiev',
+  lviv: 'lvov',
+  odesa: 'odessa',
+  kharkiv: 'kharkov',
+  dnipro: 'dnepr',
+  sofia: 'sofiya',
+  almaty: 'alm/almaty',
+  astana: 'akm/astana',
+  toshkent: 'tashkent',
+});
+
+/**
+ * Domains sorted by descending length so multi-label domains (`olx.co.id`) match before shorter suffixes.
+ */
+const DOMAINS_BY_LENGTH: readonly OlxDomain[] = Object.freeze(
+  [...SUPPORTED_DOMAINS].sort((a, b) => b.length - a.length)
+);
+
+/**
+ * Transliterates and normalizes a human-readable city, region, or hierarchical category path
+ * into a canonical OLX URL slug (preserving internal path slashes `/`).
+ *
+ * @example
+ * normalizeSlug('Kraków') // => 'krakow'
+ * normalizeSlug('Київ') // => 'kiev'
+ * normalizeSlug('/elektronika/komputery/laptopy/') // => 'elektronika/komputery/laptopy'
+ */
+export function normalizeSlug(input: string): string {
+  const lower = input.trim().toLowerCase();
+  if (!lower) {
+    return '';
+  }
+
+  let transliterated = '';
+  for (const ch of lower) {
+    transliterated += Object.prototype.hasOwnProperty.call(CHAR_TRANSLITERATION_MAP, ch)
+      ? CHAR_TRANSLITERATION_MAP[ch]!
+      : ch;
+  }
+
+  const normalized = transliterated
+    .replace(/>/g, '/')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9/]+/g, '-')
+    .replace(/-*\/+-*/g, '/')
+    .replace(/-+/g, '-')
+    .replace(/^[-/]+|[-/]+$/g, '');
+
+  return CITY_SLUG_ALIASES[normalized] ?? normalized;
+}
+
+/**
+ * Lowercases text and folds regional diacritics (e.g. `"Głośnik"` -> `"glosnik"`,
+ * `"București"` -> `"bucuresti"`) for diacritic-insensitive text matching.
+ */
+export function foldDiacritics(input: string): string {
+  const lower = input.toLowerCase();
+  let transliterated = '';
+  for (const ch of lower) {
+    transliterated += Object.prototype.hasOwnProperty.call(CHAR_TRANSLITERATION_MAP, ch)
+      ? CHAR_TRANSLITERATION_MAP[ch]!
+      : ch;
+  }
+  return transliterated.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+/**
+ * Checks whether every whitespace-delimited token in `query` appears in `title`,
+ * supporting both exact case-insensitive substring matching and diacritic-folded matching.
+ */
+export function matchesTitleTokens(title: string, query: string): boolean {
+  const queryTokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+  if (queryTokens.length === 0) {
+    return true;
+  }
+
+  const lowerTitle = title.toLowerCase();
+  const foldedTitle = foldDiacritics(lowerTitle);
+
+  return queryTokens.every((token) => {
+    if (lowerTitle.includes(token)) {
+      return true;
+    }
+    const foldedToken = foldDiacritics(token);
+    return foldedToken.length > 0 && foldedTitle.includes(foldedToken);
+  });
+}
+
+/**
+ * Safely converts a parsed Unicode code point integer into a string, falling back to
+ * `fallback` if the code point is outside the valid Unicode range (`0x0..0x10FFFF`) or is a surrogate.
+ */
+function safeFromCodePoint(code: number, fallback: string): string {
+  if (
+    !Number.isInteger(code) ||
+    code < 0 ||
+    code > 0x10ffff ||
+    (code >= 0xd800 && code <= 0xdfff)
+  ) {
+    return fallback;
+  }
+  return String.fromCodePoint(code);
+}
+
+/**
+ * Strips HTML markup from OLX listing descriptions, converting structural elements
+ * (`<br>`, `<p>`, `<div>`, `<li>`, `<tr>`) into clean plain-text paragraphs and bullet lists
+ * suitable for LLM context windows.
+ */
+export function stripHtml(html: string | undefined | null): string {
+  if (!html) {
+    return '';
+  }
+
+  const textWithLineBreaks = html
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/\s*(p|div|li|h[1-6]|tr)\s*>/gi, '\n')
+    .replace(/<\s*li[^>]*>/gi, '• ')
+    .replace(/<[^>]+>/g, '');
+
+  const decodedText = textWithLineBreaks.replace(/&[a-zA-Z0-9#]+;/g, (entity) => {
+    const lower = entity.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(HTML_ENTITIES, lower)) {
+      return HTML_ENTITIES[lower]!;
+    }
+    if (lower.startsWith('&#x')) {
+      const code = Number.parseInt(lower.slice(3, -1), 16);
+      return safeFromCodePoint(code, entity);
+    }
+    if (lower.startsWith('&#')) {
+      const code = Number.parseInt(lower.slice(2, -1), 10);
+      return safeFromCodePoint(code, entity);
+    }
+    return entity;
+  });
+
+  return decodedText
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Resolves OLX Apollo CDN image URL templates containing `{width}` and `{height}` placeholders
+ * or `;s=WxH` dimension suffixes into concrete high-resolution URLs.
+ */
+export function resolvePhotoUrl(
+  link: string | undefined | null,
+  width = 1000,
+  height = 700
+): string | undefined {
+  if (!link) {
+    return undefined;
+  }
+  return link
+    .replace(/\{width\}/gi, String(width))
+    .replace(/\{height\}/gi, String(height))
+    .replace(/;s=\d+x\d+$/i, `;s=${width}x${height}`);
+}
+
+/**
+ * Structured result of parsing a user-supplied listing identifier or marketplace URL.
+ */
+export interface ParsedListingIdentifier {
+  numericId?: string;
+  url?: string;
+  detectedDomain?: OlxDomain;
+  raw: string;
+}
+
+/**
+ * Extracts a supported OLX national domain from a full HTTP/HTTPS listing URL if present.
+ *
+ * @example
+ * extractDomainFromUrl('https://www.olx.ro/d/oferta/laptop-ID123.html') // => 'olx.ro'
+ * extractDomainFromUrl('104829102') // => undefined
+ */
+export function extractDomainFromUrl(input: string): OlxDomain | undefined {
+  const trimmed = input.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return undefined;
+  }
+
+  try {
+    const hostname = new URL(trimmed).hostname.toLowerCase();
+    for (const domain of DOMAINS_BY_LENGTH) {
+      if (hostname === domain || hostname.endsWith(`.${domain}`)) {
+        return domain;
+      }
+    }
+  } catch {
+    // Malformed URL string; return undefined
+  }
+  return undefined;
+}
+
+/**
+ * Parses a listing identifier which may be:
+ * - A pure numeric offer ID (e.g. `"104829102"`)
+ * - An `iid-` prefixed identifier (e.g. `"iid-104829102"`)
+ * - A full OLX listing URL containing `-iid-12345`, `/offers/12345`, or an HTML slug (`-IDxxx.html`)
+ */
+export function parseListingIdOrUrl(input: string): ParsedListingIdentifier {
+  const trimmed = input.trim();
+
+  if (/^\d+$/.test(trimmed)) {
+    return { numericId: trimmed, raw: trimmed };
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    const detectedDomain = extractDomainFromUrl(trimmed);
+    const iidMatch =
+      trimmed.match(/iid-(\d+)/i) ??
+      trimmed.match(/\/offers\/(\d+)/i) ??
+      trimmed.match(/\/item\/(\d+)(?:[/?#]|$)/i);
+    if (iidMatch?.[1]) {
+      return { numericId: iidMatch[1], url: trimmed, detectedDomain, raw: trimmed };
+    }
+    return { url: trimmed, detectedDomain, raw: trimmed };
+  }
+
+  const rawDigits = trimmed.match(/^iid-(\d+)$/i);
+  if (rawDigits?.[1]) {
+    return { numericId: rawDigits[1], raw: trimmed };
+  }
+
+  return { numericId: trimmed, raw: trimmed };
+}
