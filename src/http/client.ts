@@ -7,6 +7,8 @@
  * launching a headless browser.
  */
 
+import http from 'node:http';
+import https from 'node:https';
 import { gotScraping } from 'got-scraping';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import { logger } from '../utils/logger.js';
@@ -72,6 +74,12 @@ export interface OlxHttpClientConfig {
   maxRetries?: number;
   /** Base exponential backoff delay in milliseconds (default: `300`). */
   baseRetryDelayMs?: number;
+  /** Maximum concurrent open sockets per origin for connection pooling (default: `4`). */
+  maxSockets?: number;
+  /** Maximum free idle sockets kept open for connection pooling (default: `2`). */
+  maxFreeSockets?: number;
+  /** Whether connection keep-alive is enabled (default: `true`). */
+  keepAlive?: boolean;
   /** Optional HTTP/HTTPS/SOCKS proxy URL (defaults to `process.env.OLX_PROXY_URL`). */
   proxyUrl?: string;
   /** Custom transport requester function (used for deterministic mocking in tests). */
@@ -81,7 +89,75 @@ export interface OlxHttpClientConfig {
 /**
  * HTTP status codes considered transient and eligible for automatic retry with backoff.
  */
-const TRANSIENT_STATUS_CODES: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
+export const TRANSIENT_STATUS_CODES: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
+
+/**
+ * Transient network error codes eligible for automatic retry with exponential backoff.
+ */
+export const TRANSIENT_NETWORK_ERRORS: ReadonlySet<string> = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'EPIPE',
+]);
+
+/**
+ * Checks if an error represents a transient network-level failure eligible for retry.
+ */
+export function isTransientNetworkError(error: unknown, seen = new Set<unknown>()): boolean {
+  if (!error || seen.has(error)) {
+    return false;
+  }
+  seen.add(error);
+
+  if (
+    error instanceof OlxApiError ||
+    error instanceof OlxWafError ||
+    error instanceof OlxGeoBlockError
+  ) {
+    return false;
+  }
+
+  const err = error as {
+    code?: string;
+    name?: string;
+    message?: string;
+    cause?: unknown;
+  };
+
+  if (typeof err.code === 'string' && TRANSIENT_NETWORK_ERRORS.has(err.code.toUpperCase())) {
+    return true;
+  }
+
+  if (err.name === 'TimeoutError') {
+    return true;
+  }
+
+  if (typeof err.message === 'string') {
+    const msg = err.message.toUpperCase();
+    for (const code of TRANSIENT_NETWORK_ERRORS) {
+      if (msg.includes(code)) {
+        return true;
+      }
+    }
+
+    if (
+      /network\s*(?:timeout|error|offline)|socket\s*hang\s*up|connection\s*(?:reset|refused|closed|timeout)/i.test(
+        err.message
+      )
+    ) {
+      return true;
+    }
+  }
+
+  if (err.cause) {
+    return isTransientNetworkError(err.cause, seen);
+  }
+
+  return false;
+}
 
 /**
  * Default transport adapter delegating to `got-scraping` with HTTP/2 and Chrome TLS impersonation.
@@ -117,12 +193,38 @@ export class OlxHttpClient {
   private readonly proxyUrl?: string;
   private readonly requester: HttpRequester;
 
+  public readonly maxSockets: number;
+  public readonly maxFreeSockets: number;
+  public readonly keepAlive: boolean;
+  public readonly httpAgent?: http.Agent;
+  public readonly httpsAgent?: https.Agent;
+
   constructor(config: OlxHttpClientConfig = {}) {
     this.timeoutMs = config.timeoutMs ?? 15_000;
     this.maxRetries = config.maxRetries ?? 2;
     this.baseRetryDelayMs = config.baseRetryDelayMs ?? 300;
     this.proxyUrl = config.proxyUrl ?? process.env.OLX_PROXY_URL;
     this.requester = config.requester ?? defaultGotScrapingRequester;
+
+    this.maxSockets = config.maxSockets ?? 4;
+    this.maxFreeSockets = config.maxFreeSockets ?? 2;
+    this.keepAlive = config.keepAlive ?? true;
+
+    if (!this.proxyUrl) {
+      this.httpAgent = new http.Agent({
+        keepAlive: this.keepAlive,
+        maxSockets: this.maxSockets,
+        maxFreeSockets: this.maxFreeSockets,
+        timeout: 60_000,
+      });
+
+      this.httpsAgent = new https.Agent({
+        keepAlive: this.keepAlive,
+        maxSockets: this.maxSockets,
+        maxFreeSockets: this.maxFreeSockets,
+        timeout: 60_000,
+      });
+    }
   }
 
   /**
@@ -133,7 +235,8 @@ export class OlxHttpClient {
     const domain = options.domain ?? DEFAULT_DOMAIN;
     const domainConfig = getDomainConfig(domain);
     const method = options.method ?? 'GET';
-    const maxRetries = options.maxRetries ?? (method === 'GET' ? this.maxRetries : 0);
+    const normalizedMethod = method.toUpperCase();
+    const maxRetries = options.maxRetries ?? (normalizedMethod === 'GET' ? this.maxRetries : 0);
 
     const cleanSearchParams: Record<string, string | number | boolean> = {};
     if (options.searchParams) {
@@ -188,6 +291,11 @@ export class OlxHttpClient {
 
     if (this.proxyUrl) {
       requestConfig.proxyUrl = this.proxyUrl;
+    } else if (this.httpAgent && this.httpsAgent) {
+      requestConfig.agent = {
+        http: this.httpAgent,
+        https: this.httpsAgent,
+      };
     }
 
     let attempt = 0;
@@ -198,7 +306,13 @@ export class OlxHttpClient {
 
         if (TRANSIENT_STATUS_CODES.has(response.statusCode) && attempt < maxRetries) {
           attempt++;
-          await this.sleepWithJitter(attempt);
+          const retryAfterHeader =
+            response.headers['retry-after'] ?? response.headers['Retry-After'];
+          const delayMs = this.calculateBackoffDelay(attempt, retryAfterHeader);
+          logger.warn(
+            `Transient status ${response.statusCode} on ${options.url}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`
+          );
+          await this.sleep(delayMs);
           continue;
         }
 
@@ -213,25 +327,30 @@ export class OlxHttpClient {
           throw error;
         }
 
-        if (attempt < maxRetries) {
+        if (isTransientNetworkError(error) && attempt < maxRetries) {
           attempt++;
+          const delayMs = this.calculateBackoffDelay(attempt);
           logger.warn(
-            `Transient network error on ${options.url}, retrying (${attempt}/${maxRetries})`,
+            `Transient network error on ${options.url}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`,
             error
           );
-          await this.sleepWithJitter(attempt);
+          await this.sleep(delayMs);
           continue;
         }
 
-        throw new OlxApiError(
-          `Network request failed for ${options.url}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-          0,
-          options.url,
-          undefined,
-          { cause: error }
-        );
+        if (isTransientNetworkError(error)) {
+          throw new OlxApiError(
+            `Network request failed for ${options.url}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            0,
+            options.url,
+            undefined,
+            { cause: error }
+          );
+        }
+
+        throw error;
       }
     }
   }
@@ -403,14 +522,51 @@ export class OlxHttpClient {
   }
 
   /**
-   * Waits for an exponentially increasing delay with random jitter before retrying.
+   * Calculates backoff delay in milliseconds for the given attempt, incorporating
+   * any `Retry-After` header value or exponential backoff with full jitter (capped at 10s).
+   *
+   * @param attempt - 1-based retry attempt number.
+   * @param retryAfterHeader - Optional raw `Retry-After` header value (seconds or HTTP date).
+   * @returns Delay in milliseconds (capped at 10,000ms).
    */
-  private async sleepWithJitter(attempt: number): Promise<void> {
+  public calculateBackoffDelay(
+    attempt: number,
+    retryAfterHeader?: string | string[] | undefined
+  ): number {
+    if (retryAfterHeader !== undefined) {
+      const rawHeader = Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader;
+      if (typeof rawHeader === 'string' && rawHeader.trim()) {
+        const trimmed = rawHeader.trim();
+        const seconds = parseInt(trimmed, 10);
+        if (!Number.isNaN(seconds) && seconds > 0) {
+          return Math.min(seconds * 1000, 10_000);
+        }
+        const parsedDate = Date.parse(trimmed);
+        if (!Number.isNaN(parsedDate)) {
+          const delayFromDate = parsedDate - Date.now();
+          if (delayFromDate > 0) {
+            return Math.min(delayFromDate, 10_000);
+          }
+        }
+      }
+    }
+
     if (this.baseRetryDelayMs <= 0) {
+      return 0;
+    }
+
+    const exponentialDelay = this.baseRetryDelayMs * 2 ** (attempt - 1);
+    const jitter = Math.floor(Math.random() * Math.min(exponentialDelay * 0.5 + 100, 450));
+    return Math.min(exponentialDelay + jitter, 10_000);
+  }
+
+  /**
+   * Waits for the specified delay in milliseconds before retrying.
+   */
+  private async sleep(delayMs: number): Promise<void> {
+    if (delayMs <= 0) {
       return;
     }
-    const exponentialDelay = this.baseRetryDelayMs * 2 ** (attempt - 1);
-    const jitter = Math.floor(Math.random() * 100);
-    await new Promise<void>((resolve) => setTimeout(resolve, exponentialDelay + jitter));
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
   }
 }
