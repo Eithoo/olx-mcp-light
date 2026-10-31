@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22.x
         uses: actions/setup-node@v4
@@ -67,7 +67,7 @@ jobs:
     needs: verify
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22.x with NPM Registry
         uses: actions/setup-node@v4
@@ -137,7 +137,7 @@ jobs:
     if: ${{ !inputs.dry_run }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compute Lowercase Image Name
         id: image_slug
