@@ -297,7 +297,7 @@ When an AI assistant executes an OLX tool, the response payload is returned into
 
 The fastest way to use `olx-mcp-light` requires **no cloning and no build steps**. It runs on-the-fly and works identically on **Windows, macOS, and Linux**.
 
-**Prerequisite**: Ensure you have [Node.js](https://nodejs.org/) (version 20 or higher) installed (`node -v`).
+**Prerequisite**: Ensure you have [Node.js](https://nodejs.org/) (version 24 or higher) installed (`node -v`).
 
 #### 1. Claude Desktop Setup
 Open your Claude Desktop configuration file:

@@ -208,4 +208,41 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
       expect(() => logger.debug('Testing circular meta', circular)).not.toThrow();
     });
   });
+
+  describe('Runtime Engine Alignment & Documentation Consistency', () => {
+    it('enforces Node >= 24 across package.json, workflows, Dockerfile, and docs', async () => {
+      const packageJson = JSON.parse(
+        await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf-8')
+      ) as { engines?: { node?: string } };
+      expect(packageJson.engines?.node).toBe('>=24.0.0');
+
+      const dockerfile = await fs.readFile(path.join(ROOT_DIR, 'Dockerfile'), 'utf-8');
+      expect(dockerfile).toContain('FROM node:24-alpine AS builder');
+      expect(dockerfile).toContain('FROM node:24-alpine AS runner');
+      expect(dockerfile).not.toContain('node:20');
+      expect(dockerfile).not.toContain('node:22');
+
+      const ciWorkflow = await fs.readFile(
+        path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml'),
+        'utf-8'
+      );
+      expect(ciWorkflow).toContain('node-version: [24.x, 26.x]');
+      expect(ciWorkflow).not.toContain('20.x');
+      expect(ciWorkflow).not.toContain('22.x');
+
+      const releaseWorkflow = await fs.readFile(
+        path.join(ROOT_DIR, '.github', 'workflows', 'release.yml'),
+        'utf-8'
+      );
+      expect(releaseWorkflow).toContain('node-version: 24.x');
+      expect(releaseWorkflow).not.toContain('22.x');
+
+      const readme = await fs.readFile(path.join(ROOT_DIR, 'README.md'), 'utf-8');
+      expect(readme).toContain('badge/node-%3E%3D24.0.0-brightgreen.svg');
+      expect(readme).toContain('version 24 or higher');
+      expect(readme).not.toContain('version 20 or higher');
+      expect(readme).not.toContain('node:22-alpine');
+    });
+  });
 });
+
