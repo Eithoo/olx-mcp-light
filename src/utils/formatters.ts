@@ -342,3 +342,80 @@ export function parseListingIdOrUrl(input: string): ParsedListingIdentifier {
 
   return { numericId: trimmed, raw: trimmed };
 }
+
+/**
+ * Options for post-query keyword filtering across listing titles and descriptions.
+ */
+export interface KeywordFilterOptions {
+  /**
+   * Drop listings containing any of these terms in title or description (case- and diacritic-insensitive).
+   */
+  excludeTerms?: string[];
+  /**
+   * Require all of these terms to appear in the listing title (case- and diacritic-insensitive).
+   */
+  requireAllTerms?: string[];
+}
+
+/**
+ * Filters a list of items by excluding items matching any `excludeTerms` and keeping
+ * only items containing all `requireAllTerms` in the listing title (anti-spam).
+ *
+ * Matching is completely case- and diacritic-insensitive using `foldDiacritics`.
+ * Leading and trailing whitespace on filter terms is trimmed.
+ * Safely handles null, undefined, or missing `title` and `description` properties.
+ *
+ * @param items - Array of listing items with optional `title` and `description`.
+ * @param options - Filtering options specifying `excludeTerms` and/or `requireAllTerms`.
+ * @returns Filtered subset of items.
+ */
+export function filterListingKeywords<T extends { title?: string; description?: string }>(
+  items: T[],
+  options?: KeywordFilterOptions
+): T[] {
+  if (!options) {
+    return items;
+  }
+
+  const normalizedExcludeTerms =
+    options.excludeTerms
+      ?.map((term) => (typeof term === 'string' ? foldDiacritics(term.trim()) : ''))
+      .filter((term) => term.length > 0) ?? [];
+
+  const normalizedRequireTerms =
+    options.requireAllTerms
+      ?.map((term) => (typeof term === 'string' ? foldDiacritics(term.trim()) : ''))
+      .filter((term) => term.length > 0) ?? [];
+
+  if (normalizedExcludeTerms.length === 0 && normalizedRequireTerms.length === 0) {
+    return items;
+  }
+
+  return items.filter((item) => {
+    const foldedTitle = typeof item.title === 'string' ? foldDiacritics(item.title) : '';
+    const foldedDesc = typeof item.description === 'string' ? foldDiacritics(item.description) : '';
+
+    if (normalizedExcludeTerms.length > 0) {
+      const isExcluded = normalizedExcludeTerms.some(
+        (term) =>
+          (foldedTitle.length > 0 && foldedTitle.includes(term)) ||
+          (foldedDesc.length > 0 && foldedDesc.includes(term))
+      );
+      if (isExcluded) {
+        return false;
+      }
+    }
+
+    if (normalizedRequireTerms.length > 0) {
+      const hasAllRequired = normalizedRequireTerms.every(
+        (term) => foldedTitle.length > 0 && foldedTitle.includes(term)
+      );
+      if (!hasAllRequired) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+

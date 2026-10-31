@@ -1,0 +1,145 @@
+# Test Infrastructure & Verification Architecture: olx-mcp-light
+
+## 1. Overview & Objectives
+
+This document establishes the testing infrastructure, tier taxonomy, execution protocols, and quality gates for `olx-mcp-light`. It governs the verification of production readiness features specified in `ORIGINAL_REQUEST.md` and `PROJECT.md`:
+- **P0.1**: Multi-Query Search Batching and `${domain}:${id}` Deduplication
+- **P0.2**: Resilient HTTP Client Architecture (Connection Pooling & Exponential Backoff Retry with Jitter)
+- **P1.1**: Post-Query Keyword Filtering (`exclude_terms`, `require_all_terms`, Diacritic & Case-Insensitive Matching)
+- **P1.2**: Unified Output Currency Normalization (`convertedAmount`, `targetCurrency`, `isConverted`)
+
+All tests in this suite are designed to be **100% deterministic, offline, and sub-second in execution speed** by utilizing pluggable transport requesters (`HttpRequester`), offline JSON fixture envelopes, and in-memory MCP protocol transports (`InMemoryTransport`).
+
+---
+
+## 2. Test Tier Taxonomy
+
+The automated test suite is structured across four distinct verification tiers:
+
+```
++-----------------------------------------------------------------------+
+|  Tier 4: Cross-Feature End-to-End Integration (Multi-Tool Workflows)  |
++-----------------------------------------------------------------------+
+|  Tier 3: Fault Injection, Network Resilience & Socket Pooling Checks  |
++-----------------------------------------------------------------------+
+|  Tier 2: Boundary Conditions, Diacritic Folding & Corner Cases        |
++-----------------------------------------------------------------------+
+|  Tier 1: Core Functional Happy Paths & Schema Validations             |
++-----------------------------------------------------------------------+
+```
+
+### Tier 1: Functional Happy Paths
+- Multi-query batching: `search_listings` and `search_listings_basic` executing sub-requests across arrays of search queries (`queries: string[]`).
+- `${domain}:${id}` deduplication: Cross-query duplicates stripped from final result sets.
+- Connection pooling: `OlxHttpClientConfig` initializing `maxSockets: 4`, `maxFreeSockets: 2`, `keepAlive: true` persistent agents on non-proxy requests.
+- Exponential backoff retry: Automatic retries on transient HTTP status codes (`408, 429, 500, 502, 503, 504`) and socket error codes (`ECONNRESET, ETIMEDOUT, EAI_AGAIN, ENOTFOUND`).
+- Keyword filtering: `exclude_terms` discarding items with blocked words in title or description; `require_all_terms` retaining only offers with all required terms in title.
+- Currency normalization: When `currency` is requested, `convertedAmount`, `targetCurrency`, and `isConverted` populated on `NormalizedPrice` and `BasicListingSummary`.
+
+### Tier 2: Boundary Conditions & Edge Cases
+- Multi-query limits: Boundary at 1 query, maximum 10 queries (`max(10)`), rejection when exceeding 10 queries.
+- Special characters & whitespace in search queries: URL encoding, hyphens, plus signs, brackets.
+- Case-insensitivity: Keyword filtering matches uppercase, lowercase, mixed case terms identically.
+- Diacritic insensitivity & transliteration: Polish diacritics (`ą, ć, ę, ł, ń, ó, ś, ź, ż`), Romanian comma-below / cedilla (`ă, â, î, ș/ş, ț/ţ`), Portuguese accents (`ã, á, ç, é, ô`), and Cyrillic variants.
+- Missing / null fields: Filtering resilience when listing descriptions are null, undefined, or empty strings.
+- Currency edge values: Free offers (`amount: null`, `free: true`), barter offers (`exchange: true`), zero price (`0 PLN`), and large amounts (`> 1,000,000 PLN`) with ceiling rounding (`Math.ceil`).
+
+### Tier 3: Fault Injection & Resilience
+- Network drop simulation: Mocking socket disconnects (`ECONNRESET`, `ETIMEDOUT`) and validating retry count, delay progression, and final error propagation.
+- HTTP server errors: Mocking 502/503/504 upstream gateway drops and validating recovery when a retry succeeds.
+- Non-retryable status codes: 400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found fail fast on first attempt without wasteful retry delays.
+- Idempotency guard: Non-GET verbs (`POST`, `PUT`, `DELETE`) default to zero retries to prevent duplicate mutations.
+- Proxy isolation: Pooled agents are bypassed when `proxyUrl` is configured, preventing conflicts with `got-scraping` proxy tunneling agents.
+
+### Tier 4: Cross-Feature End-to-End Integration
+- Multi-query search combined with keyword exclusion and required terms.
+- Multi-query search combined with cross-currency conversion and deduplication.
+- Parity between `search_listings` (full model) and `search_listings_basic` (compact token-efficient model).
+- Full MCP in-memory client execution via `InMemoryTransport.createLinkedPair()`.
+
+---
+
+## 3. Test Framework & Tooling
+
+| Component | Technology | Version | Purpose |
+|-----------|------------|---------|---------|
+| Test Runner | Vitest | ^5.0.5 | Native ESM unit and integration test runner |
+| Assertion Library | Vitest (`expect`) | ^5.0.5 | BDD assertion library with deep object matching |
+| Mocking Utility | Vitest (`vi.fn()`, `vi.spyOn()`) | ^5.0.5 | Requester mocking and function call spying |
+| Protocol Transport | `@modelcontextprotocol/sdk` | ^1.10.2 | MCP Client / Server in-memory communication |
+| Schema Validation | Zod | ^4.6.7 | Input contract schema validation |
+| Type Checking | TypeScript (`tsc`) | ^5.9.3 | Static verification of interfaces and types |
+
+---
+
+## 4. Test Directory Layout
+
+```
+olx-mcp-light/
+├── tests/
+│   ├── unit/
+│   │   ├── production-readiness.test.ts   <-- Primary Tier 1-4 Production Readiness Suite
+│   │   ├── atlas-adapter.test.ts          <-- Atlas V1 adapter unit tests
+│   │   ├── panamera.test.ts               <-- Panamera adapter unit tests
+│   │   ├── multi-region-and-currency.test.ts <-- Multi-region & FX conversion tests
+│   │   ├── auth-manager.test.ts           <-- OAuth2 token storage & refresh tests
+│   │   ├── pkce.test.ts                   <-- RFC 7636 PKCE crypto unit tests
+│   │   ├── features.test.ts               <-- Favorites and messaging service tests
+│   │   └── code-quality.test.ts           <-- ESLint / AST code hygiene checks
+│   └── integration/
+│       └── mcp-server.test.ts             <-- MCP Server tool discovery & live smoke tests
+```
+
+---
+
+## 5. Execution Protocol
+
+### Windows Operating System Requirements
+In Windows environments running PowerShell, direct `npm` invocations may encounter script execution policy restrictions. All test runs MUST be executed through `cmd /c` with uppercase drive letters (`C:\`):
+
+```cmd
+cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm test"
+```
+
+### Targeted Execution Commands
+- **Run Full Test Suite**:
+  ```cmd
+  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm test"
+  ```
+- **Run Production Readiness Suite Only**:
+  ```cmd
+  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npx vitest run tests/unit/production-readiness.test.ts"
+  ```
+- **Run Static Type Checking**:
+  ```cmd
+  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm run typecheck"
+  ```
+- **Run Code Quality & Build Verification**:
+  ```cmd
+  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm run build"
+  ```
+
+---
+
+## 6. Determinism & Isolation Strategy
+
+1. **Zero External Network Dependencies**:
+   - Production readiness tests never issue real network sockets.
+   - All HTTP traffic is intercepted via `mockRequester: ReturnType<typeof vi.fn<HttpRequester>>` passed into `OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0 })`.
+2. **Zero Delay in Test Execution**:
+   - `baseRetryDelayMs: 0` is set during test instantiation, eliminating sleep timeouts while verifying retry logic counters.
+3. **Isolated Auth Storage**:
+   - Tests using auth contexts create isolated temporary files in `os.tmpdir()` and remove them in `afterEach` hooks.
+4. **State Cleanup**:
+   - Each test block instantiates fresh adapters, mock requesters, and MCP client sessions to prevent test order coupling or state bleed.
+
+---
+
+## 7. Quality Gates & Verification Checklist
+
+Before publishing milestone releases or submitting pull requests:
+- [ ] `npm test` passes with 100% success rate across all test files (0 failures).
+- [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
+- [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
+- [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.
+- [ ] No regression introduced into existing 145 baseline tests.
