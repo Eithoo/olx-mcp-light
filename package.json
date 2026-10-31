@@ -48,7 +48,7 @@
   "author": "Dawid",
   "license": "GPL-3.0-or-later",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=24.0.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.10.2",

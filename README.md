@@ -1,7 +1,7 @@
 # olx-mcp-light
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Node Version](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org/)
+[![Node Version](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-1.10.2-purple.svg)](https://modelcontextprotocol.io/)
 [![Zero Browser](https://img.shields.io/badge/Chromium-Zero%20Overhead-success.svg)]()
 [![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~80MB-blue.svg)](Dockerfile)
@@ -26,7 +26,7 @@ Existing open-source OLX MCP servers rely on heavyweight headless browser automa
 | **Memory Footprint (RAM)** | ~350–650 MB RSS (Browser + Node) | ~250–500 MB RSS (Browser + Node) | **~15–35 MB Heap / ~60–75 MB RSS** *(~90% reduction)* |
 | **Request Latency (Warm)** | 6,000–12,000 ms (DOM hydration) | 1,200–2,500 ms (DOM hydration) | **100–350 ms (Native REST JSON)** *(up to 30x faster)* |
 | **Cold Startup Time** | ~3.5–5.0 s (Browser binary launch) | ~4.8 s (Container & browser launch) | **< 0.1 s (< 100 ms stdio attach)** *(instantaneous)* |
-| **Docker Image Size** | ~1.2 GB+ uncompressed | ~1.06 GB uncompressed | **~53 MB pull / ~135 MB on disk** *(`node:22-alpine`)* |
+| **Docker Image Size** | ~1.2 GB+ uncompressed | ~1.06 GB uncompressed | **~53 MB pull / ~135 MB on disk** *(`node:24-alpine`)* |
 | **Supported Countries** | 5 domains (PL, PT, RO, BG, UA) | 6 domains (IN, PL, PT, RO, BG, UA) | **9 domains (PL, PT, RO, BG, UA, KZ, UZ, IN, ID)** |
 | **Backend Architecture** | DOM Scraping (CSS Selectors / XPath) | DOM Scraping (CSS Selectors / XPath) | **Dual REST Adapters (Atlas v1 + Panamera)** |
 | **Immunity to UI Redesigns** | ❌ Fragile (Breaks on React DOM updates) | ❌ Fragile (Breaks on React DOM updates) | ✅ **Immune (Stable internal REST API contracts)** |

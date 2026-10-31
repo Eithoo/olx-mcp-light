@@ -2,7 +2,7 @@
 # Ultra-lightweight, zero-browser Model Context Protocol (MCP) server for OLX marketplaces
 
 # Stage 1: builder
-FROM node:22-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ RUN npm ci \
     && npm prune --omit=dev
 
 # Stage 2: runner
-FROM node:22-alpine AS runner
+FROM node:24-alpine AS runner
 
 WORKDIR /app
 

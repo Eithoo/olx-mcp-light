@@ -10,7 +10,7 @@
 Execute the following commands to ensure system requirements are satisfied:
 
 ```bash
-# 1. Verify Node.js version is >= 20.0.0
+# 1. Verify Node.js version is >= 24.0.0
 node -v
 
 # 2. Verify NPM is available
@@ -186,7 +186,7 @@ docker run -i --rm -v ~/.olx:/home/node/.olx olx-mcp-light
 
 | Issue Encountered | Root Cause | Agent Remediation Step |
 | :--- | :--- | :--- |
-| `SyntaxError: Unexpected token 'export'` | Node.js version is < 20 | Prompt user to upgrade Node.js to >= 20.0.0. |
+| `SyntaxError: Unexpected token 'export'` | Node.js version is < 24 | Prompt user to upgrade Node.js to >= 24.0.0. |
 | `PSSecurityException: npm.ps1 cannot be loaded` | PowerShell Restricted Policy | Use `npm.cmd <script>` instead of `npm <script>`. |
 | MCP Client fails to connect | Invalid JSON path escaping | Ensure Windows path separators use `/` instead of unescaped `\`. |
 | Stdout contains non-JSON text | A console.log polluted stdout | Ensure all logging imports use `src/utils/logger.ts` which outputs strictly to `stderr`. |
