@@ -20,11 +20,13 @@ import {
   type BasicSearchResult,
   ITEM_CONDITIONS,
   type NormalizedMultiSearchResult,
+  type NormalizedPrice,
   type NormalizedSearchResult,
   SELLER_TYPES,
   SORT_OPTIONS,
 } from '../types/domain.js';
-import { extractDomainFromUrl } from '../utils/formatters.js';
+import { safeConvertPrice } from '../utils/currency.js';
+import { extractDomainFromUrl, filterListingKeywords } from '../utils/formatters.js';
 import { executeToolHandler, withExtraContent } from './response.js';
 
 /**
@@ -118,7 +120,7 @@ export interface RegisterSearchToolsOptions {
 
 /**
  * Projects a full `NormalizedSearchResult` into a token-efficient `BasicSearchResult`
- * (~80% fewer output tokens per listing).
+ * (~80% fewer output tokens per listing), preserving any normalized currency conversion fields.
  */
 export function toBasicSearchResult(result: NormalizedSearchResult): BasicSearchResult {
   return {
@@ -132,11 +134,65 @@ export function toBasicSearchResult(result: NormalizedSearchResult): BasicSearch
       price: item.price.display,
       amount: item.price.amount,
       currency: item.price.currency,
+      ...(item.price.convertedAmount !== undefined
+        ? { convertedAmount: item.price.convertedAmount }
+        : {}),
+      ...(item.price.targetCurrency !== undefined
+        ? { targetCurrency: item.price.targetCurrency }
+        : {}),
+      ...(item.price.isConverted !== undefined
+        ? { isConverted: item.price.isConverted }
+        : {}),
       location: item.location.fullLocation,
       createdAt: item.createdAt,
       url: item.url,
     })),
   };
+}
+
+/**
+ * Normalizes listing prices with converted currency fields when a target currency is specified.
+ */
+export function applyCurrencyNormalizationToListings<T extends { price: NormalizedPrice }>(
+  listings: T[],
+  targetCurrency?: string
+): T[] {
+  if (!targetCurrency?.trim()) {
+    return listings;
+  }
+  const normTarget = targetCurrency.trim().toUpperCase();
+
+  return listings.map((listing) => {
+    const nativeCurrency = listing.price.currency?.trim().toUpperCase() || normTarget;
+    const isConverted = normTarget !== nativeCurrency;
+
+    let convertedAmount: number | null | undefined =
+      listing.price.convertedCurrency === normTarget
+        ? listing.price.convertedAmount
+        : undefined;
+    if (convertedAmount === undefined) {
+      if (listing.price.amount === null) {
+        convertedAmount = null;
+      } else if (listing.price.amount === 0) {
+        convertedAmount = 0;
+      } else if (!isConverted) {
+        convertedAmount = listing.price.amount;
+      } else {
+        convertedAmount = safeConvertPrice(listing.price.amount, nativeCurrency, normTarget);
+      }
+    }
+
+    return {
+      ...listing,
+      price: {
+        ...listing.price,
+        convertedAmount,
+        convertedCurrency: normTarget,
+        targetCurrency: normTarget,
+        isConverted,
+      },
+    };
+  });
 }
 
 /**
@@ -180,6 +236,24 @@ export function registerSearchTools(
         .nonnegative()
         .optional()
         .describe('Maximum price in local currency'),
+      currency: z
+        .string()
+        .optional()
+        .describe(
+          'Target currency code (e.g. PLN, EUR, USD) for normalized price output'
+        ),
+      exclude_terms: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          'Drop listings containing any of these terms in title or description (case-insensitive)'
+        ),
+      require_all_terms: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          'Require all of these terms in the listing title (case-insensitive)'
+        ),
       location: z
         .union([z.number(), z.string()])
         .optional()
@@ -202,6 +276,9 @@ export function registerSearchTools(
       domain,
       min_price,
       max_price,
+      currency,
+      exclude_terms,
+      require_all_terms,
       location,
       sort_by,
       limit,
@@ -210,6 +287,11 @@ export function registerSearchTools(
         const resolvedDomain = resolveSingleDomain(domain);
         const adapter = adapterRegistry.getAdapter(resolvedDomain);
         const searchQueries = resolveSearchQueries(query, queries);
+        const hasKeywordFilters = Boolean(
+          (exclude_terms && exclude_terms.length > 0) ||
+          (require_all_terms && require_all_terms.length > 0)
+        );
+        const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
 
         if (searchQueries.length <= 1) {
           const result = await adapter.searchListings({
@@ -217,14 +299,27 @@ export function registerSearchTools(
             domain: resolvedDomain,
             minPrice: min_price,
             maxPrice: max_price,
+            currency,
             cityId: location,
             sortBy: sort_by,
-            limit,
+            limit: fetchLimit,
           });
-          return toBasicSearchResult(result);
+
+          let listings = filterListingKeywords(result.listings, {
+            excludeTerms: exclude_terms,
+            requireAllTerms: require_all_terms,
+          });
+          listings = applyCurrencyNormalizationToListings(listings, currency);
+          const consolidatedListings =
+            limit !== undefined ? listings.slice(0, limit) : listings;
+
+          return toBasicSearchResult({
+            ...result,
+            returnedCount: consolidatedListings.length,
+            listings: consolidatedListings,
+          });
         }
 
-        const fetchLimit = limit !== undefined ? Math.min(50, Math.max(limit * 2, 20)) : 50;
         const subResults: NormalizedSearchResult[] = [];
         for (let i = 0; i < searchQueries.length; i++) {
           if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
@@ -235,6 +330,7 @@ export function registerSearchTools(
             domain: resolvedDomain,
             minPrice: min_price,
             maxPrice: max_price,
+            currency,
             cityId: location,
             sortBy: sort_by,
             limit: fetchLimit,
@@ -244,8 +340,16 @@ export function registerSearchTools(
 
         const allListings = subResults.flatMap((r) => r.listings);
         const deduplicatedListings = deduplicateListings(allListings, resolvedDomain);
+        const filteredListings = filterListingKeywords(deduplicatedListings, {
+          excludeTerms: exclude_terms,
+          requireAllTerms: require_all_terms,
+        });
+        const normalizedListings = applyCurrencyNormalizationToListings(
+          filteredListings,
+          currency
+        );
         const consolidatedListings =
-          limit !== undefined ? deduplicatedListings.slice(0, limit) : deduplicatedListings;
+          limit !== undefined ? normalizedListings.slice(0, limit) : normalizedListings;
 
         const consolidatedResult: NormalizedSearchResult = {
           domain: resolvedDomain,
@@ -257,10 +361,6 @@ export function registerSearchTools(
           returnedCount: consolidatedListings.length,
           offset: 0,
           limit: limit ?? consolidatedListings.length,
-          resolvedCategoryId: subResults.find((r) => r.resolvedCategoryId)?.resolvedCategoryId,
-          resolvedCityId: subResults.find((r) => r.resolvedCityId)?.resolvedCityId,
-          resolvedRegionId: subResults.find((r) => r.resolvedRegionId)?.resolvedRegionId,
-          priceFilter: subResults.find((r) => r.priceFilter)?.priceFilter,
           listings: consolidatedListings,
         };
 
@@ -272,280 +372,195 @@ export function registerSearchTools(
     server.tool(
       'search_listings',
       'Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response.',
-      {
-        query: z
-          .string()
-          .optional()
-          .describe('Search keywords (e.g. "hdd 4tb", "thinkpad t480")'),
-        queries: z
-          .array(z.string().min(1))
-          .max(10)
-          .optional()
-          .describe(
-            'Batch multiple search queries into a single deduplicated result set'
-          ),
-        domain: z
-          .string()
-          .default(DEFAULT_DOMAIN)
-          .describe(
-            'OLX marketplace domain (e.g. "olx.pl", "olx.ro"), country code/name (e.g. "PL", "Romania"), or "all" / "europe" / "asia" to search multi-region'
-          ),
-        domains: z
-          .array(z.string())
-          .optional()
-          .describe(
-            'Array of OLX marketplace domains or country codes/names to query in parallel'
-          ),
-        min_price: z
-          .number()
-          .nonnegative()
-          .optional()
-          .describe(
-            'Minimum price filter (in local currency, or in the currency specified by "currency")'
-          ),
-        max_price: z
-          .number()
-          .nonnegative()
-          .optional()
-          .describe(
-            'Maximum price filter (in local currency, or in the currency specified by "currency", e.g. 400 with currency="PLN")'
-          ),
-        currency: z
-          .string()
-          .optional()
-          .describe(
-            'Optional ISO 4217 currency code (e.g. "PLN", "EUR", "RON", "BGN", "UAH", "KZT", "UZS", "INR", "IDR", "USD") for min_price and max_price. Applied directly where that currency is used, and converted (rounded up via Math.ceil) in other countries.'
-          ),
-        include_details: z
-          .boolean()
-          .optional()
-          .describe(
-            'If true, checks the details of each offer so full plain-text description, high-res photo URLs, technical parameters, and contact options are included in the search response'
-          ),
-        include_images: z
-          .boolean()
-          .optional()
-          .describe(
-            'If true, downloads offer photos and passes them directly as base64 image content blocks in the MCP response so the AI agent can visually inspect them (e.g. SMART / CrystalDiskInfo screenshots, physical condition). Automatically enables include_details.'
-          ),
-        max_images_per_listing: z
-          .number()
-          .int()
-          .min(1)
-          .max(10)
-          .default(2)
-          .describe(
-            'Maximum number of photos to download per listing when include_images is true (1-10, default: 2)'
-          ),
-        sort_by: z
-          .enum(SORT_OPTIONS)
-          .default('newest')
-          .describe('Sorting order: newest (created_at:desc), relevance, price_asc, or price_desc'),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(50)
-          .default(20)
-          .describe('Number of listings to return per market (1-50, default: 20)'),
-        offset: z
-          .number()
-          .int()
-          .min(0)
-          .default(0)
-          .describe('Pagination offset (default: 0)'),
-        category: z
-          .union([z.number(), z.string()])
-          .optional()
-          .describe(
-            'Optional category ID (e.g. 99) or category name/slug (e.g. "elektronika", "elektronika/komputery/laptopy")'
-          ),
-        location: z
-          .union([z.number(), z.string()])
-          .optional()
-          .describe(
-            'Optional city ID (e.g. 17871) or city/region name (e.g. "Warszawa", "Kraków", "Lisboa", "București", "Kyiv")'
-          ),
-        distance_km: z
-          .number()
-          .nonnegative()
-          .optional()
-          .describe(
-            'Optional search radius in kilometers around the specified location (e.g. 15, 30, 50)'
-          ),
-        delivery_only: z
-          .boolean()
-          .optional()
-          .describe('If true, only return listings offering OLX Delivery / Courier (courier=1)'),
-        condition: z
-          .enum(ITEM_CONDITIONS)
-          .optional()
-          .describe('Optional item condition filter: new, used, or damaged'),
-        seller_type: z
-          .enum(SELLER_TYPES)
-          .optional()
-          .describe('Optional seller type filter: private or business'),
-        exclude_promoted: z
-          .boolean()
-          .optional()
-          .describe(
-            'If true, filters out injected sponsored/promoted ads (top_ad) so only genuine organic listings are returned'
-          ),
-        title_only: z
-          .boolean()
-          .optional()
-          .describe(
-            'If true, requires all query words to appear in the listing title (eliminates description keyword-stuffing spam)'
-          ),
-      },
-      async ({
-        query,
-        queries,
-        domain,
-        domains,
-        min_price,
-        max_price,
-        currency,
-        include_details,
-        include_images,
-        max_images_per_listing,
-        sort_by,
-        limit,
-        offset,
-        category,
-        location,
-        distance_km,
-        delivery_only,
-        condition,
-        seller_type,
-        exclude_promoted,
-        title_only,
-      }) =>
-        executeToolHandler(async () => {
-          const shouldIncludeDetails = Boolean(include_details || include_images);
-          const searchQueries = resolveSearchQueries(query, queries);
+    {
+      query: z
+        .string()
+        .optional()
+        .describe('Search keywords (e.g. "hdd 4tb", "thinkpad t480")'),
+      queries: z
+        .array(z.string().min(1))
+        .max(10)
+        .optional()
+        .describe(
+          'Batch multiple search queries into a single deduplicated result set'
+        ),
+      domain: z
+        .string()
+        .default(DEFAULT_DOMAIN)
+        .describe(
+          'OLX marketplace domain (e.g. "olx.pl", "olx.ro"), country code/name (e.g. "PL", "Romania"), or "all" / "europe" / "asia" to search multiple regions (default: olx.pl)'
+        ),
+      domains: z
+        .union([z.string(), z.array(z.string())])
+        .optional()
+        .describe(
+          'Optional list of OLX domains, country codes (PL, PT, RO, BG, UA, KZ, UZ, IN, ID), country names, or "all" / "europe" / "asia" to search across multiple countries in one request'
+        ),
+      min_price: z
+        .number()
+        .nonnegative()
+        .optional()
+        .describe(
+          'Minimum price filter (in local currency, or in the currency specified by "currency")'
+        ),
+      max_price: z
+        .number()
+        .nonnegative()
+        .optional()
+        .describe(
+          'Maximum price filter (in local currency, or in the currency specified by "currency", e.g. 400 with currency="PLN")'
+        ),
+      currency: z
+        .string()
+        .optional()
+        .describe(
+          'Optional ISO 4217 currency code (e.g. "PLN", "EUR", "RON", "BGN", "UAH", "KZT", "UZS", "INR", "IDR", "USD") for min_price and max_price. Applied directly where that currency is used, and converted (rounded up via Math.ceil) in other countries.'
+        ),
+      include_details: z
+        .boolean()
+        .optional()
+        .describe(
+          'If true, checks the details of each offer so full plain-text description, high-res photo URLs, technical parameters, and contact options are included in the search response'
+        ),
+      include_images: z
+        .boolean()
+        .optional()
+        .describe(
+          'If true, downloads offer photos and passes them directly as base64 image content blocks in the MCP response so the AI agent can visually inspect them (e.g. SMART / CrystalDiskInfo screenshots, physical condition). Automatically enables include_details.'
+        ),
+      max_images_per_listing: z
+        .number()
+        .int()
+        .min(1)
+        .max(10)
+        .default(2)
+        .describe(
+          'Maximum number of photos to download per listing when include_images is true (1-10, default: 2)'
+        ),
+      sort_by: z
+        .enum(SORT_OPTIONS)
+        .default('newest')
+        .describe('Sorting order: newest (created_at:desc), relevance, price_asc, or price_desc'),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .default(20)
+        .describe('Number of listings to return per market (1-50, default: 20)'),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .default(0)
+        .describe('Pagination offset (default: 0)'),
+      category: z
+        .union([z.number(), z.string()])
+        .optional()
+        .describe(
+          'Optional category ID (e.g. 99) or category name/slug (e.g. "elektronika", "elektronika/komputery/laptopy")'
+        ),
+      location: z
+        .union([z.number(), z.string()])
+        .optional()
+        .describe(
+          'Optional city ID (e.g. 17871) or city/region name (e.g. "Warszawa", "Kraków", "Lisboa", "București", "Kyiv")'
+        ),
+      distance_km: z
+        .number()
+        .nonnegative()
+        .optional()
+        .describe(
+          'Optional search radius in kilometers around the specified location (e.g. 15, 30, 50)'
+        ),
+      delivery_only: z
+        .boolean()
+        .optional()
+        .describe('If true, only return listings offering OLX Delivery / Courier (courier=1)'),
+      condition: z
+        .enum(ITEM_CONDITIONS)
+        .optional()
+        .describe('Optional item condition filter: new, used, or damaged'),
+      seller_type: z
+        .enum(SELLER_TYPES)
+        .optional()
+        .describe('Optional seller type filter: private or business'),
+      exclude_promoted: z
+        .boolean()
+        .optional()
+        .describe(
+          'If true, filters out injected sponsored/promoted ads (top_ad) so only genuine organic listings are returned'
+        ),
+      title_only: z
+        .boolean()
+        .optional()
+        .describe(
+          'If true, requires all query words to appear in the listing title (eliminates description keyword-stuffing spam)'
+        ),
+      exclude_terms: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          'Drop listings containing any of these terms in title or description (case-insensitive)'
+        ),
+      require_all_terms: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          'Require all of these terms in the listing title (case-insensitive)'
+        ),
+    },
+    async ({
+      query,
+      queries,
+      domain,
+      domains,
+      min_price,
+      max_price,
+      currency,
+      include_details,
+      include_images,
+      max_images_per_listing,
+      sort_by,
+      limit,
+      offset,
+      category,
+      location,
+      distance_km,
+      delivery_only,
+      condition,
+      seller_type,
+      exclude_promoted,
+      title_only,
+      exclude_terms,
+      require_all_terms,
+    }) =>
+      executeToolHandler(async () => {
+        const shouldIncludeDetails = Boolean(include_details || include_images);
+        const searchQueries = resolveSearchQueries(query, queries);
+        const hasKeywordFilters = Boolean(
+          (exclude_terms && exclude_terms.length > 0) ||
+          (require_all_terms && require_all_terms.length > 0)
+        );
+        const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
 
-          if (isMultiDomainSelector(domain, domains)) {
-            const fallbackDomain =
-              !isMultiDomainSelector(domain, undefined) && domain
-                ? resolveSingleDomain(domain)
-                : DEFAULT_DOMAIN;
-
-            if (searchQueries.length <= 1) {
-              const multiResult = await adapterRegistry.searchMultiRegion({
-                domains: domains ?? domain,
-                defaultDomain: fallbackDomain,
-                query: searchQueries[0] ?? query,
-                minPrice: min_price,
-                maxPrice: max_price,
-                currency,
-                includeDetails: shouldIncludeDetails,
-                sortBy: sort_by,
-                limit,
-                offset,
-                categoryId: category,
-                cityId: location,
-                distanceKm: distance_km,
-                deliveryOnly: delivery_only,
-                condition,
-                sellerType: seller_type,
-                excludePromoted: exclude_promoted,
-                titleOnly: title_only,
-              });
-
-              if (include_images) {
-                const imageBlocks = await adapterRegistry.fetchListingImageBlocks(
-                  multiResult.listings,
-                  {
-                    maxImagesPerListing: max_images_per_listing,
-                    maxTotalImages: 20,
-                  }
-                );
-                return withExtraContent(multiResult, imageBlocks);
-              }
-
-              return multiResult;
-            }
-
-            // Multi-domain multi-query batch execution
-            const subResults: NormalizedMultiSearchResult[] = [];
-            for (let i = 0; i < searchQueries.length; i++) {
-              if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
-                await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
-              }
-              const subResult = await adapterRegistry.searchMultiRegion({
-                domains: domains ?? domain,
-                defaultDomain: fallbackDomain,
-                query: searchQueries[i],
-                minPrice: min_price,
-                maxPrice: max_price,
-                currency,
-                includeDetails: shouldIncludeDetails,
-                sortBy: sort_by,
-                limit,
-                offset,
-                categoryId: category,
-                cityId: location,
-                distanceKm: distance_km,
-                deliveryOnly: delivery_only,
-                condition,
-                sellerType: seller_type,
-                excludePromoted: exclude_promoted,
-                titleOnly: title_only,
-              });
-              subResults.push(subResult);
-            }
-
-            const allListings = subResults.flatMap((r) => r.listings);
-            const deduplicatedListings = deduplicateListings(allListings, fallbackDomain);
-            const consolidatedListings =
-              limit !== undefined ? deduplicatedListings.slice(0, limit) : deduplicatedListings;
-
-            const consolidatedResult: NormalizedMultiSearchResult = {
-              domains: subResults[0]?.domains ?? [],
-              succeededDomains: Array.from(new Set(subResults.flatMap((r) => r.succeededDomains))),
-              failedDomains: subResults.flatMap((r) => r.failedDomains),
-              errorsByDomain: Object.assign({}, ...subResults.map((r) => r.errorsByDomain)),
-              query: searchQueries.join(', '),
-              ...(currency ? { requestedCurrency: currency } : {}),
-              ...(min_price !== undefined ? { requestedMinPrice: min_price } : {}),
-              ...(max_price !== undefined ? { requestedMaxPrice: max_price } : {}),
-              totalCount: Math.max(
-                subResults.reduce((acc, r) => acc + (r.totalCount ?? 0), 0),
-                deduplicatedListings.length
-              ),
-              returnedCount: consolidatedListings.length,
-              resultsByDomain: subResults[0]?.resultsByDomain ?? {},
-              listings: consolidatedListings,
-            };
-
-            if (include_images) {
-              const imageBlocks = await adapterRegistry.fetchListingImageBlocks(
-                consolidatedResult.listings,
-                {
-                  maxImagesPerListing: max_images_per_listing,
-                  maxTotalImages: 20,
-                }
-              );
-              return withExtraContent(consolidatedResult, imageBlocks);
-            }
-
-            return consolidatedResult;
-          }
-
-          const resolvedDomain = resolveSingleDomain(domain);
-          const adapter = adapterRegistry.getAdapter(resolvedDomain);
+        if (isMultiDomainSelector(domain, domains)) {
+          const fallbackDomain =
+            !isMultiDomainSelector(domain, undefined) && domain
+              ? resolveSingleDomain(domain)
+              : DEFAULT_DOMAIN;
 
           if (searchQueries.length <= 1) {
-            const singleResult = await adapter.searchListings({
+            const multiResult = await adapterRegistry.searchMultiRegion({
+              domains: domains ?? domain,
+              defaultDomain: fallbackDomain,
               query: searchQueries[0] ?? query,
-              domain: resolvedDomain,
               minPrice: min_price,
               maxPrice: max_price,
               currency,
               includeDetails: shouldIncludeDetails,
               sortBy: sort_by,
-              limit,
+              limit: fetchLimit,
               offset,
               categoryId: category,
               cityId: location,
@@ -557,32 +572,63 @@ export function registerSearchTools(
               titleOnly: title_only,
             });
 
-            if (include_images) {
-              const imageBlocks = await adapterRegistry.fetchListingImageBlocks(singleResult.listings, {
-                maxImagesPerListing: max_images_per_listing,
-                maxTotalImages: 20,
-              });
-              return withExtraContent(singleResult, imageBlocks);
+            let filteredListings = filterListingKeywords(multiResult.listings, {
+              excludeTerms: exclude_terms,
+              requireAllTerms: require_all_terms,
+            });
+            filteredListings = applyCurrencyNormalizationToListings(filteredListings, currency);
+            const finalMultiListings =
+              limit !== undefined ? filteredListings.slice(0, limit) : filteredListings;
+
+            multiResult.listings = finalMultiListings;
+            multiResult.returnedCount = finalMultiListings.length;
+
+            if (multiResult.resultsByDomain) {
+              for (const d of Object.keys(multiResult.resultsByDomain)) {
+                const domSummary = multiResult.resultsByDomain[d as OlxDomain];
+                if (domSummary) {
+                  let dListings = filterListingKeywords(domSummary.listings, {
+                    excludeTerms: exclude_terms,
+                    requireAllTerms: require_all_terms,
+                  });
+                  dListings = applyCurrencyNormalizationToListings(dListings, currency);
+                  domSummary.listings =
+                    limit !== undefined ? dListings.slice(0, limit) : dListings;
+                  domSummary.returnedCount = domSummary.listings.length;
+                }
+              }
             }
 
-            return singleResult;
+            if (include_images) {
+              const imageBlocks = await adapterRegistry.fetchListingImageBlocks(
+                multiResult.listings,
+                {
+                  maxImagesPerListing: max_images_per_listing,
+                  maxTotalImages: 20,
+                }
+              );
+              return withExtraContent(multiResult, imageBlocks);
+            }
+
+            return multiResult;
           }
 
-          // Single-domain multi-query batch execution
-          const subResults: NormalizedSearchResult[] = [];
+          // Multi-domain multi-query batch execution
+          const subResults: NormalizedMultiSearchResult[] = [];
           for (let i = 0; i < searchQueries.length; i++) {
             if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
               await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
             }
-            const subResult = await adapter.searchListings({
+            const subResult = await adapterRegistry.searchMultiRegion({
+              domains: domains ?? domain,
+              defaultDomain: fallbackDomain,
               query: searchQueries[i],
-              domain: resolvedDomain,
               minPrice: min_price,
               maxPrice: max_price,
               currency,
               includeDetails: shouldIncludeDetails,
               sortBy: sort_by,
-              limit,
+              limit: fetchLimit,
               offset,
               categoryId: category,
               cityId: location,
@@ -597,24 +643,33 @@ export function registerSearchTools(
           }
 
           const allListings = subResults.flatMap((r) => r.listings);
-          const deduplicatedListings = deduplicateListings(allListings, resolvedDomain);
+          const deduplicatedListings = deduplicateListings(allListings, fallbackDomain);
+          const filteredListings = filterListingKeywords(deduplicatedListings, {
+            excludeTerms: exclude_terms,
+            requireAllTerms: require_all_terms,
+          });
+          const normalizedListings = applyCurrencyNormalizationToListings(
+            filteredListings,
+            currency
+          );
           const consolidatedListings =
-            limit !== undefined ? deduplicatedListings.slice(0, limit) : deduplicatedListings;
+            limit !== undefined ? normalizedListings.slice(0, limit) : normalizedListings;
 
-          const consolidatedResult: NormalizedSearchResult = {
-            domain: resolvedDomain,
+          const consolidatedResult: NormalizedMultiSearchResult = {
+            domains: subResults[0]?.domains ?? [],
+            succeededDomains: Array.from(new Set(subResults.flatMap((r) => r.succeededDomains))),
+            failedDomains: subResults.flatMap((r) => r.failedDomains),
+            errorsByDomain: Object.assign({}, ...subResults.map((r) => r.errorsByDomain)),
             query: searchQueries.join(', '),
+            ...(currency ? { requestedCurrency: currency } : {}),
+            ...(min_price !== undefined ? { requestedMinPrice: min_price } : {}),
+            ...(max_price !== undefined ? { requestedMaxPrice: max_price } : {}),
             totalCount: Math.max(
               subResults.reduce((acc, r) => acc + (r.totalCount ?? 0), 0),
               deduplicatedListings.length
             ),
             returnedCount: consolidatedListings.length,
-            offset: offset ?? 0,
-            limit: limit ?? consolidatedListings.length,
-            resolvedCategoryId: subResults.find((r) => r.resolvedCategoryId)?.resolvedCategoryId,
-            resolvedCityId: subResults.find((r) => r.resolvedCityId)?.resolvedCityId,
-            resolvedRegionId: subResults.find((r) => r.resolvedRegionId)?.resolvedRegionId,
-            priceFilter: subResults.find((r) => r.priceFilter)?.priceFilter,
+            resultsByDomain: subResults[0]?.resultsByDomain ?? {},
             listings: consolidatedListings,
           };
 
@@ -630,7 +685,124 @@ export function registerSearchTools(
           }
 
           return consolidatedResult;
-        })
+        }
+
+        const resolvedDomain = resolveSingleDomain(domain);
+        const adapter = adapterRegistry.getAdapter(resolvedDomain);
+
+        if (searchQueries.length <= 1) {
+          const singleResult = await adapter.searchListings({
+            query: searchQueries[0] ?? query,
+            domain: resolvedDomain,
+            minPrice: min_price,
+            maxPrice: max_price,
+            currency,
+            includeDetails: shouldIncludeDetails,
+            sortBy: sort_by,
+            limit: fetchLimit,
+            offset,
+            categoryId: category,
+            cityId: location,
+            distanceKm: distance_km,
+            deliveryOnly: delivery_only,
+            condition,
+            sellerType: seller_type,
+            excludePromoted: exclude_promoted,
+            titleOnly: title_only,
+          });
+
+          let filtered = filterListingKeywords(singleResult.listings, {
+            excludeTerms: exclude_terms,
+            requireAllTerms: require_all_terms,
+          });
+          filtered = applyCurrencyNormalizationToListings(filtered, currency);
+          const finalItems = limit !== undefined ? filtered.slice(0, limit) : filtered;
+
+          singleResult.listings = finalItems;
+          singleResult.returnedCount = finalItems.length;
+
+          if (include_images) {
+            const imageBlocks = await adapterRegistry.fetchListingImageBlocks(singleResult.listings, {
+              maxImagesPerListing: max_images_per_listing,
+              maxTotalImages: 20,
+            });
+            return withExtraContent(singleResult, imageBlocks);
+          }
+
+          return singleResult;
+        }
+
+        // Single-domain multi-query batch execution
+        const subResults: NormalizedSearchResult[] = [];
+        for (let i = 0; i < searchQueries.length; i++) {
+          if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
+            await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
+          }
+          const subResult = await adapter.searchListings({
+            query: searchQueries[i],
+            domain: resolvedDomain,
+            minPrice: min_price,
+            maxPrice: max_price,
+            currency,
+            includeDetails: shouldIncludeDetails,
+            sortBy: sort_by,
+            limit: fetchLimit,
+            offset,
+            categoryId: category,
+            cityId: location,
+            distanceKm: distance_km,
+            deliveryOnly: delivery_only,
+            condition,
+            sellerType: seller_type,
+            excludePromoted: exclude_promoted,
+            titleOnly: title_only,
+          });
+          subResults.push(subResult);
+        }
+
+        const allListings = subResults.flatMap((r) => r.listings);
+        const deduplicatedListings = deduplicateListings(allListings, resolvedDomain);
+        const filteredListings = filterListingKeywords(deduplicatedListings, {
+          excludeTerms: exclude_terms,
+          requireAllTerms: require_all_terms,
+        });
+        const normalizedListings = applyCurrencyNormalizationToListings(
+          filteredListings,
+          currency
+        );
+        const consolidatedListings =
+          limit !== undefined ? normalizedListings.slice(0, limit) : normalizedListings;
+
+        const consolidatedResult: NormalizedSearchResult = {
+          domain: resolvedDomain,
+          query: searchQueries.join(', '),
+          totalCount: Math.max(
+            subResults.reduce((acc, r) => acc + (r.totalCount ?? 0), 0),
+            deduplicatedListings.length
+          ),
+          returnedCount: consolidatedListings.length,
+          offset: offset ?? 0,
+          limit: limit ?? consolidatedListings.length,
+          resolvedCategoryId: subResults.find((r) => r.resolvedCategoryId)?.resolvedCategoryId,
+          resolvedCityId: subResults.find((r) => r.resolvedCityId)?.resolvedCityId,
+          resolvedRegionId: subResults.find((r) => r.resolvedRegionId)?.resolvedRegionId,
+          priceFilter: subResults.find((r) => r.priceFilter)?.priceFilter,
+          listings: consolidatedListings,
+        };
+
+        if (include_images) {
+          const imageBlocks = await adapterRegistry.fetchListingImageBlocks(
+            consolidatedResult.listings,
+            {
+              maxImagesPerListing: max_images_per_listing,
+              maxTotalImages: 20,
+            }
+          );
+          return withExtraContent(consolidatedResult, imageBlocks);
+        }
+
+        return consolidatedResult;
+      })
     );
   }
 

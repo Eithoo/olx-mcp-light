@@ -157,6 +157,10 @@ export interface NormalizedPrice {
   convertedAmount?: number | null;
   /** ISO 4217 currency code of `convertedAmount`, when `currency` is specified. */
   convertedCurrency?: string;
+  /** Target ISO 4217 currency code requested by the user. */
+  targetCurrency?: string;
+  /** Whether the price was converted from another native currency. */
+  isConverted?: boolean;
 }
 
 /**
@@ -269,6 +273,9 @@ export interface BasicListingSummary {
   price: string;
   amount: number | null;
   currency: string;
+  convertedAmount?: number | null;
+  targetCurrency?: string;
+  isConverted?: boolean;
   location: string;
   createdAt: string;
   url: string;
