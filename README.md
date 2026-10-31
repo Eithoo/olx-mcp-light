@@ -288,8 +288,8 @@ When an AI assistant executes an OLX tool, the response payload is returned into
 
 > 🤖 **Automated Setup for AI Agents**:  
 > If you are using an AI coding assistant (Cursor, Devin, Claude Code, Antigravity, Windsurf), you can simply instruct it:  
-> **"Read [`INSTALL.md`](INSTALL.md) and set up `olx-mcp-light` for my machine."**  
-> [`INSTALL.md`](INSTALL.md) contains machine-optimized pre-flight checks, automated JSON configuration injection recipes, and stdio handshake smoke tests.
+> **"Read [`docs/installation.md`](docs/installation.md) and set up `olx-mcp-light` for my machine."**  
+> [`docs/installation.md`](docs/installation.md) contains machine-optimized pre-flight checks, automated JSON configuration injection recipes, and stdio handshake smoke tests.
 
 ---
 

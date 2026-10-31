@@ -11,7 +11,7 @@
   "files": [
     "dist",
     "README.md",
-    "INSTALL.md",
+    "docs",
     "LICENSE"
   ],
   "scripts": {
