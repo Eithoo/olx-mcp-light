@@ -14,6 +14,7 @@ import type { AdapterRegistry } from '../adapters/base.js';
 import {
   DEFAULT_DOMAIN,
   isMultiDomainSelector,
+  type OlxDomain,
   resolveSingleDomain,
 } from '../config/domains.js';
 import {
