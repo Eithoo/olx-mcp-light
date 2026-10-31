@@ -1,6 +1,6 @@
 # olx-mcp-light
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-1.10.2-purple.svg)](https://modelcontextprotocol.io/)
 [![Zero Browser](https://img.shields.io/badge/Chromium-Zero%20Overhead-success.svg)]()
@@ -459,4 +459,8 @@ Once connected, verify your setup by asking your AI assistant:
 
 ## 📄 License
 
-MIT
+GNU General Public License v3.0 (GPL-3.0) — see [LICENSE](LICENSE) for details.
+
+---
+
+<sub>⚡ Vibe coded with Antigravity • Supervised by a technical human.</sub>
