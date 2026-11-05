@@ -32,6 +32,7 @@ const EXPECTED_TOOLS = [
   'list_messages',
   'read_thread',
   'send_message',
+  'check_health',
 ] as const;
 
 describe('MCP Server Integration Tests', () => {
@@ -78,11 +79,11 @@ describe('MCP Server Integration Tests', () => {
   });
 
   describe('Tool Registration', () => {
-    it('registers all 14 required tools with valid schemas and descriptions in default full mode', async () => {
+    it('registers all 15 required tools with valid schemas and descriptions in default full mode', async () => {
       const response = await client.listTools();
       const toolNames = response.tools.map((tool) => tool.name);
 
-      expect(toolNames).toHaveLength(14);
+      expect(toolNames).toHaveLength(15);
       for (const expectedTool of EXPECTED_TOOLS) {
         expect(toolNames).toContain(expectedTool);
       }
@@ -295,6 +296,63 @@ describe('MCP Server Integration Tests', () => {
       expect(data.cleared).toBe(true);
     });
 
+    it('executes check_health tool and returns structured operational report', async () => {
+      const result = await client.callTool({
+        name: 'check_health',
+        arguments: {},
+      });
+
+      expect(result.isError).toBeFalsy();
+      const content = result.content as Array<{ type: string; text: string }>;
+      expect(content[0]?.type).toBe('text');
+
+      const data = JSON.parse(content[0]!.text) as {
+        status: string;
+        version: string;
+        uptime: number;
+        node_version: string;
+        memory: { heapUsed: number; heapTotal: number; rss: number };
+        tool_mode: string;
+        proxy_configured: boolean;
+        auth_status: Record<string, { authenticated: boolean }>;
+      };
+
+      expect(data.status).toBe('ok');
+      expect(data.version).toBe('1.0.0');
+      expect(typeof data.uptime).toBe('number');
+      expect(data.node_version).toBe(process.version);
+      expect(data.memory.heapUsed).toBeGreaterThan(0);
+      expect(data.tool_mode).toBe('full');
+      expect(typeof data.proxy_configured).toBe('boolean');
+      expect(data.auth_status['olx.pl']).toBeDefined();
+    });
+
+    it('executes check_health tool with probe_network: true', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data: [], metadata: { total_elements: 0 } }),
+      });
+
+      const result = await client.callTool({
+        name: 'check_health',
+        arguments: { probe_network: true, domain: 'olx.pl' },
+      });
+
+      expect(result.isError).toBeFalsy();
+      const content = result.content as Array<{ type: string; text: string }>;
+      const data = JSON.parse(content[0]!.text) as {
+        status: string;
+        probe_result?: { success: boolean; status_code: number; latency_ms: number };
+      };
+
+      expect(data.status).toBe('ok');
+      expect(data.probe_result).toBeDefined();
+      expect(data.probe_result?.success).toBe(true);
+      expect(data.probe_result?.status_code).toBe(200);
+      expect(typeof data.probe_result?.latency_ms).toBe('number');
+    });
+
     it('returns error result when calling protected tool without authentication', async () => {
       const result = await client.callTool({
         name: 'list_favorites',
@@ -504,7 +562,7 @@ describe('MCP Server Integration Tests', () => {
   });
 
   describe('Compiled Stdio Process Transport Test (dist/index.js)', () => {
-    it('spawns dist/index.js as a child process over StdioClientTransport and lists all 14 tools', async () => {
+    it('spawns dist/index.js as a child process over StdioClientTransport and lists all 15 tools', async () => {
       const distEntry = path.join(ROOT_DIR, 'dist', 'index.js');
       const stdioTransport = new StdioClientTransport({
         command: process.execPath,
@@ -521,7 +579,7 @@ describe('MCP Server Integration Tests', () => {
         await stdioClient.connect(stdioTransport);
         const toolsResponse = await stdioClient.listTools();
         const names = toolsResponse.tools.map((tool) => tool.name);
-        expect(names).toHaveLength(14);
+        expect(names).toHaveLength(15);
         for (const expectedTool of EXPECTED_TOOLS) {
           expect(names).toContain(expectedTool);
         }

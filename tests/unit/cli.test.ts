@@ -1,0 +1,317 @@
+/**
+ * @fileoverview Unit and subprocess test suite for Feature 23: CLI Entrypoint Options.
+ *
+ * Verifies command-line argument parsing, help formatting, version printing,
+ * direct `--check-health` execution, `--tool-mode` resolution, `--debug` activation,
+ * and compiled child process CLI executions.
+ */
+
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  formatHelpText,
+  handleCliCommand,
+  parseCliArgs,
+  runCli,
+} from '../../src/index.js';
+import { SERVER_VERSION } from '../../src/tools/health.tools.js';
+
+const execFileAsync = promisify(execFile);
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const DIST_INDEX = path.join(ROOT_DIR, 'dist', 'index.js');
+
+describe('Feature 23: CLI Entrypoint Options', () => {
+  describe('parseCliArgs', () => {
+    it('returns false for all flags when argv is empty', () => {
+      const args = parseCliArgs([]);
+      expect(args.help).toBe(false);
+      expect(args.version).toBe(false);
+      expect(args.checkHealth).toBe(false);
+      expect(args.debug).toBe(false);
+      expect(args.toolMode).toBeUndefined();
+    });
+
+    it('parses --help and -h', () => {
+      expect(parseCliArgs(['--help']).help).toBe(true);
+      expect(parseCliArgs(['-h']).help).toBe(true);
+    });
+
+    it('parses --version and -v', () => {
+      expect(parseCliArgs(['--version']).version).toBe(true);
+      expect(parseCliArgs(['-v']).version).toBe(true);
+    });
+
+    it('parses --check-health and probe flags', () => {
+      const args = parseCliArgs(['--check-health', '--probe-network', '--domain', 'olx.ro']);
+      expect(args.checkHealth).toBe(true);
+      expect(args.probeNetwork).toBe(true);
+      expect(args.domain).toBe('olx.ro');
+    });
+
+    it('parses --domain=value syntax', () => {
+      const args = parseCliArgs(['--check-health', '--domain=olx.pt']);
+      expect(args.checkHealth).toBe(true);
+      expect(args.domain).toBe('olx.pt');
+    });
+
+    it('parses --debug flag', () => {
+      expect(parseCliArgs(['--debug']).debug).toBe(true);
+    });
+
+    it('parses --tool-mode with separate argument', () => {
+      expect(parseCliArgs(['--tool-mode', 'basic']).toolMode).toBe('basic');
+      expect(parseCliArgs(['--tool-mode', 'full']).toolMode).toBe('full');
+      expect(parseCliArgs(['--tool-mode', 'lite']).toolMode).toBe('basic');
+    });
+
+    it('parses --tool-mode=value syntax', () => {
+      expect(parseCliArgs(['--tool-mode=basic']).toolMode).toBe('basic');
+      expect(parseCliArgs(['--tool-mode=full']).toolMode).toBe('full');
+    });
+
+    it('captures unknown options starting with "-" in unknownOptions', () => {
+      expect(parseCliArgs(['--unknown']).unknownOptions).toEqual(['--unknown']);
+      expect(parseCliArgs(['-x']).unknownOptions).toEqual(['-x']);
+      expect(parseCliArgs(['--foo=bar']).unknownOptions).toEqual(['--foo=bar']);
+      expect(parseCliArgs(['--check-health', '--invalid']).unknownOptions).toEqual(['--invalid']);
+    });
+  });
+
+  describe('formatHelpText', () => {
+    it('generates comprehensive help text with usage, options, env vars, and tools', () => {
+      const help = formatHelpText();
+
+      expect(help).toContain(`olx-mcp-light v${SERVER_VERSION}`);
+      expect(help).toContain('USAGE:');
+      expect(help).toContain('olx-mcp-light [options]');
+      expect(help).toContain('npx olx-mcp-light [options]');
+
+      expect(help).toContain('-h, --help');
+      expect(help).toContain('-v, --version');
+      expect(help).toContain('--check-health');
+      expect(help).toContain('--tool-mode <basic|full>');
+      expect(help).toContain('--debug');
+
+      expect(help).toContain('OLX_TOOL_MODE');
+      expect(help).toContain('OLX_PROXY_URL');
+      expect(help).toContain('OLX_LOG_LEVEL');
+      expect(help).toContain('OLX_AUTH_PATH');
+      expect(help).toContain('OLX_HTTP_TIMEOUT_MS');
+
+      expect(help).toContain('Full mode (15 tools):');
+      expect(help).toContain('check_health');
+      expect(help).toContain('search_listings_basic');
+      expect(help).toContain('Basic mode (2 tools):');
+    });
+  });
+
+  describe('handleCliCommand (in-process)', () => {
+    let logSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      logSpy.mockRestore();
+    });
+
+    it('handles --help command, logs help text, and returns 0', async () => {
+      const code = await handleCliCommand({
+        help: true,
+        version: false,
+        checkHealth: false,
+        debug: false,
+      });
+
+      expect(code).toBe(0);
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('USAGE:'));
+    });
+
+    it('handles --version command, logs server version, and returns 0', async () => {
+      const code = await handleCliCommand({
+        help: false,
+        version: true,
+        checkHealth: false,
+        debug: false,
+      });
+
+      expect(code).toBe(0);
+      expect(logSpy).toHaveBeenCalledWith(SERVER_VERSION);
+    });
+
+    it('handles --check-health command, outputs JSON to stdout, and returns 0', async () => {
+      const code = await handleCliCommand({
+        help: false,
+        version: false,
+        checkHealth: true,
+        debug: false,
+      });
+
+      expect(code).toBe(0);
+      expect(logSpy).toHaveBeenCalled();
+      const output = logSpy.mock.calls[0]?.[0];
+      const parsed = JSON.parse(output);
+      expect(parsed.status).toBe('ok');
+      expect(parsed.version).toBe(SERVER_VERSION);
+    });
+
+    it('returns null when no standalone command flag is set', async () => {
+      const code = await handleCliCommand({
+        help: false,
+        version: false,
+        checkHealth: false,
+        debug: false,
+        toolMode: 'basic',
+      });
+
+      expect(code).toBeNull();
+      expect(logSpy).not.toHaveBeenCalled();
+    });
+
+    it('handles unknown options by writing error to stderr and returning 1', async () => {
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const code = await handleCliCommand({
+        help: false,
+        version: false,
+        checkHealth: false,
+        debug: false,
+        unknownOptions: ['--unknown'],
+      });
+
+      expect(code).toBe(1);
+      expect(stderrSpy).toHaveBeenCalledWith(
+        "Error: Unknown option '--unknown'\nSee --help for a list of available options.\n"
+      );
+      stderrSpy.mockRestore();
+    });
+  });
+
+  describe('runCli dispatcher', () => {
+    let logSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      logSpy.mockRestore();
+      delete process.env.OLX_LOG_LEVEL;
+      delete process.env.OLX_TOOL_MODE;
+    });
+
+    it('executes --help and returns 0', async () => {
+      const exitCode = await runCli(['--help']);
+      expect(exitCode).toBe(0);
+    });
+
+    it('executes -v and returns 0', async () => {
+      const exitCode = await runCli(['-v']);
+      expect(exitCode).toBe(0);
+      expect(logSpy).toHaveBeenCalledWith(SERVER_VERSION);
+    });
+
+    it('executes --check-health and returns 0', async () => {
+      const exitCode = await runCli(['--check-health']);
+      expect(exitCode).toBe(0);
+    });
+
+    it('configures OLX_LOG_LEVEL=debug when --debug is passed', async () => {
+      await runCli(['--debug', '--version']);
+      expect(process.env.OLX_LOG_LEVEL).toBe('debug');
+    });
+
+    it('configures OLX_TOOL_MODE when --tool-mode is passed', async () => {
+      await runCli(['--tool-mode', 'basic', '--version']);
+      expect(process.env.OLX_TOOL_MODE).toBe('basic');
+    });
+
+    it('returns 1 and writes error to stderr when unknown option is provided', async () => {
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const exitCode = await runCli(['--unknown']);
+      expect(exitCode).toBe(1);
+      expect(stderrSpy).toHaveBeenCalledWith(
+        "Error: Unknown option '--unknown'\nSee --help for a list of available options.\n"
+      );
+      stderrSpy.mockRestore();
+    });
+  });
+
+  describe('Subprocess Executions (node dist/index.js)', () => {
+    it('executes "node dist/index.js --help" and exits with code 0', async () => {
+      const { stdout, stderr } = await execFileAsync(process.execPath, [DIST_INDEX, '--help']);
+      expect(stdout).toContain(`olx-mcp-light v${SERVER_VERSION}`);
+      expect(stdout).toContain('USAGE:');
+      expect(stdout).toContain('--check-health');
+      expect(stderr).toBe('');
+    });
+
+    it('executes "node dist/index.js -h" and exits with code 0', async () => {
+      const { stdout } = await execFileAsync(process.execPath, [DIST_INDEX, '-h']);
+      expect(stdout).toContain('USAGE:');
+    });
+
+    it('executes "node dist/index.js --version" and outputs version 1.0.0', async () => {
+      const { stdout } = await execFileAsync(process.execPath, [DIST_INDEX, '--version']);
+      expect(stdout.trim()).toBe(SERVER_VERSION);
+    });
+
+    it('executes "node dist/index.js -v" and outputs version 1.0.0', async () => {
+      const { stdout } = await execFileAsync(process.execPath, [DIST_INDEX, '-v']);
+      expect(stdout.trim()).toBe(SERVER_VERSION);
+    });
+
+    it('executes "node dist/index.js --check-health" and returns parseable JSON', async () => {
+      const { stdout } = await execFileAsync(process.execPath, [DIST_INDEX, '--check-health']);
+      const parsed = JSON.parse(stdout);
+      expect(parsed.status).toBe('ok');
+      expect(parsed.version).toBe(SERVER_VERSION);
+      expect(typeof parsed.uptime).toBe('number');
+      expect(parsed.memory.heapUsed).toBeGreaterThan(0);
+      expect(parsed.tool_mode).toBe('full');
+      expect(parsed.auth_status['olx.pl']).toBeDefined();
+    });
+
+    it('executes "node dist/index.js --tool-mode basic --check-health" and reflects basic mode', async () => {
+      const { stdout } = await execFileAsync(process.execPath, [
+        DIST_INDEX,
+        '--tool-mode',
+        'basic',
+        '--check-health',
+      ]);
+      const parsed = JSON.parse(stdout);
+      expect(parsed.status).toBe('ok');
+      expect(parsed.tool_mode).toBe('basic');
+    });
+
+    it('executes "node dist/index.js --unknown" and exits with code 1 and error on stderr', async () => {
+      await expect(
+        execFileAsync(process.execPath, [DIST_INDEX, '--unknown'])
+      ).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("Error: Unknown option '--unknown'"),
+      });
+    });
+
+    it('executes "node dist/index.js -x" and exits with code 1 and error on stderr', async () => {
+      await expect(
+        execFileAsync(process.execPath, [DIST_INDEX, '-x'])
+      ).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("Error: Unknown option '-x'"),
+      });
+    });
+
+    it('executes "node dist/index.js --foo=bar" and exits with code 1 and error on stderr', async () => {
+      await expect(
+        execFileAsync(process.execPath, [DIST_INDEX, '--foo=bar'])
+      ).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringContaining("Error: Unknown option '--foo=bar'"),
+      });
+    });
+  });
+});

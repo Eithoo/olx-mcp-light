@@ -15,12 +15,13 @@ import { MessagingService } from './features/messaging.js';
 import { OlxHttpClient, type OlxHttpClientConfig } from './http/client.js';
 import { registerAuthTools } from './tools/auth.tools.js';
 import { registerFavoritesTools } from './tools/favorites.tools.js';
+import { registerHealthTools } from './tools/health.tools.js';
 import { registerMessagingTools } from './tools/messaging.tools.js';
 import { registerSearchTools } from './tools/search.tools.js';
 
 /**
  * Tool registration profile:
- * - `'full'`: Registers all 14 tools (Auth, Search Basic + Advanced, Watchlist, Messaging)
+ * - `'full'`: Registers all 15 tools (Auth, Search Basic + Advanced, Watchlist, Messaging, Diagnostics)
  * - `'basic'`: Registers only `search_listings_basic` and `get_listing_details` (~600 tokens base schema overhead)
  */
 export type OlxToolMode = 'full' | 'basic';
@@ -87,6 +88,7 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
     registerSearchTools(server, adapterRegistry, { mode: 'full' });
     registerFavoritesTools(server, favoritesService);
     registerMessagingTools(server, messagingService);
+    registerHealthTools(server, { httpClient, authStorage, toolMode });
   }
 
   return {
