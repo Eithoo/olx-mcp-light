@@ -36,7 +36,7 @@ npm install
 # Step 2: Compile TypeScript into self-contained ESM bundle (dist/index.js)
 npm run build
 
-# Step 3: Run full automated test suite (143 unit & integration tests)
+# Step 3: Run full automated test suite (520 unit & integration tests)
 npm test
 
 # Step 4: Verify live smoke test with real network call (zero-browser)
@@ -45,7 +45,7 @@ npm run demo:scanner
 
 ### Verification Criteria:
 * `dist/index.js` exists and is non-empty.
-* `npm test` reports all 8 test files and 143 tests passing.
+* `npm test` reports all 22 test files and 520 tests passing (100% pass rate).
 * `npm run demo:scanner` successfully outputs organic matches from `olx.pl` with < 1s latency.
 
 ---
@@ -68,6 +68,53 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":
 ```json
 {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"olx-mcp-light","version":"1.0.0"}}}
 ```
+
+---
+
+## 💻 CLI Flags & Tool Modes Reference
+
+`olx-mcp-light` provides built-in CLI flags for inspection, diagnostics, and runtime profile configuration:
+
+```bash
+# Print help and usage synopsis
+node dist/index.js --help
+# or: npx -y olx-mcp-light --help
+
+# Print server version (1.0.0)
+node dist/index.js --version
+# or: npx -y olx-mcp-light --version
+
+# Run system health diagnostics (memory, uptime, auth state, proxy)
+node dist/index.js --check-health
+
+# Run health diagnostics with live upstream network reachability probe (3s timeout)
+node dist/index.js --check-health --probe-network --domain olx.pl
+
+# Launch server with specific tool profile (basic or full)
+node dist/index.js --tool-mode basic
+
+# Launch server with debug logging enabled (written strictly to stderr)
+node dist/index.js --debug
+```
+
+### Supported CLI Flags:
+* `-h, --help`: Displays usage synopsis, available options, environment variables, and tool lists.
+* `-v, --version`: Outputs server version (`1.0.0`) and exits.
+* `--check-health`: Executes operational diagnostics, prints formatted JSON report to `stdout`, and exits `0` (or `1` if degraded).
+* `--tool-mode <basic|full>`: Sets the tool surface area. `basic` registers 2 tools (`search_listings_basic`, `get_listing_details`); `full` registers all 15 tools.
+* `--debug`: Enables verbose debug logging to `stderr` (`OLX_LOG_LEVEL=debug`).
+* `--domain <domain>`: Target marketplace domain for network probe (defaults to `olx.pl`).
+* `--probe-network`: Performs a 3-second bounded network probe to verify upstream connectivity.
+
+### Tool Profiles:
+* **Full Mode (15 tools)**:
+  - **Authentication (4)**: `login_start`, `login_complete`, `get_auth_status`, `logout`
+  - **Search (4)**: `search_listings_basic`, `search_listings`, `get_listing_details`, `get_seller_listings`
+  - **Favorites (3)**: `list_favorites`, `add_favorite`, `remove_favorite`
+  - **Messaging (3)**: `list_messages`, `read_thread`, `send_message`
+  - **Diagnostics (1)**: `check_health`
+* **Basic Mode (2 tools)**:
+  - `search_listings_basic`, `get_listing_details` (minimal ~614-token schema overhead in eager clients).
 
 ---
 

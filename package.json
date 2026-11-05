@@ -11,7 +11,8 @@
   "files": [
     "dist",
     "README.md",
-    "docs",
+    "docs/installation.md",
+    "docs/test-infrastructure.md",
     "LICENSE"
   ],
   "scripts": {
@@ -20,7 +21,7 @@
     "dev": "tsup --watch",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "node -e \"const p=process.cwd();const c=process.platform==='win32'&&p[0]>='a'&&p[0]<='z'&&p[1]===':'?p[0].toUpperCase()+p.slice(1):p;const {spawnSync}=require('child_process');const r=spawnSync(process.platform==='win32'?'npx.cmd':'npx',['vitest','run',...process.argv.slice(1)],{cwd:c,stdio:'inherit',shell:true});process.exit(r.status??0)\"",
     "test:watch": "vitest",
     "demo:scanner": "node examples/deal-scanner.mjs --once"
   },

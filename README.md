@@ -32,7 +32,7 @@ Existing open-source OLX MCP servers rely on heavyweight headless browser automa
 | **Immunity to UI Redesigns** | ❌ Fragile (Breaks on React DOM updates) | ❌ Fragile (Breaks on React DOM updates) | ✅ **Immune (Stable internal REST API contracts)** |
 | **Anti-Bot / WAF Strategy** | Browser stealth scripts (CDP flags) | Browser stealth scripts (CDP flags) | **Chrome JA3/TLS & ALPN fingerprint impersonation** |
 | **Authentication Flow** | ❌ None (Anonymous access only) | ❌ None (Anonymous access only) | ✅ **OAuth 2.0 PKCE + Auto Token Refresh** |
-| **Tool Surface Area** | 2 tools (`searchListings`, `getListingDetails`) | 4 tools (`searchListings`, `getListingDetails`, `getListingImages`, `searchLocations`) | **14 tools** *(or 2 tools via `OLX_TOOL_MODE=basic`)* |
+| **Tool Surface Area** | 2 tools (`searchListings`, `getListingDetails`) | 4 tools (`searchListings`, `getListingDetails`, `getListingImages`, `searchLocations`) | **15 tools** *(or 2 tools via `OLX_TOOL_MODE=basic`)* |
 | **Base Context Overhead (Schema)** | ~394 tokens (eager) / ~12 tokens (lazy) | ~816 tokens (eager) / ~24 tokens (lazy) | **~614 tokens (`basic`) / ~3,550 tokens (`full` eager) / 80 tokens (lazy mode)** |
 | **User Watchlist / Favorites** | ❌ No | ❌ No | ✅ **Full CRUD (`/api/v1/users/me/observed-offers`)** |
 | **Buyer / Seller Chat** | ❌ No | ❌ No | ✅ **Full Messaging (`/api/partner/threads` v2.0)** |
@@ -107,7 +107,7 @@ src/
 
 ---
 
-## 🛠️ Complete MCP Tools Reference (14 Tools)
+## 🛠️ Complete MCP Tools Reference (15 Tools)
 
 ### 1. Authentication Tools (`src/tools/auth.tools.ts`)
 
@@ -122,10 +122,10 @@ src/
 
 | Tool Name | Parameters | Description |
 | :--- | :--- | :--- |
-| `search_listings_basic` | `query` *(string, optional)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`min_price` *(number, optional)*,<br>`max_price` *(number, optional)*,<br>`location` *(string \| number, optional)*,<br>`sort_by` *(enum: `"newest"`, `"relevance"`, `"price_asc"`, `"price_desc"`, default: `"newest"`)*,<br>`limit` *(int: 1–50, default: 10)* | **Token-efficient basic search** by keyword, country, price range, and location. Returns a compact listing summary (`id`, `title`, `price`, `amount`, `currency`, `location`, `createdAt`, `url`) consuming **~80% fewer output tokens** than `search_listings` (~75 tokens/listing vs ~475 tokens/listing). |
-| `search_listings` | `query` *(string, optional)*,<br>`domain` *(string, default: `"olx.pl"`, supports `"all"`, `"europe"`, `"asia"`, country codes/names)*,<br>`domains` *(string \| string[], optional)*,<br>`min_price` *(number, optional)*,<br>`max_price` *(number, optional)*,<br>`currency` *(string, optional, e.g. `"PLN"`, `"EUR"`)*,<br>`include_details` *(boolean, optional)*,<br>`include_images` *(boolean, optional)*,<br>`max_images_per_listing` *(int: 1–10, default: 2)*,<br>`sort_by` *(enum: `"newest"`, `"relevance"`, `"price_asc"`, `"price_desc"`, default: `"newest"`)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)*,<br>`category` *(string \| number, optional)*,<br>`location` *(string \| number, optional)*,<br>`distance_km` *(number, optional)*,<br>`delivery_only` *(boolean, optional)*,<br>`condition` *(enum: `"new"`, `"used"`, `"damaged"`, optional)*,<br>`seller_type` *(enum: `"private"`, `"business"`, optional)*,<br>`exclude_promoted` *(boolean, optional)*,<br>`title_only` *(boolean, optional)* | **Advanced multi-market search** across one, multiple, or all 9 OLX markets concurrently with cross-currency price conversion (rounded up via `Math.ceil`), smart city/category resolution, deep offer inspection (`include_details`), and base64 MCP image blocks (`include_images`). |
-| `get_listing_details`| `listing_id` *(string, required: numeric ID or full listing URL)*,<br>`domain` *(enum, default: `"olx.pl"`)*,<br>`include_images` *(boolean, optional)*,<br>`max_images` *(int: 1–20, default: 5)* | Retrieves full listing details: plain-text sanitized description, technical parameters, high-res gallery URLs (`1200x900`), seller profile, delivery options, and optional base64 MCP image blocks (`include_images`). |
-| `get_seller_listings`| `user_id` *(string \| number, required)*,<br>`domain` *(enum, default: `"olx.pl"`)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Retrieves all active listings published by a specific seller (`seller.id`). |
+| `search_listings_basic` | `query` *(string, optional)*,<br>`queries` *(string[], max 10, optional)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`min_price` *(number, optional)*,<br>`max_price` *(number, optional)*,<br>`currency` *(string, optional, e.g. `"PLN"`, `"EUR"`)*,<br>`exclude_terms` *(string[], optional)*,<br>`require_all_terms` *(string[], optional)*,<br>`category` *(string, optional)*,<br>`offset` *(int, default: 0)*,<br>`location` *(string \| number, optional)*,<br>`sort_by` *(enum: `"newest"`, `"relevance"`, `"price_asc"`, `"price_desc"`, default: `"newest"`)*,<br>`limit` *(int: 1–50, default: 10)* | **Token-efficient basic search** by keyword or query batch (up to 10 queries with 150ms pacing and automatic deduplication), country, price range, normalized currency output (`convertedAmount`, `targetCurrency`, `isConverted`), post-query keyword filtering (`exclude_terms`, `require_all_terms` with diacritic folding), category, and location. Returns a compact listing summary (`id`, `title`, `price`, `amount`, `currency`, `location`, `createdAt`, `url`, and converted fields) consuming **~80% fewer output tokens** than `search_listings` (~75 tokens/listing vs ~475 tokens/listing). |
+| `search_listings` | `query` *(string, optional)*,<br>`queries` *(string[], max 10, optional)*,<br>`domain` *(string, default: `"olx.pl"`, supports `"all"`, `"europe"`, `"asia"`, country codes/names)*,<br>`domains` *(string \| string[], optional)*,<br>`min_price` *(number, optional)*,<br>`max_price` *(number, optional)*,<br>`currency` *(string, optional, e.g. `"PLN"`, `"EUR"`)*,<br>`exclude_terms` *(string[], optional)*,<br>`require_all_terms` *(string[], optional)*,<br>`include_details` *(boolean, optional)*,<br>`include_images` *(boolean, optional)*,<br>`max_images_per_listing` *(int: 1–10, default: 2)*,<br>`sort_by` *(enum: `"newest"`, `"relevance"`, `"price_asc"`, `"price_desc"`, default: `"newest"`)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)*,<br>`category` *(string \| number, optional)*,<br>`location` *(string \| number, optional)*,<br>`distance_km` *(number, optional)*,<br>`delivery_only` *(boolean, optional)*,<br>`condition` *(enum: `"new"`, `"used"`, `"damaged"`, optional)*,<br>`seller_type` *(enum: `"private"`, `"business"`, optional)*,<br>`exclude_promoted` *(boolean, optional)*,<br>`title_only` *(boolean, optional)* | **Advanced multi-market search** across one, multiple, or all 9 OLX markets concurrently with multi-query batching (up to 10 queries), cross-currency price conversion (rounded up via `Math.ceil`), post-query keyword filtering (`exclude_terms`, `require_all_terms`), smart city/category resolution, deep offer inspection (`include_details`), and base64 MCP image blocks (`include_images`). |
+| `get_listing_details`| `listing_id` *(string, required: numeric ID or full listing URL)*,<br>`domain` *(string, default: `"olx.pl"`, supports domain, country code/name, or auto-URL routing)*,<br>`include_images` *(boolean, optional)*,<br>`max_images` *(int: 1–20, default: 5)* | Retrieves full listing details: plain-text sanitized description, technical parameters, high-res gallery URLs (`1200x900`), seller profile, delivery options, and optional base64 MCP image blocks (`include_images`). |
+| `get_seller_listings`| `user_id` *(string \| number, required)*,<br>`domain` *(string, default: `"olx.pl"`, supports domain, country code/name, or auto-URL routing)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Retrieves all active listings published by a specific seller (`seller.id`). |
 
 ### 3. Favorites / Watchlist Tools (`src/tools/favorites.tools.ts`)
 
@@ -143,6 +143,12 @@ src/
 | `read_thread` | `thread_id` *(string, required)*,<br>`domain` *(enum, default: `"olx.pl"`)*,<br>`limit` *(int: 1–100, default: 50)*,<br>`offset` *(int, default: 0)* | Reads chronological messages and attachments within a conversation thread (`GET /api/partner/threads/{id}/messages`). |
 | `send_message` | `thread_id` *(string, required)*,<br>`text` *(string: 1–4000 chars, required)*,<br>`domain` *(enum, default: `"olx.pl"`)* | Sends a direct message in an existing conversation thread (`POST /api/partner/threads/{id}/messages`). |
 
+### 5. Diagnostics & System Health Tools (`src/tools/health.tools.ts`)
+
+| Tool Name | Parameters | Description |
+| :--- | :--- | :--- |
+| `check_health` | `probe_network` *(boolean, optional, default: `false`)*,<br>`domain` *(string, optional, default: `"olx.pl"`)* | Inspects the operational health of `olx-mcp-light`. Reports server version (`1.0.0`), process uptime (seconds), Node.js runtime version, memory usage (`heapUsed`, `heapTotal`, `rss` in MB), active tool mode (`full` or `basic`), HTTP proxy configuration (passwords masked with `***`), per-domain OAuth token availability across all 9 markets (`authenticated`, `expires_at`, `has_refresh_token`), and an optional live upstream network reachability probe (bounded by a strict 3-second timeout). |
+
 ---
 
 ## 🛡️ Smart Location / Category Resolution & Deal Hygiene
@@ -154,6 +160,22 @@ src/
 ### 2. Anti-Spam Filters
 - **Promoted Slot Stripping (`exclude_promoted: true`)**: Strips both badge-promoted offers (`top_ad`, `highlighted`, `urgent`) and injected sponsored slots (`metadata.promoted[]`), automatically expanding the upstream fetch window so organic results are not starved.
 - **Title-Only Matching (`title_only: true`)**: Eliminates description keyword-stuffing spam by requiring every query token to appear in the listing title.
+
+### 3. Multi-Query Batching & Deduplication (`queries: string[]`)
+- **Query Batching**: Submit up to 10 search terms concurrently (e.g. `queries: ["thinkpad t480", "thinkpad t490", "thinkpad t14"]`).
+- **Internal Sub-Request Pacing**: Paces queries with an internal 150ms delay between upstream calls to prevent rate-limiting and socket exhaustion.
+- **Composite Key Deduplication**: Consolidates listings across all queries and deduplicates offers matching the same `${domain}:${id}`.
+- **Deterministic Post-Sorting**: Sorts consolidated batch listings deterministically (`price_asc`, `price_desc`, `newest`) across queries before applying pagination limits.
+
+### 4. Post-Query Keyword Filtering (`exclude_terms`, `require_all_terms`)
+- **Negative Keyword Filter (`exclude_terms`)**: Drops listings matching unwanted terms in the title or description (e.g. `exclude_terms: ["uszkodzony", "damaged", "icloud", "lock"]`).
+- **Required Keywords (`require_all_terms`)**: Ensures that every specified keyword must appear in the offer title.
+- **Diacritic- and Case-Insensitive**: Powered by `foldDiacritics`, seamlessly handling international character sets (Polish `ą/ę/ł/ń/ó/ś/ź/ż`, Romanian `ă/â/î/ș/ț`, Portuguese `ã/é/ç`, Ukrainian/Kazakh Cyrillic).
+
+### 5. Unified Cross-Market Currency Normalization
+- Specify target output currency via `currency: "PLN"` (or `"EUR"`, `"USD"`, `"RON"`, etc.).
+- Direct matches keep native amounts; cross-currency offers are converted using reference rates with ceiling rounding (`Math.ceil`) to ensure strict budget caps.
+- Output models include `convertedAmount`, `targetCurrency`, and `isConverted: true` for downstream financial analysis.
 
 ---
 
@@ -233,18 +255,19 @@ How tool definitions impact your context window depends heavily on your **MCP ho
 | `l-margiela/olx-mcp` | 2 tools | 1,468 chars | **~394 tokens** | **~12 tokens** | Only basic search & ad details; no filters, auth, or chat |
 | `Harsh-2002/OLX-MCP` | 4 tools | 2,894 chars | **~816 tokens** | **~24 tokens** | Basic search, details, image URLs & location query |
 | **`olx-mcp-light`** (`OLX_TOOL_MODE=basic`) | **2 tools** | **2,535 chars** | **~614 tokens** | **~15 tokens** | **Exposes only `search_listings_basic` & `get_listing_details` for minimal context footprint** |
-| **`olx-mcp-light`** (`full` mode, default) | **14 tools** | **14,043 chars** | **~3,550 tokens** | **80 tokens** | **All 14 tools: OAuth 2.0 PKCE, 20 search filters, watchlist CRUD & direct messaging** |
+| **`olx-mcp-light`** (`full` mode, default) | **15 tools** | **14,693 chars** | **~3,720 tokens** | **86 tokens** | **All 15 tools: OAuth 2.0 PKCE, 23 search filters, watchlist CRUD, direct messaging & health diagnostics** |
 
 > ⚖️ **Full Mode vs. Basic Mode (`OLX_TOOL_MODE=basic`)**:  
-> In default `full` mode, `olx-mcp-light` uses ~3,550 base tokens in eager clients (or only 80 tokens in lazy clients) to expose all 14 tools. If you use Claude Desktop or Cursor, only need basic searching, and want the lowest possible per-turn system prompt cost, set `OLX_TOOL_MODE=basic` in your MCP `env` block to drop base overhead down to **~614 tokens**.
+> In default `full` mode, `olx-mcp-light` uses ~3,720 base tokens in eager clients (or only 86 tokens in lazy clients) to expose all 15 tools. If you use Claude Desktop or Cursor, only need basic searching, and want the lowest possible per-turn system prompt cost, set `OLX_TOOL_MODE=basic` in your MCP `env` block to drop base overhead down to **~614 tokens**.
 
 #### Exact Breakdown by Tool (Eager Full Schema vs. Lazy Prompt Stub):
 
 | Tool Name | Eager Schema (Compact JSON) | Eager Tokens (`o200k_base`) | Lazy Stub Tokens (Antigravity UI) | What it Describes |
 | :--- | :---: | :---: | :---: | :--- |
-| `search_listings` | 4,148 chars | **1,022 tokens** | 6 tokens | 20 rich parameters (multi-domain fan-out, currency conversion, anti-spam, sort enums) |
-| `search_listings_basic` | 1,401 chars | **349 tokens** | 8 tokens | Token-efficient basic search (query, domain, min/max price, location, sort, limit) |
+| `search_listings` | 4,320 chars | **1,065 tokens** | 6 tokens | 23 rich parameters (multi-query batching, multi-domain fan-out, currency conversion, anti-spam, keyword filters, sort enums) |
+| `search_listings_basic` | 1,650 chars | **410 tokens** | 8 tokens | Token-efficient basic search (query, queries, domain, min/max price, currency, keyword filters, category, offset, location, sort, limit) |
 | `get_listing_details` | 1,131 chars | **263 tokens** | 7 tokens | Numeric ID / URL routing, gallery limits & multimodal image options |
+| `check_health` | 650 chars | **170 tokens** | 6 tokens | System operational diagnostics (version, uptime, memory, proxy, auth state, network probe) |
 | `read_thread` | 847 chars | **218 tokens** | 5 tokens | Chat pagination & chronological message extraction |
 | `get_seller_listings` | 832 chars | **213 tokens** | 7 tokens | User ID extraction & pagination |
 | `login_complete` | 770 chars | **199 tokens** | 6 tokens | OAuth callback URL / code validation & PKCE token exchange |
@@ -256,7 +279,7 @@ How tool definitions impact your context window depends heavily on your **MCP ho
 | `login_start` | 545 chars | **145 tokens** | 5 tokens | S256 PKCE code_challenge & authorization URL creation |
 | `get_auth_status` | 524 chars | **134 tokens** | 6 tokens | Session validity & expiration status |
 | `logout` | 469 chars | **124 tokens** | 3 tokens | Session deletion across target or all domains |
-| **Total (14 Tools)** | **14,043 chars** | **~3,550 tokens** | **80 tokens** | Full Model Context Protocol schema payload |
+| **Total (15 Tools)** | **14,693 chars** | **~3,720 tokens** | **86 tokens** | Full Model Context Protocol schema payload |
 
 ---
 
@@ -445,11 +468,48 @@ Once connected, verify your setup by asking your AI assistant:
 
 ---
 
+## 💻 Command-Line Interface (CLI)
+
+`olx-mcp-light` includes a built-in CLI for diagnostics, version checks, and runtime mode selection:
+
+```bash
+# Display help synopsis and available options
+npx -y olx-mcp-light --help
+
+# Display server version (1.0.0)
+npx -y olx-mcp-light --version
+
+# Run system health diagnostics (process memory, uptime, proxy, auth status)
+npx -y olx-mcp-light --check-health
+
+# Run health diagnostics with live 3-second upstream network probe
+npx -y olx-mcp-light --check-health --probe-network --domain olx.pl
+
+# Launch server in basic tool mode (~614 tokens schema overhead)
+npx -y olx-mcp-light --tool-mode basic
+
+# Launch server with verbose debug logging to stderr
+npx -y olx-mcp-light --debug
+```
+
+### CLI Flags Reference:
+| Flag | Short | Description |
+| :--- | :---: | :--- |
+| `--help` | `-h` | Display usage synopsis, available options, environment variables, and tool catalogs. |
+| `--version` | `-v` | Display server version (`1.0.0`) and exit. |
+| `--check-health` | | Run operational health check, print formatted JSON to `stdout`, and exit `0` (or `1` if degraded). |
+| `--tool-mode <basic\|full>` | | Configure tool registration profile (`basic` exposes 2 tools; `full` exposes all 15 tools). |
+| `--debug` | | Enable verbose debug logging written strictly to `stderr`. |
+| `--domain <domain>` | | Specify target marketplace domain for network probe (default: `olx.pl`). |
+| `--probe-network` | | Enable live upstream reachability ping with `--check-health` (bounded to 3s). |
+
+---
+
 ## ⚙️ Environment Variables
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
-| `OLX_TOOL_MODE` | `full` | Tool registration profile (`full` exposes all 14 tools; `basic` or `lite` exposes only `search_listings_basic` and `get_listing_details` for a ~614-token base schema overhead in eager clients or ~15 tokens in lazy clients). |
+| `OLX_TOOL_MODE` | `full` | Tool registration profile (`full` exposes all 15 tools; `basic` or `lite` exposes only `search_listings_basic` and `get_listing_details` for a ~614-token base schema overhead in eager clients or ~15 tokens in lazy clients). |
 | `OLX_AUTH_PATH` | `~/.olx/auth.json` | Path to the JSON file storing OAuth tokens and pending PKCE sessions. |
 | `OLX_PROXY_URL` | *(unset)* | Optional HTTP/HTTPS/SOCKS proxy URL passed to `got-scraping` (required when querying geo-fenced `olx.in` / `olx.co.id` from outside Asia). |
 | `OLX_EXCHANGE_RATES_JSON` | *(unset)* | Optional JSON object overriding reference exchange rates per `1 PLN` (e.g. `'{"EUR":0.235,"RON":1.17}'`). |

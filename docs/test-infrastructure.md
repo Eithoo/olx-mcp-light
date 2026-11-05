@@ -74,20 +74,35 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
+The test suite encompasses **520 tests across 22 test files** organized into unit and integration directories:
+
 ```
 olx-mcp-light/
 ├── tests/
-│   ├── unit/
-│   │   ├── production-readiness.test.ts   <-- Primary Tier 1-4 Production Readiness Suite
-│   │   ├── atlas-adapter.test.ts          <-- Atlas V1 adapter unit tests
-│   │   ├── panamera.test.ts               <-- Panamera adapter unit tests
-│   │   ├── multi-region-and-currency.test.ts <-- Multi-region & FX conversion tests
-│   │   ├── auth-manager.test.ts           <-- OAuth2 token storage & refresh tests
-│   │   ├── pkce.test.ts                   <-- RFC 7636 PKCE crypto unit tests
-│   │   ├── features.test.ts               <-- Favorites and messaging service tests
-│   │   └── code-quality.test.ts           <-- ESLint / AST code hygiene checks
-│   └── integration/
-│       └── mcp-server.test.ts             <-- MCP Server tool discovery & live smoke tests
+│   ├── integration/
+│   │   └── mcp-server.test.ts                  <-- MCP Server tool discovery, stdio subprocess & live smoke tests
+│   └── unit/
+│       ├── atlas-adapter.test.ts               <-- Atlas V1 European/Central Asian adapter tests
+│       ├── auth-manager.test.ts                <-- OAuth2 token storage, refresh mutex & 401 retry tests
+│       ├── cli.test.ts                         <-- CLI entrypoint flags (--help, --version, --check-health)
+│       ├── code-quality.test.ts                <-- Zero "var" policy, LruCache, Node 24 engine guards
+│       ├── concurrency-idempotency.test.ts     <-- Concurrent requests, refresh deduplication & idempotency
+│       ├── defect-remediation.test.ts          <-- Regression tests for DEF-01 through DEF-14 fixes
+│       ├── empirical-m2-stress.test.ts         <-- Multi-query bounds, pacing delay & deduplication stress
+│       ├── empirical-m3-m4-stress.test.ts      <-- Keyword filtering, diacritics & cross-currency stress
+│       ├── empirical-m6-challenger2-stress.test.ts <-- Sorting determinism, socket teardown & ID parsing
+│       ├── empirical-m7-challenger1-stress.test.ts <-- Diagnostic health checks, network timeouts & memory
+│       ├── empirical-m7-challenger2-stress.test.ts <-- CLI dispatcher, stdio purity & invalid flag handling
+│       ├── features.test.ts                    <-- Favorites and messaging domain service tests
+│       ├── health-tools.test.ts                <-- check_health tool schema and execution unit tests
+│       ├── http-client.test.ts                 <-- HTTP client connection pooling & persistent agents
+│       ├── http-client-stress.test.ts          <-- Retry with jitter, transient error recovery & proxy bypass
+│       ├── keyword-filter-currency.test.ts     <-- exclude_terms, require_all_terms & FX normalization
+│       ├── multi-query.test.ts                 <-- Multi-query batching (queries[]), pacing & deduplication
+│       ├── multi-region-and-currency.test.ts   <-- Multi-region concurrent fan-out & currency conversion
+│       ├── panamera.test.ts                    <-- Panamera South/Southeast Asian adapter tests
+│       ├── pkce.test.ts                        <-- RFC 7636 PKCE crypto & callback parser unit tests
+│       └── production-readiness.test.ts        <-- Primary Tier 1-4 Production Readiness Suite
 ```
 
 ---
@@ -138,8 +153,9 @@ cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm test"
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all test files (0 failures).
+- [ ] `npm test` passes with 100% success rate across all 22 test files (520 tests passing, 0 failures).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.
-- [ ] No regression introduced into existing 145 baseline tests.
+- [ ] No regression introduced into existing 520 baseline tests across all 22 test files.
+
