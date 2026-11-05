@@ -11,7 +11,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { AuthManager } from '../auth/manager.js';
-import { DEFAULT_DOMAIN, SUPPORTED_DOMAINS } from '../config/domains.js';
+import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import { executeToolHandler } from './response.js';
 
 /**
@@ -23,11 +23,14 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
     'Initiates the conversational OAuth 2.0 PKCE login flow for OLX and returns the authorization URL for the user to open in their browser.',
     {
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('Target OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'Target OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
     },
-    async ({ domain }) => executeToolHandler(() => authManager.startLogin(domain))
+    async ({ domain }) =>
+      executeToolHandler(() => authManager.startLogin(resolveSingleDomain(domain)))
   );
 
   server.tool(
@@ -41,12 +44,16 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
           'Full callback redirect URL (e.g. https://www.olx.pl/d/callback/?code=...) or raw authorization code'
         ),
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('Target OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'Target OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
     },
     async ({ redirect_url_or_code, domain }) =>
-      executeToolHandler(() => authManager.completeLogin(redirect_url_or_code, domain))
+      executeToolHandler(() =>
+        authManager.completeLogin(redirect_url_or_code, resolveSingleDomain(domain))
+      )
   );
 
   server.tool(
@@ -54,11 +61,14 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
     'Checks whether the user is currently authenticated on OLX and returns token expiration and refresh capability.',
     {
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('Target OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'Target OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
     },
-    async ({ domain }) => executeToolHandler(() => authManager.getAuthStatus(domain))
+    async ({ domain }) =>
+      executeToolHandler(() => authManager.getAuthStatus(resolveSingleDomain(domain)))
   );
 
   server.tool(
@@ -66,10 +76,13 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
     'Clears stored OLX authentication tokens from ~/.olx/auth.json.',
     {
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .optional()
-        .describe('Optional domain to clear. If omitted, clears tokens for all domains.'),
+        .describe('Optional domain or country code/name to clear. If omitted, clears tokens for all domains.'),
     },
-    async ({ domain }) => executeToolHandler(() => authManager.logout(domain))
+    async ({ domain }) =>
+      executeToolHandler(() =>
+        authManager.logout(domain ? resolveSingleDomain(domain) : undefined)
+      )
   );
 }

@@ -228,6 +228,21 @@ export class OlxHttpClient {
   }
 
   /**
+   * Destroys persistent HTTP and HTTPS agents, closing open sockets and timers.
+   */
+  public destroy(): void {
+    this.httpAgent?.destroy();
+    this.httpsAgent?.destroy();
+  }
+
+  /**
+   * Alias for destroy().
+   */
+  public close(): void {
+    this.destroy();
+  }
+
+  /**
    * Executes an HTTP request and returns the raw text body and response metadata.
    * Automatically retries transient network and 5xx/429 errors on idempotent `GET` requests.
    */
@@ -417,8 +432,8 @@ export class OlxHttpClient {
 
     const buffer =
       response.rawBody !== undefined
-        ? Buffer.from(response.rawBody)
-        : Buffer.from(response.body, 'binary');
+        ? (Buffer.isBuffer(response.rawBody) ? response.rawBody : Buffer.from(response.rawBody))
+        : (Buffer.isBuffer(response.body) ? response.body : Buffer.from(response.body));
 
     if (buffer.byteLength === 0) {
       throw new OlxApiError(
@@ -538,7 +553,7 @@ export class OlxHttpClient {
       if (typeof rawHeader === 'string' && rawHeader.trim()) {
         const trimmed = rawHeader.trim();
         const seconds = parseInt(trimmed, 10);
-        if (!Number.isNaN(seconds) && seconds > 0) {
+        if (!Number.isNaN(seconds) && seconds >= 0) {
           return Math.min(seconds * 1000, 10_000);
         }
         const parsedDate = Date.parse(trimmed);

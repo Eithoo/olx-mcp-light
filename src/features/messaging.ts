@@ -10,6 +10,7 @@
 import type { AuthManager } from '../auth/manager.js';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import type { OlxHttpClient } from '../http/client.js';
+import { OlxError } from '../http/errors.js';
 import type {
   PartnerMessage,
   PartnerMessagesResponse,
@@ -135,7 +136,7 @@ export class MessagingService {
     const cleanText = text.trim();
 
     if (!cleanText) {
-      throw new Error('Message text cannot be empty.');
+      throw new OlxError('Message text cannot be empty.', 'INVALID_PARAMETERS');
     }
 
     const response = await this.authManager.withAuth(domain, (accessToken) =>

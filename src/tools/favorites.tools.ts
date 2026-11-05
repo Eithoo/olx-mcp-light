@@ -9,7 +9,7 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { DEFAULT_DOMAIN, SUPPORTED_DOMAINS } from '../config/domains.js';
+import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import type { FavoritesService } from '../features/favorites.js';
 import { executeToolHandler } from './response.js';
 
@@ -25,9 +25,11 @@ export function registerFavoritesTools(
     "List the authenticated user's observed/favorited OLX listings.",
     {
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
       limit: z
         .number()
         .int()
@@ -43,7 +45,9 @@ export function registerFavoritesTools(
         .describe('Pagination offset (default: 0)'),
     },
     async ({ domain, limit, offset }) =>
-      executeToolHandler(() => favoritesService.listFavorites(domain, limit, offset))
+      executeToolHandler(() =>
+        favoritesService.listFavorites(resolveSingleDomain(domain), limit, offset)
+      )
   );
 
   server.tool(
@@ -55,12 +59,16 @@ export function registerFavoritesTools(
         .min(1)
         .describe('Numeric listing ID or full OLX listing URL to add to favorites'),
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
     },
     async ({ listing_id, domain }) =>
-      executeToolHandler(() => favoritesService.addFavorite(listing_id, domain))
+      executeToolHandler(() =>
+        favoritesService.addFavorite(listing_id, resolveSingleDomain(domain))
+      )
   );
 
   server.tool(
@@ -72,11 +80,15 @@ export function registerFavoritesTools(
         .min(1)
         .describe('Numeric listing ID or full OLX listing URL to remove from favorites'),
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
     },
     async ({ listing_id, domain }) =>
-      executeToolHandler(() => favoritesService.removeFavorite(listing_id, domain))
+      executeToolHandler(() =>
+        favoritesService.removeFavorite(listing_id, resolveSingleDomain(domain))
+      )
   );
 }

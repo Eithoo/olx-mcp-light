@@ -219,6 +219,8 @@ export class AtlasV1Adapter implements OlxAdapter {
             priceFilter.originalCurrency
           ),
           convertedCurrency: priceFilter.originalCurrency,
+          targetCurrency: priceFilter.originalCurrency,
+          isConverted: priceFilter.isConverted,
         },
       }));
     }
@@ -568,16 +570,30 @@ export class AtlasV1Adapter implements OlxAdapter {
       return parsed.numericId;
     }
 
-    if (parsed.url) {
-      const effectiveDomain = parsed.detectedDomain ?? domain;
-      const cacheKey = `${effectiveDomain}:${parsed.url}`;
+    const effectiveDomain = parsed.detectedDomain ?? domain;
+    const targetUrl =
+      parsed.url ??
+      (parsed.slug
+        ? parsed.slug.startsWith('http')
+          ? parsed.slug
+          : `https://www.${effectiveDomain}/${
+              parsed.slug.replace(/^\/+/, '').startsWith('d/') ||
+              parsed.slug.replace(/^\/+/, '').startsWith('oferta/') ||
+              parsed.slug.replace(/^\/+/, '').startsWith('anuncio/')
+                ? parsed.slug.replace(/^\/+/, '')
+                : `d/oferta/${parsed.slug.replace(/^\/+/, '')}`
+            }`
+        : undefined);
+
+    if (targetUrl) {
+      const cacheKey = `${effectiveDomain}:${targetUrl}`;
       const cached = this.offerIdCache.get(cacheKey);
       if (cached) {
         return cached;
       }
 
       const response = await this.httpClient.requestText({
-        url: parsed.url,
+        url: targetUrl,
         method: 'GET',
         domain: effectiveDomain,
       });
@@ -585,8 +601,10 @@ export class AtlasV1Adapter implements OlxAdapter {
       const body = response.body;
       const match =
         body.match(/"sku"\s*:\s*"(\d+)"/) ??
+        body.match(/"ad"\s*:\s*\{"id"\s*:\s*(\d+)/) ??
         body.match(/\\"ad\\"\s*:\s*\{\\"id\\"\s*:\s*(\d+)/) ??
         body.match(/"ad_id"\s*:\s*"?(\d+)"?/) ??
+        body.match(/data-id="(\d+)"/) ??
         body.match(/\/api\/v1\/offers\/(\d+)/);
 
       if (match?.[1]) {
@@ -595,9 +613,9 @@ export class AtlasV1Adapter implements OlxAdapter {
       }
 
       throw new OlxApiError(
-        `Could not resolve numeric offer ID from listing URL: ${parsed.url}`,
+        `Could not resolve numeric offer ID from listing URL: ${targetUrl}`,
         404,
-        parsed.url
+        targetUrl
       );
     }
 

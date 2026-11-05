@@ -4,6 +4,8 @@
  */
 
 import { SUPPORTED_DOMAINS, type OlxDomain } from '../config/domains.js';
+import type { SortOption } from '../types/domain.js';
+import { safeConvertPrice } from './currency.js';
 
 /**
  * Common named HTML entities encountered in OLX offer descriptions.
@@ -281,6 +283,7 @@ export interface ParsedListingIdentifier {
   numericId?: string;
   url?: string;
   detectedDomain?: OlxDomain;
+  slug?: string;
   raw: string;
 }
 
@@ -340,7 +343,7 @@ export function parseListingIdOrUrl(input: string): ParsedListingIdentifier {
     return { numericId: rawDigits[1], raw: trimmed };
   }
 
-  return { numericId: trimmed, raw: trimmed };
+  return { slug: trimmed, raw: trimmed };
 }
 
 /**
@@ -417,5 +420,104 @@ export function filterListingKeywords<T extends { title?: string; description?: 
 
     return true;
   });
+}
+
+/**
+ * Sorts an array of listing items deterministically by the requested `sortBy` criteria.
+ * Supports both `NormalizedListingSummary` / `NormalizedListingDetails` (nested `.price` object)
+ * and `BasicListingSummary` (flat `.amount`, `.currency`, `.convertedAmount` fields).
+ *
+ * @param items - Listing summaries or details to sort.
+ * @param sortBy - Sort criteria: 'relevance' (no-op), 'newest', 'price_asc', or 'price_desc'.
+ * @param comparisonCurrency - Optional target ISO currency code for cross-currency price comparison.
+ * @returns A freshly sorted shallow copy of the listings array (or original if relevance/length <= 1).
+ */
+export function sortListingItems<T>(
+  items: T[],
+  sortBy?: SortOption,
+  comparisonCurrency?: string
+): T[] {
+  if (!sortBy || sortBy === 'relevance' || items.length <= 1) {
+    return items;
+  }
+
+  if (sortBy === 'price_asc' || sortBy === 'price_desc') {
+    const getComparablePrice = (item: unknown): number | null => {
+      const record = item as {
+        price?:
+          | {
+              amount?: number | null;
+              currency?: string;
+              convertedAmount?: number | null;
+              free?: boolean;
+            }
+          | string;
+        amount?: number | null;
+        currency?: string;
+        convertedAmount?: number | null;
+      };
+
+      const p = record.price;
+      const isObjectPrice = typeof p === 'object' && p !== null;
+      if (isObjectPrice && p.free) {
+        return 0;
+      }
+
+      const converted = isObjectPrice ? p.convertedAmount : record.convertedAmount;
+      if (converted !== undefined && converted !== null) {
+        return converted;
+      }
+
+      const amount = isObjectPrice ? p.amount : record.amount;
+      if (amount === null || amount === undefined) {
+        return null;
+      }
+
+      const currency = isObjectPrice ? p.currency : record.currency;
+      if (comparisonCurrency && currency && currency !== comparisonCurrency) {
+        const safe = safeConvertPrice(amount, currency, comparisonCurrency);
+        return safe ?? amount;
+      }
+      return amount;
+    };
+
+    return [...items].sort((a, b) => {
+      const priceA = getComparablePrice(a);
+      const priceB = getComparablePrice(b);
+      if (priceA === null && priceB === null) {
+        return 0;
+      }
+      if (priceA === null) {
+        return 1;
+      }
+      if (priceB === null) {
+        return -1;
+      }
+      return sortBy === 'price_asc' ? priceA - priceB : priceB - priceA;
+    });
+  }
+
+  if (sortBy === 'newest') {
+    return [...items].sort((a, b) => {
+      const itemA = a as { createdAt?: string };
+      const itemB = b as { createdAt?: string };
+      const timeA = itemA.createdAt ? Date.parse(itemA.createdAt) : Number.NaN;
+      const timeB = itemB.createdAt ? Date.parse(itemB.createdAt) : Number.NaN;
+      const validA = !Number.isNaN(timeA);
+      const validB = !Number.isNaN(timeB);
+      if (validA && validB) {
+        return timeB - timeA;
+      }
+      if (validA && !validB) {
+        return -1;
+      }
+      if (!validA && validB) {
+        return 1;
+      }
+      return 0;
+    });
+  }
+
+  return items;
 }
 

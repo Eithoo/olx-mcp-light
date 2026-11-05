@@ -9,7 +9,7 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { DEFAULT_DOMAIN, SUPPORTED_DOMAINS } from '../config/domains.js';
+import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import type { MessagingService } from '../features/messaging.js';
 import { executeToolHandler } from './response.js';
 
@@ -25,9 +25,11 @@ export function registerMessagingTools(
     'List direct message conversation threads and unread counts for the authenticated OLX user.',
     {
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
       limit: z
         .number()
         .int()
@@ -43,7 +45,9 @@ export function registerMessagingTools(
         .describe('Pagination offset (default: 0)'),
     },
     async ({ domain, limit, offset }) =>
-      executeToolHandler(() => messagingService.listThreads(domain, limit, offset))
+      executeToolHandler(() =>
+        messagingService.listThreads(resolveSingleDomain(domain), limit, offset)
+      )
   );
 
   server.tool(
@@ -55,9 +59,11 @@ export function registerMessagingTools(
         .min(1)
         .describe('Conversation thread ID (obtained from list_messages)'),
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
       limit: z
         .number()
         .int()
@@ -73,7 +79,9 @@ export function registerMessagingTools(
         .describe('Pagination offset (default: 0)'),
     },
     async ({ thread_id, domain, limit, offset }) =>
-      executeToolHandler(() => messagingService.readThread(thread_id, domain, limit, offset))
+      executeToolHandler(() =>
+        messagingService.readThread(thread_id, resolveSingleDomain(domain), limit, offset)
+      )
   );
 
   server.tool(
@@ -83,11 +91,15 @@ export function registerMessagingTools(
       thread_id: z.string().min(1).describe('Conversation thread ID'),
       text: z.string().min(1).max(4000).describe('Message text to send'),
       domain: z
-        .enum(SUPPORTED_DOMAINS)
+        .string()
         .default(DEFAULT_DOMAIN)
-        .describe('OLX marketplace domain (default: olx.pl)'),
+        .describe(
+          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+        ),
     },
     async ({ thread_id, text, domain }) =>
-      executeToolHandler(() => messagingService.sendMessage(thread_id, text, domain))
+      executeToolHandler(() =>
+        messagingService.sendMessage(thread_id, text, resolveSingleDomain(domain))
+      )
   );
 }
