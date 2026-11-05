@@ -154,6 +154,8 @@ export class PanameraAdapter implements OlxAdapter {
             priceFilter.originalCurrency
           ),
           convertedCurrency: priceFilter.originalCurrency,
+          targetCurrency: priceFilter.originalCurrency,
+          isConverted: priceFilter.isConverted,
         },
       }));
     }
@@ -214,7 +216,7 @@ export class PanameraAdapter implements OlxAdapter {
     const offset = Math.max(params.offset ?? 0, 0);
 
     const response = await this.httpClient.requestJson<PanameraSearchResponse>({
-      url: `${config.baseUrl}/api/v2/users/${encodeURIComponent(String(params.userId))}/items`,
+      url: `${config.baseUrl}/api/v2/users/${encodeURIComponent(String(params.userId).trim())}/items`,
       method: 'GET',
       domain,
       searchParams: {

@@ -394,8 +394,14 @@ export class AdapterRegistry {
       const timeB = b.createdAt ? Date.parse(b.createdAt) : Number.NaN;
       const validA = !Number.isNaN(timeA);
       const validB = !Number.isNaN(timeB);
-      if (validA && validB && timeA !== timeB) {
+      if (validA && validB) {
         return timeB - timeA;
+      }
+      if (validA && !validB) {
+        return -1;
+      }
+      if (!validA && validB) {
+        return 1;
       }
       return 0;
     });

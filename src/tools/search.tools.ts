@@ -13,12 +13,14 @@ import { z } from 'zod';
 import type { AdapterRegistry } from '../adapters/base.js';
 import {
   DEFAULT_DOMAIN,
+  getDomainConfig,
   isMultiDomainSelector,
   type OlxDomain,
   resolveSingleDomain,
 } from '../config/domains.js';
 import {
   type BasicSearchResult,
+  type DomainSearchSummary,
   ITEM_CONDITIONS,
   type NormalizedMultiSearchResult,
   type NormalizedPrice,
@@ -27,7 +29,11 @@ import {
   SORT_OPTIONS,
 } from '../types/domain.js';
 import { safeConvertPrice } from '../utils/currency.js';
-import { extractDomainFromUrl, filterListingKeywords } from '../utils/formatters.js';
+import {
+  extractDomainFromUrl,
+  filterListingKeywords,
+  sortListingItems,
+} from '../utils/formatters.js';
 import { executeToolHandler, withExtraContent } from './response.js';
 
 /**
@@ -255,10 +261,20 @@ export function registerSearchTools(
         .describe(
           'Require all of these terms in the listing title (case-insensitive)'
         ),
+      category: z
+        .string()
+        .optional()
+        .describe('Optional category ID or category slug (e.g. "elektronika", "2182")'),
       location: z
         .union([z.number(), z.string()])
         .optional()
         .describe('Optional city/region name or ID (e.g. "Warszawa", "Lisboa")'),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe('Pagination offset (default: 0)'),
       sort_by: z
         .enum(SORT_OPTIONS)
         .default('newest')
@@ -280,7 +296,9 @@ export function registerSearchTools(
       currency,
       exclude_terms,
       require_all_terms,
+      category,
       location,
+      offset,
       sort_by,
       limit,
     }) =>
@@ -301,7 +319,9 @@ export function registerSearchTools(
             minPrice: min_price,
             maxPrice: max_price,
             currency,
+            categoryId: category,
             cityId: location,
+            offset,
             sortBy: sort_by,
             limit: fetchLimit,
           });
@@ -332,7 +352,9 @@ export function registerSearchTools(
             minPrice: min_price,
             maxPrice: max_price,
             currency,
+            categoryId: category,
             cityId: location,
+            offset,
             sortBy: sort_by,
             limit: fetchLimit,
           });
@@ -349,8 +371,9 @@ export function registerSearchTools(
           filteredListings,
           currency
         );
+        const sortedListings = sortListingItems(normalizedListings, sort_by, currency);
         const consolidatedListings =
-          limit !== undefined ? normalizedListings.slice(0, limit) : normalizedListings;
+          limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
 
         const consolidatedResult: NormalizedSearchResult = {
           domain: resolvedDomain,
@@ -360,8 +383,12 @@ export function registerSearchTools(
             deduplicatedListings.length
           ),
           returnedCount: consolidatedListings.length,
-          offset: 0,
+          offset: offset ?? 0,
           limit: limit ?? consolidatedListings.length,
+          resolvedCategoryId: subResults.find((r) => r.resolvedCategoryId)?.resolvedCategoryId,
+          resolvedCityId: subResults.find((r) => r.resolvedCityId)?.resolvedCityId,
+          resolvedRegionId: subResults.find((r) => r.resolvedRegionId)?.resolvedRegionId,
+          priceFilter: subResults.find((r) => r.priceFilter)?.priceFilter,
           listings: consolidatedListings,
         };
 
@@ -653,13 +680,63 @@ export function registerSearchTools(
             filteredListings,
             currency
           );
+          const sortedListings = sortListingItems(normalizedListings, sort_by, currency);
           const consolidatedListings =
-            limit !== undefined ? normalizedListings.slice(0, limit) : normalizedListings;
+            limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
+
+          const allSucceededDomains = Array.from(
+            new Set(subResults.flatMap((r) => r.succeededDomains))
+          );
+
+          const resultsByDomain: Partial<Record<OlxDomain, DomainSearchSummary>> = {};
+          for (const d of allSucceededDomains) {
+            const config = getDomainConfig(d);
+            const domainAllListings = subResults.flatMap(
+              (r) => r.resultsByDomain?.[d]?.listings ?? []
+            );
+            const domainDedupListings = deduplicateListings(domainAllListings, d);
+            const domainFiltered = filterListingKeywords(domainDedupListings, {
+              excludeTerms: exclude_terms,
+              requireAllTerms: require_all_terms,
+            });
+            const domainNormalized = applyCurrencyNormalizationToListings(domainFiltered, currency);
+            const domainSorted = sortListingItems(domainNormalized, sort_by, currency);
+            const domainFinalListings =
+              limit !== undefined ? domainSorted.slice(0, limit) : domainSorted;
+
+            const domainTotalCount = Math.max(
+              subResults.reduce((acc, r) => acc + (r.resultsByDomain?.[d]?.totalCount ?? 0), 0),
+              domainDedupListings.length
+            );
+
+            const domainPriceFilter = subResults.find(
+              (r) => r.resultsByDomain?.[d]?.priceFilter
+            )?.resultsByDomain?.[d]?.priceFilter;
+
+            resultsByDomain[d] = {
+              domain: d,
+              countryName: config.countryName,
+              currency: config.currency,
+              totalCount: domainTotalCount,
+              returnedCount: domainFinalListings.length,
+              ...(domainPriceFilter ? { priceFilter: domainPriceFilter } : {}),
+              listings: domainFinalListings,
+            };
+          }
+
+          const seenFailed = new Set<string>();
+          const dedupedFailedDomains = subResults
+            .flatMap((r) => r.failedDomains)
+            .filter((f) => {
+              if (seenFailed.has(f.domain)) return false;
+              seenFailed.add(f.domain);
+              return true;
+            });
 
           const consolidatedResult: NormalizedMultiSearchResult = {
             domains: subResults[0]?.domains ?? [],
-            succeededDomains: Array.from(new Set(subResults.flatMap((r) => r.succeededDomains))),
-            failedDomains: subResults.flatMap((r) => r.failedDomains),
+            succeededDomains: allSucceededDomains,
+            failedDomains: dedupedFailedDomains,
             errorsByDomain: Object.assign({}, ...subResults.map((r) => r.errorsByDomain)),
             query: searchQueries.join(', '),
             ...(currency ? { requestedCurrency: currency } : {}),
@@ -670,7 +747,7 @@ export function registerSearchTools(
               deduplicatedListings.length
             ),
             returnedCount: consolidatedListings.length,
-            resultsByDomain: subResults[0]?.resultsByDomain ?? {},
+            resultsByDomain,
             listings: consolidatedListings,
           };
 
@@ -721,6 +798,7 @@ export function registerSearchTools(
 
           singleResult.listings = finalItems;
           singleResult.returnedCount = finalItems.length;
+          singleResult.limit = limit ?? singleResult.limit;
 
           if (include_images) {
             const imageBlocks = await adapterRegistry.fetchListingImageBlocks(singleResult.listings, {
@@ -771,8 +849,9 @@ export function registerSearchTools(
           filteredListings,
           currency
         );
+        const sortedListings = sortListingItems(normalizedListings, sort_by, currency);
         const consolidatedListings =
-          limit !== undefined ? normalizedListings.slice(0, limit) : normalizedListings;
+          limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
 
         const consolidatedResult: NormalizedSearchResult = {
           domain: resolvedDomain,
