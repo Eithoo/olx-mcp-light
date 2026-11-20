@@ -641,7 +641,7 @@ describe('AtlasV1Adapter 403 WAF Fallback & __PRERENDERED_STATE__ Extraction', (
       expect(requestedUrls.some((url) => url.includes('evil.example'))).toBe(false);
     });
 
-    it('rejects off-domain redirects during Tier 3 HTML fallback with INVALID_LISTING_URL', async () => {
+    it('rejects HTTPS off-domain redirects during Tier 3 HTML fallback without fetching the off-domain host', async () => {
       mockRequester
         .mockResolvedValueOnce(createWaf403Response())
         .mockResolvedValueOnce({
@@ -651,7 +651,7 @@ describe('AtlasV1Adapter 403 WAF Fallback & __PRERENDERED_STATE__ Extraction', (
         })
         .mockResolvedValueOnce({
           statusCode: 302,
-          headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+          headers: { location: 'https://evil.example/steal-data' },
           body: '',
         });
 
@@ -662,7 +662,243 @@ describe('AtlasV1Adapter 403 WAF Fallback & __PRERENDERED_STATE__ Extraction', (
         expect(error).toBeInstanceOf(OlxError);
         expect((error as OlxError).code).toBe('INVALID_LISTING_URL');
       }
+
       expect(mockRequester).toHaveBeenCalledTimes(3);
+      const requestedUrls = mockRequester.mock.calls.map((call) => String(call[0].url));
+      expect(requestedUrls.some((url) => url.includes('evil.example'))).toBe(false);
+    });
+
+    it('rejects HTTP protocol downgrade redirects to OLX hosts during Tier 3 HTML fallback without fetching the insecure URL', async () => {
+      mockRequester
+        .mockResolvedValueOnce(createWaf403Response())
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 301,
+          headers: { location: 'http://www.olx.pl/d/oferta/downgrade-iid-12345.html' },
+          body: '',
+        });
+
+      try {
+        await adapter.getListingDetails('https://www.olx.pl/d/oferta/item-iid-12345', 'olx.pl');
+        expect.unreachable('Expected INVALID_LISTING_URL to be thrown');
+      } catch (error) {
+        expect(error).toBeInstanceOf(OlxError);
+        expect((error as OlxError).code).toBe('INVALID_LISTING_URL');
+      }
+
+      expect(mockRequester).toHaveBeenCalledTimes(3);
+      const requestedUrls = mockRequester.mock.calls.map((call) => String(call[0].url));
+      expect(requestedUrls.some((url) => url.startsWith('http://'))).toBe(false);
+    });
+  });
+
+  describe('Edge-Case Hardening (CodeRabbit Review)', () => {
+    it('continues scanning across multiple window.__PRERENDERED_STATE__ assignments when earlier objects lack state.ad.ad', () => {
+      const validState = createSamplePrerenderedState({ id: 445566 });
+      const html = [
+        '<script>window.__PRERENDERED_STATE__ = {"categories":{"list":[]}};</script>',
+        `<script>window.__PRERENDERED_STATE__ = ${JSON.stringify(JSON.stringify({ user: {} }))};</script>`,
+        `<script>window.__PRERENDERED_STATE__ = ${JSON.stringify(validState)};</script>`,
+      ].join('');
+
+      const details = extractPrerenderedOfferDetails(html, 'olx.pl', 'https://www.olx.pl/fallback');
+      expect(details?.id).toBe('445566');
+    });
+
+    it('rejects non-primitive ad.id and ad.user.id and omits empty/non-string seller fields cleanly', () => {
+      const badAdIdHtml = `<script>window.__PRERENDERED_STATE__=${JSON.stringify({
+        ad: { ad: { id: { nested: 1 }, title: 'Bad ID' } },
+      })}</script>`;
+      expect(extractPrerenderedOfferDetails(badAdIdHtml, 'olx.pl', 'https://www.olx.pl/fb')).toBeUndefined();
+
+      const badUserHtml = `<script>window.__PRERENDERED_STATE__=${JSON.stringify(
+        createSamplePrerenderedState({
+          id: 555,
+          user: { id: true, name: 'Bot', company_name: 'Acme' },
+        })
+      )}</script>`;
+      const detailsBadUser = extractPrerenderedOfferDetails(badUserHtml, 'olx.pl', 'https://www.olx.pl/fb');
+      expect(detailsBadUser?.id).toBe('555');
+      expect(detailsBadUser?.seller).toBeUndefined();
+
+      const emptySellerFieldsHtml = `<script>window.__PRERENDERED_STATE__=${JSON.stringify(
+        createSamplePrerenderedState({
+          id: 556,
+          user: {
+            id: 42,
+            name: '   ',
+            companyName: 123,
+            company_name: '   ',
+            created: '',
+            lastSeen: null,
+            photo: '',
+            logo: 999,
+          },
+        })
+      )}</script>`;
+      const detailsCleanSeller = extractPrerenderedOfferDetails(
+        emptySellerFieldsHtml,
+        'olx.pl',
+        'https://www.olx.pl/fb'
+      );
+      expect(detailsCleanSeller?.seller).toEqual({
+        id: '42',
+        name: 'OLX User',
+        isBusiness: false,
+      });
+    });
+
+    it('skips null/malformed candidate rows in search fallback and preserves full offerCache when search match lacks description', async () => {
+      const fullOffer = createSampleAtlasOffer({
+        id: 778899,
+        title: 'Full Cached Offer',
+        description: '<p>Full cached description</p>',
+      });
+      const incompleteMatch = {
+        ...createSampleAtlasOffer({ id: 778899, title: 'Incomplete Search Match' }),
+        description: undefined,
+      };
+
+      mockRequester
+        // Populate offerCache with full offer via searchListings
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [fullOffer], metadata: { total_elements: 1 } }),
+        })
+        // Direct 403
+        .mockResolvedValueOnce(createWaf403Response())
+        // Tier 1 search returns null rows + incomplete match (no description)
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [null, { id: null }, incompleteMatch] }),
+        });
+
+      await adapter.searchListings({ query: 'full', domain: 'olx.pl' });
+      const details = await adapter.getListingDetails('778899', 'olx.pl');
+
+      // Preserved full cached description instead of overwriting offerCache with incomplete match
+      expect(details.description).toBe('Full cached description');
+      expect(details.title).toBe('Full Cached Offer');
+    });
+
+    it('falls back to normalized incomplete search match only when Tier 2 cache and Tier 3 HTML yield nothing', async () => {
+      const incompleteMatch = {
+        ...createSampleAtlasOffer({ id: 889900, title: 'Summary Only Offer' }),
+        description: undefined,
+      };
+
+      mockRequester
+        .mockResolvedValueOnce(createWaf403Response())
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [null, incompleteMatch] }),
+        });
+
+      const details = await adapter.getListingDetails('889900', 'olx.pl');
+      expect(details.id).toBe('889900');
+      expect(details.title).toBe('Summary Only Offer');
+      expect(details.description).toBe('');
+    });
+
+    it('compares large (>MAX_SAFE_INTEGER) and zero-padded numeric IDs without IEEE-754 precision loss', async () => {
+      // 9007199254740993 vs 9007199254740992 have identical Number() values!
+      const mismatchedLargeState = createSamplePrerenderedState({ id: '9007199254740992' });
+      const htmlMismatch = `<script>window.__PRERENDERED_STATE__=${JSON.stringify(mismatchedLargeState)}</script>`;
+
+      mockRequester
+        .mockResolvedValueOnce(createWaf403Response())
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: htmlMismatch,
+        });
+
+      await expect(
+        adapter.getListingDetails('https://www.olx.pl/d/oferta/big-iid-9007199254740993.html', 'olx.pl')
+      ).rejects.toMatchObject({ name: 'OlxApiError', statusCode: 404 });
+
+      // Leading-zero padded numeric ID matches unpadded ID cleanly
+      const paddedState = createSamplePrerenderedState({ id: '001009487607' });
+      const htmlPadded = `<script>window.__PRERENDERED_STATE__=${JSON.stringify(paddedState)}</script>`;
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: htmlPadded,
+        });
+
+      const matched = await adapter.getListingDetails(
+        'https://www.olx.pl/d/oferta/padded-iid-1009487607.html',
+        'olx.pl'
+      );
+      expect(matched.id).toBe('001009487607');
+    });
+
+    it('supports Tier 3 HTML fallback for bare slugs after 5-minute cache TTL expires', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-20T12:00:00Z'));
+
+      const state = createSamplePrerenderedState({ id: 1009487607 });
+      const html = `<html><script>window.__PRERENDERED_STATE__=${JSON.stringify(state)}</script></html>`;
+
+      mockRequester
+        // 1st call: resolveOfferId fetches HTML -> direct 403 -> search empty -> Tier 2 hits prerenderedDetailsCache
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: html,
+        })
+        .mockResolvedValueOnce(createWaf403Response())
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        });
+
+      const first = await adapter.getListingDetails('lenovo-t540p-ID16jHQb.html', 'olx.pl');
+      expect(first.id).toBe('1009487607');
+      expect(mockRequester).toHaveBeenCalledTimes(3);
+
+      // Advance 6 minutes so prerenderedDetailsCache TTL (5m) and WAF cooldown expire,
+      // while offerIdCache retains the resolved bare-slug URL metadata
+      vi.advanceTimersByTime(6 * 60_000);
+
+      mockRequester
+        .mockResolvedValueOnce(createWaf403Response())
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: html,
+        });
+
+      const second = await adapter.getListingDetails('lenovo-t540p-ID16jHQb.html', 'olx.pl');
+      expect(second.id).toBe('1009487607');
+      expect(mockRequester).toHaveBeenCalledTimes(6);
+      expect(mockRequester.mock.calls[5]![0].url).toBe(
+        'https://www.olx.pl/d/oferta/lenovo-t540p-ID16jHQb.html'
+      );
     });
   });
 });

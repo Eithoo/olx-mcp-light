@@ -190,6 +190,60 @@ function scanJsonObjectLiteralEnd(html: string, startBraceIdx: number): number {
   return -1;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function hasPrerenderedAd(candidate: unknown): candidate is Record<string, unknown> {
+  if (!isPlainObject(candidate)) {
+    return false;
+  }
+  const adContainer = candidate.ad;
+  if (!isPlainObject(adContainer)) {
+    return false;
+  }
+  return isPlainObject(adContainer.ad);
+}
+
+function isValidIdValue(value: unknown): value is string | number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value);
+  }
+  if (typeof value === 'string') {
+    return value.trim().length > 0;
+  }
+  return false;
+}
+
+function pickNonEmptyString(...values: unknown[]): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function normalizeNumericIdString(value: string): string {
+  return value.replace(/^0+/, '') || '0';
+}
+
+function offerIdsMatch(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+    return normalizeNumericIdString(a) === normalizeNumericIdString(b);
+  }
+  return false;
+}
+
+interface ResolvedOfferIdMeta {
+  readonly offerId: string;
+  readonly resolvedDomain: OlxDomain;
+  readonly listingUrl?: string;
+}
+
 function parsePrerenderedState(html: string): Record<string, unknown> | undefined {
   const marker = 'window.__PRERENDERED_STATE__';
   let searchFrom = 0;
@@ -225,8 +279,8 @@ function parsePrerenderedState(html: string): Record<string, unknown> | undefine
       try {
         const outer = JSON.parse(html.slice(pos, end)) as unknown;
         const inner = typeof outer === 'string' ? (JSON.parse(outer) as unknown) : outer;
-        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
-          return inner as Record<string, unknown>;
+        if (hasPrerenderedAd(inner)) {
+          return inner;
         }
       } catch {
         // Malformed literal; continue scanning in case another assignment follows
@@ -242,8 +296,8 @@ function parsePrerenderedState(html: string): Record<string, unknown> | undefine
       }
       try {
         const parsed = JSON.parse(html.slice(pos, end)) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
+        if (hasPrerenderedAd(parsed)) {
+          return parsed;
         }
       } catch {
         // Malformed object literal; continue scanning
@@ -274,17 +328,17 @@ export function extractPrerenderedOfferDetails(
   }
 
   const adContainer = state.ad;
-  if (!adContainer || typeof adContainer !== 'object' || Array.isArray(adContainer)) {
+  if (!isPlainObject(adContainer)) {
     return undefined;
   }
 
-  const rawAd = (adContainer as { ad?: unknown }).ad;
-  if (!rawAd || typeof rawAd !== 'object' || Array.isArray(rawAd)) {
+  const rawAd = adContainer.ad;
+  if (!isPlainObject(rawAd)) {
     return undefined;
   }
 
   const ad = rawAd as PrerenderedAd;
-  if (ad.id === undefined || ad.id === null || String(ad.id).trim() === '') {
+  if (!isValidIdValue(ad.id)) {
     return undefined;
   }
 
@@ -442,29 +496,29 @@ export function extractPrerenderedOfferDetails(
   const isBusiness = Boolean(ad.isBusiness);
   const deliveryAvailable = Boolean(ad.delivery?.rock?.active);
 
-  const seller: NormalizedSeller | undefined =
-    ad.user && ad.user.id !== undefined && ad.user.id !== null
-      ? {
-          id: String(ad.user.id),
-          name: typeof ad.user.name === 'string' && ad.user.name ? ad.user.name : 'OLX User',
-          isBusiness,
-          ...(ad.user.isOnline !== undefined
-            ? { isOnline: Boolean(ad.user.isOnline) }
-            : ad.user.is_online !== undefined
-              ? { isOnline: Boolean(ad.user.is_online) }
-              : {}),
-          ...(ad.user.companyName || ad.user.company_name
-            ? { companyName: ad.user.companyName || ad.user.company_name }
-            : {}),
-          ...(typeof ad.user.created === 'string' ? { memberSince: ad.user.created } : {}),
-          ...(typeof ad.user.lastSeen === 'string' || typeof ad.user.last_seen === 'string'
-            ? { lastSeen: ad.user.lastSeen ?? ad.user.last_seen }
-            : {}),
-          ...((ad.user.photo ?? ad.user.logo)
-            ? { avatarUrl: (ad.user.photo ?? ad.user.logo) as string }
-            : {}),
-        }
-      : undefined;
+  let seller: NormalizedSeller | undefined = undefined;
+  const rawUser = isPlainObject(ad.user) ? (ad.user as PrerenderedUser) : undefined;
+  if (rawUser && isValidIdValue(rawUser.id)) {
+    const companyName = pickNonEmptyString(rawUser.companyName, rawUser.company_name);
+    const memberSince = pickNonEmptyString(rawUser.created);
+    const lastSeen = pickNonEmptyString(rawUser.lastSeen, rawUser.last_seen);
+    const avatarUrl = pickNonEmptyString(rawUser.photo, rawUser.logo);
+
+    seller = {
+      id: String(rawUser.id),
+      name: pickNonEmptyString(rawUser.name) ?? 'OLX User',
+      isBusiness,
+      ...(rawUser.isOnline !== undefined
+        ? { isOnline: Boolean(rawUser.isOnline) }
+        : rawUser.is_online !== undefined
+          ? { isOnline: Boolean(rawUser.is_online) }
+          : {}),
+      ...(companyName !== undefined ? { companyName } : {}),
+      ...(memberSince !== undefined ? { memberSince } : {}),
+      ...(lastSeen !== undefined ? { lastSeen } : {}),
+      ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+    };
+  }
 
   const contactOptions = ad.contact
     ? {
@@ -524,7 +578,7 @@ export class AtlasV1Adapter implements OlxAdapter {
   private readonly locationCache = new LruCache<string, ResolvedLocationResult>(500);
   private readonly categoryCache = new LruCache<string, number>(500);
   private readonly breadcrumbCache = new LruCache<string, CategorySuggestion>(500);
-  private readonly offerIdCache = new LruCache<string, string>(500);
+  private readonly offerIdCache = new LruCache<string, ResolvedOfferIdMeta>(500);
   private readonly offerCache = new LruCache<string, AtlasOffer>(200, 5 * 60_000);
   private readonly prerenderedDetailsCache = new LruCache<string, NormalizedListingDetails>(
     100,
@@ -608,7 +662,7 @@ export class AtlasV1Adapter implements OlxAdapter {
 
     const offers = Array.isArray(response.data) ? response.data : [];
     for (const offer of offers) {
-      if (offer.description !== undefined) {
+      if (offer && typeof offer === 'object' && offer.id != null && offer.description !== undefined) {
         this.offerCache.set(`${domain}:${offer.id}`, offer);
       }
     }
@@ -959,44 +1013,47 @@ export class AtlasV1Adapter implements OlxAdapter {
     listingIdOrUrl: string,
     domain: OlxDomain = DEFAULT_DOMAIN
   ): Promise<NormalizedListingDetails> {
-    const effectiveDomain = extractDomainFromUrl(listingIdOrUrl) ?? domain;
-    const config = getDomainConfig(effectiveDomain);
-    const parsed = parseListingIdOrUrl(listingIdOrUrl);
-    const offerId = await this.resolveOfferId(listingIdOrUrl, effectiveDomain);
+    const initialDomain = extractDomainFromUrl(listingIdOrUrl) ?? domain;
+    const { offerId, resolvedDomain, listingUrl } = await this.resolveOfferIdWithMeta(
+      listingIdOrUrl,
+      initialDomain
+    );
+    const config = getDomainConfig(resolvedDomain);
     const directUrl = `${config.baseUrl}/api/v1/offers/${encodeURIComponent(offerId)}`;
 
     let wafError: unknown = undefined;
-    const blockedUntil = this.directOfferBlockedUntil.get(effectiveDomain) ?? 0;
+    const blockedUntil = this.directOfferBlockedUntil.get(resolvedDomain) ?? 0;
 
     if (blockedUntil <= Date.now()) {
       try {
         const response = await this.httpClient.requestJson<AtlasSingleOfferResponse>({
           url: directUrl,
           method: 'GET',
-          domain: effectiveDomain,
+          domain: resolvedDomain,
         });
 
         if (!response.data) {
           throw new OlxApiError(
-            `Offer ${offerId} not found on ${effectiveDomain}`,
+            `Offer ${offerId} not found on ${resolvedDomain}`,
             404,
             `${config.baseUrl}/api/v1/offers/${offerId}`
           );
         }
 
-        this.offerCache.set(`${effectiveDomain}:${offerId}`, response.data);
-        return this.normalizeOfferDetails(response.data, effectiveDomain);
+        const normalized = this.normalizeOfferDetails(response.data, resolvedDomain);
+        this.offerCache.set(`${resolvedDomain}:${offerId}`, response.data);
+        return normalized;
       } catch (error) {
         if (
           error instanceof OlxWafError ||
           (error instanceof OlxApiError && error.statusCode === 403)
         ) {
           this.directOfferBlockedUntil.set(
-            effectiveDomain,
+            resolvedDomain,
             Date.now() + DIRECT_OFFER_WAF_COOLDOWN_MS
           );
           logger.warn(
-            `Direct offer endpoint blocked (HTTP 403/WAF) on ${effectiveDomain} for offer ${offerId}; using fallback tiers for ${DIRECT_OFFER_WAF_COOLDOWN_MS}ms`,
+            `Direct offer endpoint blocked (HTTP 403/WAF) on ${resolvedDomain} for offer ${offerId}; using fallback tiers for ${DIRECT_OFFER_WAF_COOLDOWN_MS}ms`,
             error
           );
           wafError = error;
@@ -1009,12 +1066,13 @@ export class AtlasV1Adapter implements OlxAdapter {
     // Fallback Tier 1: Search API exact-ID query
     let searchFallbackSucceeded = false;
     let searchFallbackError: unknown = undefined;
+    let incompleteSearchFallback: NormalizedListingDetails | undefined = undefined;
 
     try {
       const searchResponse = await this.httpClient.requestJson<AtlasOfferSearchResponse>({
         url: `${config.baseUrl}/api/v1/offers/`,
         method: 'GET',
-        domain: effectiveDomain,
+        domain: resolvedDomain,
         searchParams: {
           query: offerId,
           limit: 10,
@@ -1023,42 +1081,44 @@ export class AtlasV1Adapter implements OlxAdapter {
       searchFallbackSucceeded = true;
 
       const candidates = Array.isArray(searchResponse.data) ? searchResponse.data : [];
-      const matched = candidates.find((offer) => String(offer.id) === String(offerId));
+      const matched = candidates.find(
+        (offer) =>
+          Boolean(offer && typeof offer === 'object' && offer.id != null) &&
+          offerIdsMatch(String(offer.id), String(offerId))
+      );
       if (matched) {
-        this.offerCache.set(`${effectiveDomain}:${offerId}`, matched);
-        return this.normalizeOfferDetails(matched, effectiveDomain);
+        const normalizedMatched = this.normalizeOfferDetails(matched, resolvedDomain);
+        if (matched.description !== undefined) {
+          this.offerCache.set(`${resolvedDomain}:${offerId}`, matched);
+          return normalizedMatched;
+        }
+        incompleteSearchFallback = normalizedMatched;
       }
     } catch (error) {
       searchFallbackError = error;
     }
 
     // Fallback Tier 2: Short-TTL in-memory caches
-    const cachedOffer = this.offerCache.get(`${effectiveDomain}:${offerId}`);
+    const cachedOffer = this.offerCache.get(`${resolvedDomain}:${offerId}`);
     if (cachedOffer) {
-      return this.normalizeOfferDetails(cachedOffer, effectiveDomain);
+      return this.normalizeOfferDetails(cachedOffer, resolvedDomain);
     }
 
-    const cachedPrerendered = this.prerenderedDetailsCache.get(`${effectiveDomain}:${offerId}`);
+    const cachedPrerendered = this.prerenderedDetailsCache.get(`${resolvedDomain}:${offerId}`);
     if (cachedPrerendered) {
       return cachedPrerendered;
     }
 
     // Fallback Tier 3: SSRF-validated HTML __PRERENDERED_STATE__
-    if (parsed.url && parsed.detectedDomain) {
-      const validated = validateOlxHttpsUrl(parsed.url);
+    if (listingUrl) {
+      const validated = validateOlxHttpsUrl(listingUrl);
       try {
         const { html, finalUrl, finalDomain } = await this.fetchValidatedListingHtml(
           validated.url,
           validated.domain
         );
         const details = extractPrerenderedOfferDetails(html, finalDomain, finalUrl);
-        if (
-          details &&
-          (String(details.id) === String(offerId) ||
-            (/^\d+$/.test(details.id) &&
-              /^\d+$/.test(offerId) &&
-              Number(details.id) === Number(offerId)))
-        ) {
+        if (details && offerIdsMatch(details.id, offerId)) {
           this.prerenderedDetailsCache.set(`${finalDomain}:${offerId}`, details);
           return details;
         }
@@ -1073,9 +1133,13 @@ export class AtlasV1Adapter implements OlxAdapter {
       }
     }
 
+    if (incompleteSearchFallback) {
+      return incompleteSearchFallback;
+    }
+
     if (searchFallbackSucceeded) {
       throw new OlxApiError(
-        `Offer ${offerId} not found on ${effectiveDomain} (direct endpoint WAF-blocked and search fallback returned no exact match)`,
+        `Offer ${offerId} not found on ${resolvedDomain} (direct endpoint WAF-blocked and search fallback returned no exact match)`,
         404,
         directUrl
       );
@@ -1107,7 +1171,7 @@ export class AtlasV1Adapter implements OlxAdapter {
 
     const offers = Array.isArray(response.data) ? response.data : [];
     for (const offer of offers) {
-      if (offer.description !== undefined) {
+      if (offer && typeof offer === 'object' && offer.id != null && offer.description !== undefined) {
         this.offerCache.set(`${domain}:${offer.id}`, offer);
       }
     }
@@ -1200,12 +1264,28 @@ export class AtlasV1Adapter implements OlxAdapter {
     listingIdOrUrl: string,
     domain: OlxDomain = DEFAULT_DOMAIN
   ): Promise<string> {
+    const { offerId } = await this.resolveOfferIdWithMeta(listingIdOrUrl, domain);
+    return offerId;
+  }
+
+  /**
+   * Internal offer ID resolver that also returns the canonical resolved `OlxDomain`
+   * and validated OLX listing HTML URL (when available) for downstream fallbacks.
+   */
+  private async resolveOfferIdWithMeta(
+    listingIdOrUrl: string,
+    domain: OlxDomain = DEFAULT_DOMAIN
+  ): Promise<ResolvedOfferIdMeta> {
     const parsed = parseListingIdOrUrl(listingIdOrUrl);
+    const effectiveDomain = parsed.detectedDomain ?? domain;
     if (parsed.numericId) {
-      return parsed.numericId;
+      return {
+        offerId: parsed.numericId,
+        resolvedDomain: effectiveDomain,
+        listingUrl: parsed.url && parsed.detectedDomain ? parsed.url : undefined,
+      };
     }
 
-    const effectiveDomain = parsed.detectedDomain ?? domain;
     let initialUrl: string | undefined = undefined;
 
     if (parsed.url) {
@@ -1247,7 +1327,16 @@ export class AtlasV1Adapter implements OlxAdapter {
         effectiveDomain
       );
 
-      const prerenderedDetails = extractPrerenderedOfferDetails(html, finalDomain, finalUrl);
+      let prerenderedDetails: NormalizedListingDetails | undefined = undefined;
+      try {
+        prerenderedDetails = extractPrerenderedOfferDetails(html, finalDomain, finalUrl);
+      } catch (error) {
+        logger.warn(
+          `Failed to extract __PRERENDERED_STATE__ during offer ID resolution for ${finalUrl}`,
+          error
+        );
+      }
+
       const match =
         html.match(/"sku"\s*:\s*"(\d+)"/) ??
         html.match(/"ad"\s*:\s*\{"id"\s*:\s*(\d+)/) ??
@@ -1263,11 +1352,16 @@ export class AtlasV1Adapter implements OlxAdapter {
           : undefined);
 
       if (resolvedId) {
-        this.offerIdCache.set(cacheKey, resolvedId);
-        if (prerenderedDetails && String(prerenderedDetails.id) === String(resolvedId)) {
+        const meta: ResolvedOfferIdMeta = {
+          offerId: resolvedId,
+          resolvedDomain: finalDomain,
+          listingUrl: finalUrl,
+        };
+        this.offerIdCache.set(cacheKey, meta);
+        if (prerenderedDetails && offerIdsMatch(prerenderedDetails.id, resolvedId)) {
           this.prerenderedDetailsCache.set(`${finalDomain}:${resolvedId}`, prerenderedDetails);
         }
-        return resolvedId;
+        return meta;
       }
 
       throw new OlxApiError(
