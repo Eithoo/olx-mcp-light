@@ -102,10 +102,19 @@ export class AuthManager {
   private readonly storage: AuthStorage;
   /** Single-flight mutex map preventing concurrent duplicate token refreshes per domain. */
   private readonly inFlightRefreshes = new Map<OlxDomain, Promise<StoredTokenSet>>();
+  /** Monotonic per-domain generation counter to prevent stale in-flight refreshes from overwriting newer credentials. */
+  private readonly credentialGenerations = new Map<OlxDomain, number>();
 
   constructor(httpClient: OlxHttpClient, storage = new AuthStorage()) {
     this.httpClient = httpClient;
     this.storage = storage;
+  }
+
+  /**
+   * Increments the credential generation counter for `domain` when credentials are replaced or cleared.
+   */
+  private bumpCredentialGeneration(domain: OlxDomain): void {
+    this.credentialGenerations.set(domain, (this.credentialGenerations.get(domain) ?? 0) + 1);
   }
 
   /**
@@ -278,6 +287,7 @@ export class AuthManager {
     };
 
     await this.storage.saveTokens(stored);
+    this.bumpCredentialGeneration(domain);
     logger.info(`Successfully authenticated and saved tokens for ${domain}`);
 
     return this.toLoginCompleteResult(stored, now);
@@ -285,7 +295,7 @@ export class AuthManager {
 
   /**
    * Completes login via directly imported tokens (JWT, Cookie, JSON bundle, or explicit params),
-   * exchanging `refresh_token` if `access_token` is absent or already expired.
+   * exchanging `refresh_token` if `access_token` is absent, expired, or within `EXPIRY_BUFFER_MS`.
    */
   private async completeDirectTokenImport(
     domain: OlxDomain,
@@ -299,18 +309,20 @@ export class AuthManager {
     if (accessToken) {
       const decodedExpMs = decodeJwtExpiryMs(accessToken);
       const effectiveExpiresAtMs = decodedExpMs ?? parsedDirect?.expiresAtMs;
-      const isExpired = effectiveExpiresAtMs !== undefined && effectiveExpiresAtMs <= now;
+      const isExpiredOrExpiringSoon =
+        effectiveExpiresAtMs !== undefined && effectiveExpiresAtMs <= now + EXPIRY_BUFFER_MS;
 
-      if (isExpired) {
+      if (isExpiredOrExpiringSoon) {
         if (!refreshToken) {
           throw new OlxAuthError(
-            `Provided access_token for ${domain} is already expired and no refresh_token was provided. Please log in again or include refresh_token.`
+            `Provided access_token for ${domain} is already expired or expiring within 60 seconds and no refresh_token was provided. Please log in again or include refresh_token.`
           );
         }
-        stored = await this.exchangeRefreshToken(domain, refreshToken, {
+        stored = await this.requestRefreshTokenGrant(domain, refreshToken, {
           tokenType: parsedDirect?.tokenType,
           scope: parsedDirect?.scope,
         });
+        await this.storage.saveTokens(stored);
       } else {
         const expiresAt = effectiveExpiresAtMs ?? now + 3600_000;
         stored = {
@@ -325,17 +337,18 @@ export class AuthManager {
         await this.storage.saveTokens(stored);
       }
     } else if (refreshToken) {
-      stored = await this.exchangeRefreshToken(domain, refreshToken, {
+      stored = await this.requestRefreshTokenGrant(domain, refreshToken, {
         tokenType: parsedDirect?.tokenType,
         scope: parsedDirect?.scope,
       });
+      await this.storage.saveTokens(stored);
     } else {
       throw new OlxAuthError(
         'Provide either redirect_url_or_code, access_token, or refresh_token to complete login.'
       );
     }
 
-    await this.storage.clearPendingPkce(domain);
+    this.bumpCredentialGeneration(domain);
     logger.info(`Successfully imported authentication tokens for ${domain}`);
 
     return this.toLoginCompleteResult(stored, stored.obtainedAt);
@@ -396,8 +409,15 @@ export class AuthManager {
    */
   public async logout(domain?: OlxDomain): Promise<{ cleared: boolean; storagePath: string }> {
     if (domain) {
+      this.bumpCredentialGeneration(domain);
       const cleared = await this.storage.clearDomain(domain);
       return { cleared, storagePath: this.storage.getFilePath() };
+    }
+    for (const trackedDomain of new Set([
+      ...this.credentialGenerations.keys(),
+      ...this.inFlightRefreshes.keys(),
+    ])) {
+      this.bumpCredentialGeneration(trackedDomain);
     }
     await this.storage.clearAll();
     return { cleared: true, storagePath: this.storage.getFilePath() };
@@ -456,8 +476,11 @@ export class AuthManager {
   /**
    * Executes the underlying `grant_type=refresh_token` POST request against AWS Cognito
    * using the currently stored `refresh_token` for `domain`.
+   * Checks the per-domain credential generation after the network call so a stale refresh
+   * never overwrites credentials imported or cleared while the refresh was in flight.
    */
   private async performTokenRefresh(domain: OlxDomain): Promise<StoredTokenSet> {
+    const startGeneration = this.credentialGenerations.get(domain) ?? 0;
     const existing = await this.storage.getTokens(domain);
 
     if (!existing?.refreshToken) {
@@ -467,13 +490,27 @@ export class AuthManager {
     }
 
     logger.info(`Silently refreshing OLX access token for ${domain}`);
-    return this.exchangeRefreshToken(domain, existing.refreshToken, existing);
+    const updated = await this.requestRefreshTokenGrant(domain, existing.refreshToken, existing);
+
+    if ((this.credentialGenerations.get(domain) ?? 0) !== startGeneration) {
+      const newer = await this.storage.getTokens(domain);
+      if (!newer) {
+        throw new OlxAuthError(
+          `Authentication session for ${domain} was cleared while refreshing.`
+        );
+      }
+      return newer;
+    }
+
+    await this.storage.saveTokens(updated);
+    return updated;
   }
 
   /**
-   * Exchanges a `refresh_token` at `${config.authBaseUrl}/oauth2/token` and persists the resulting token set.
+   * Executes a `grant_type=refresh_token` POST at `${config.authBaseUrl}/oauth2/token`
+   * and returns the resulting `StoredTokenSet` without persisting it.
    */
-  private async exchangeRefreshToken(
+  private async requestRefreshTokenGrant(
     domain: OlxDomain,
     refreshToken: string,
     fallback?: { tokenType?: string | undefined; scope?: string | undefined }
@@ -513,7 +550,7 @@ export class AuthManager {
 
     const now = Date.now();
     const expiresInSeconds = response.expires_in ?? 3600;
-    const updated: StoredTokenSet = {
+    return {
       domain,
       accessToken: response.access_token,
       refreshToken: response.refresh_token ?? refreshToken,
@@ -522,9 +559,6 @@ export class AuthManager {
       obtainedAt: now,
       scope: response.scope ?? fallback?.scope,
     };
-
-    await this.storage.saveTokens(updated);
-    return updated;
   }
 
   /**

@@ -219,17 +219,16 @@ describe('Direct Token / Session Import Flow', () => {
   });
 
   describe('AuthManager.startLogin & AuthManager.completeLogin', () => {
+    let tempDir: string;
     let tempAuthPath: string;
     let authStorage: AuthStorage;
     let mockRequester: ReturnType<typeof vi.fn<HttpRequester>>;
     let httpClient: OlxHttpClient;
     let authManager: AuthManager;
 
-    beforeEach(() => {
-      tempAuthPath = path.join(
-        os.tmpdir(),
-        `olx-token-import-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
-      );
+    beforeEach(async () => {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'olx-auth-import-'));
+      tempAuthPath = path.join(tempDir, 'auth.json');
       authStorage = new AuthStorage(tempAuthPath);
       mockRequester = vi.fn<HttpRequester>();
       httpClient = new OlxHttpClient({
@@ -240,7 +239,7 @@ describe('Direct Token / Session Import Flow', () => {
     });
 
     afterEach(async () => {
-      await fs.unlink(tempAuthPath).catch(() => undefined);
+      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     it('startLogin instructions explain /d/callback/ auto-redirect and both import and PKCE options', async () => {
@@ -410,19 +409,101 @@ describe('Direct Token / Session Import Flow', () => {
       expect(stored?.accessToken).toBe('opaque-valid-token');
       expect(stored?.refreshToken).toBe('quoted-refresh');
     });
+
+    it('treats a JWT expiring within 60s (30s remaining) as expiring soon: rejects without refresh_token and refreshes with refresh_token', async () => {
+      const soonJwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) + 30 });
+
+      await expect(
+        authManager.completeLogin({ accessToken: soonJwt }, 'olx.pl')
+      ).rejects.toThrow(OlxAuthError);
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'refreshed-from-30s-jwt',
+          refresh_token: 'rotated-refresh-30s',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        }),
+      });
+
+      const refreshed = await authManager.completeLogin(
+        { accessToken: soonJwt, refreshToken: 'refresh-30s' },
+        'olx.pl'
+      );
+      expect(refreshed.authenticated).toBe(true);
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('refreshed-from-30s-jwt');
+    });
+
+    it('prevents an in-flight refresh for account A from overwriting account B imported via completeLogin', async () => {
+      // Seed account A with an already-expired access token and a refresh token
+      const now = Date.now();
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'account-a-expired-access',
+        refreshToken: 'account-a-refresh',
+        tokenType: 'Bearer',
+        expiresAt: now - 10_000,
+        obtainedAt: now - 3610_000,
+      });
+
+      // Defer the /oauth2/token network response for account A's refresh
+      let resolveRefresh!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          })
+      );
+
+      // Start in-flight refresh for account A
+      const refreshPromise = authManager.refreshAccessToken('olx.pl');
+
+      // Wait a microtask so performTokenRefresh has captured startGeneration and is awaiting HTTP
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Import account B while account A's refresh is still in flight
+      const accountBJwt = createTestJwt({ sub: 'account-b', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin(
+        { accessToken: accountBJwt, refreshToken: 'account-b-refresh' },
+        'olx.pl'
+      );
+
+      // Now resolve account A's stale refresh
+      resolveRefresh({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-a-stale-refreshed-access',
+          refresh_token: 'account-a-stale-refreshed-refresh',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        }),
+      });
+
+      const returnedTokens = await refreshPromise;
+      expect(returnedTokens.accessToken).toBe(accountBJwt);
+
+      // Storage must still hold account B, not account A's stale refresh result
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe(accountBJwt);
+      expect(stored?.refreshToken).toBe('account-b-refresh');
+    });
   });
 
   describe('MCP tool login_complete', () => {
+    let tempDir: string;
     let tempAuthPath: string;
     let mockRequester: ReturnType<typeof vi.fn<HttpRequester>>;
     let serverContext: OlxMcpServerContext;
     let mcpClient: Client;
 
     beforeEach(async () => {
-      tempAuthPath = path.join(
-        os.tmpdir(),
-        `olx-mcp-token-import-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
-      );
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'olx-auth-import-'));
+      tempAuthPath = path.join(tempDir, 'auth.json');
       mockRequester = vi.fn<HttpRequester>();
 
       serverContext = createOlxMcpServer({
@@ -445,7 +526,7 @@ describe('Direct Token / Session Import Flow', () => {
       await mcpClient.close();
       await serverContext.server.close();
       serverContext.httpClient.destroy();
-      await fs.unlink(tempAuthPath).catch(() => undefined);
+      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     it('accepts explicit access_token and refresh_token arguments', async () => {
