@@ -724,6 +724,25 @@ describe('Direct Token / Session Import Flow', () => {
       const stored = await authStorage.getTokens('olx.pl');
       expect(stored?.accessToken).toBe('account-a-refreshed-ok');
     });
+
+    it('aborts withAuth 401 handling without calling /oauth2/token if credentials changed during initial operation', async () => {
+      const accountAJwt = createTestJwt({ sub: 'account-a-pre', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin({ accessToken: accountAJwt, refreshToken: 'ref-a-pre' }, 'olx.pl');
+
+      const accountBJwt = createTestJwt({ sub: 'account-b-pre', exp: Math.floor(Date.now() / 1000) + 3600 });
+      const operationTokens: string[] = [];
+
+      await expect(
+        authManager.withAuth('olx.pl', async (token) => {
+          operationTokens.push(token);
+          await authManager.completeLogin({ accessToken: accountBJwt, refreshToken: 'ref-b-pre' }, 'olx.pl');
+          throw new OlxApiError('Unauthorized', 401, 'https://www.olx.pl/api/v1/users/me');
+        })
+      ).rejects.toThrow(/Credentials for olx\.pl changed during the request/i);
+
+      expect(operationTokens).toEqual([accountAJwt]);
+      expect(mockRequester).not.toHaveBeenCalled();
+    });
   });
 
   describe('MCP tool login_complete', () => {

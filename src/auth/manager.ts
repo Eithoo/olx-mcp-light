@@ -111,7 +111,10 @@ export class AuthManager {
   private readonly httpClient: OlxHttpClient;
   private readonly storage: AuthStorage;
   /** Single-flight mutex map preventing concurrent duplicate token refreshes per domain. */
-  private readonly inFlightRefreshes = new Map<OlxDomain, Promise<StoredTokenSet>>();
+  private readonly inFlightRefreshes = new Map<
+    OlxDomain,
+    Promise<{ tokens: StoredTokenSet; generation: number }>
+  >();
   /** Monotonic per-domain generation counter to prevent stale in-flight refreshes from overwriting newer credentials. */
   private readonly credentialGenerations = new Map<OlxDomain, number>();
   /** Per-domain FIFO async mutex serializing credential generation checks and storage mutations. */
@@ -561,10 +564,10 @@ export class AuthManager {
       );
     }
 
-    const refreshed = await this.refreshAccessToken(domain);
+    const refreshed = await this.refreshAccessTokenWithGeneration(domain);
     return {
-      accessToken: refreshed.accessToken,
-      generation: this.getCredentialGeneration(domain),
+      accessToken: refreshed.tokens.accessToken,
+      generation: refreshed.generation,
     };
   }
 
@@ -572,6 +575,17 @@ export class AuthManager {
    * Forces a silent OAuth 2.0 `refresh_token` grant for `domain`, deduplicating concurrent calls.
    */
   public async refreshAccessToken(domain: OlxDomain = DEFAULT_DOMAIN): Promise<StoredTokenSet> {
+    const { tokens } = await this.refreshAccessTokenWithGeneration(domain);
+    return tokens;
+  }
+
+  /**
+   * Forces a silent OAuth 2.0 `refresh_token` grant for `domain`, deduplicating concurrent calls
+   * and returning both the resulting token set and the credential generation from the final lock scope.
+   */
+  private async refreshAccessTokenWithGeneration(
+    domain: OlxDomain
+  ): Promise<{ tokens: StoredTokenSet; generation: number }> {
     const existingPromise = this.inFlightRefreshes.get(domain);
     if (existingPromise) {
       return existingPromise;
@@ -591,7 +605,9 @@ export class AuthManager {
    * Checks the per-domain credential generation inside the credential lock before saving
    * so a stale refresh never overwrites credentials imported or cleared while in flight.
    */
-  private async performTokenRefresh(domain: OlxDomain): Promise<StoredTokenSet> {
+  private async performTokenRefresh(
+    domain: OlxDomain
+  ): Promise<{ tokens: StoredTokenSet; generation: number }> {
     const { startGeneration, existing } = await this.withCredentialLock(domain, async () => ({
       startGeneration: this.getCredentialGeneration(domain),
       existing: await this.storage.getTokens(domain),
@@ -607,18 +623,19 @@ export class AuthManager {
     const updated = await this.requestRefreshTokenGrant(domain, existing.refreshToken, existing);
 
     return this.withCredentialLock(domain, async () => {
-      if (this.getCredentialGeneration(domain) !== startGeneration) {
+      const currentGeneration = this.getCredentialGeneration(domain);
+      if (currentGeneration !== startGeneration) {
         const newer = await this.storage.getTokens(domain);
         if (!newer) {
           throw new OlxAuthError(
             `Authentication session for ${domain} was cleared while refreshing.`
           );
         }
-        return newer;
+        return { tokens: newer, generation: currentGeneration };
       }
 
       await this.storage.saveTokens(updated);
-      return updated;
+      return { tokens: updated, generation: currentGeneration };
     });
   }
 
@@ -693,14 +710,19 @@ export class AuthManager {
       return await operation(token);
     } catch (error) {
       if (error instanceof OlxApiError && error.statusCode === 401) {
-        logger.warn(`Received 401 Unauthorized on ${domain}, attempting token refresh and retry`);
-        const refreshed = await this.refreshAccessToken(domain);
         if (this.getCredentialGeneration(domain) !== initialGeneration) {
           throw new OlxAuthError(
             `Credentials for ${domain} changed during the request; please repeat the operation.`
           );
         }
-        return await operation(refreshed.accessToken);
+        logger.warn(`Received 401 Unauthorized on ${domain}, attempting token refresh and retry`);
+        const refreshed = await this.refreshAccessTokenWithGeneration(domain);
+        if (refreshed.generation !== initialGeneration) {
+          throw new OlxAuthError(
+            `Credentials for ${domain} changed during the request; please repeat the operation.`
+          );
+        }
+        return await operation(refreshed.tokens.accessToken);
       }
       throw error;
     }
