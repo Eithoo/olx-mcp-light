@@ -150,6 +150,12 @@ describe('Direct Token / Session Import Flow', () => {
       expect(parseDirectTokenInput('code=abc')).toBeUndefined();
       expect(parseDirectTokenInput('error=access_denied')).toBeUndefined();
       expect(parseDirectTokenInput('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk.test~123')).toBeUndefined();
+      expect(
+        parseDirectTokenInput('https://www.olx.pl/d/callback/?%63ode=abc&access_token=tok-1')
+      ).toBeUndefined();
+      expect(
+        parseDirectTokenInput('https://www.olx.pl/d/callback/?%63ode=abc#access_token=tok-1')
+      ).toBeUndefined();
     });
 
     it('handles Cookie headers containing code=/error= substrings like country_code=pl and last_error=0', () => {
@@ -742,6 +748,85 @@ describe('Direct Token / Session Import Flow', () => {
 
       expect(operationTokens).toEqual([accountAJwt]);
       expect(mockRequester).not.toHaveBeenCalled();
+    });
+
+    it('rejects mixing redirectUrlOrCode with explicit accessToken or refreshToken', async () => {
+      await expect(
+        authManager.completeLogin(
+          {
+            redirectUrlOrCode: 'https://www.olx.pl/d/callback/?code=abc',
+            accessToken: 'explicit-access',
+          },
+          'olx.pl'
+        )
+      ).rejects.toThrow(/not both/i);
+
+      await expect(
+        authManager.completeLogin(
+          {
+            redirectUrlOrCode: 'Bearer some-token',
+            refreshToken: 'explicit-refresh',
+          },
+          'olx.pl'
+        )
+      ).rejects.toThrow(/not both/i);
+    });
+
+    it('evicts stale inFlightRefreshes on credential replacement so account B does not inherit account A failure', async () => {
+      const now = Date.now();
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'account-a-expired',
+        refreshToken: 'account-a-ref',
+        tokenType: 'Bearer',
+        expiresAt: now - 10_000,
+        obtainedAt: now - 3610_000,
+      });
+
+      let rejectRefreshA!: (err: Error) => void;
+      let markRefreshAStarted!: () => void;
+      const refreshAStarted = new Promise<void>((resolve) => {
+        markRefreshAStarted = resolve;
+      });
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectRefreshA = reject;
+            markRefreshAStarted();
+          })
+      );
+
+      const refreshAPromise = authManager.refreshAccessToken('olx.pl');
+      await refreshAStarted;
+
+      // Replace with account B while account A's refresh is in flight
+      const accountBJwt = createTestJwt({ sub: 'account-b-fresh', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin(
+        { accessToken: accountBJwt, refreshToken: 'account-b-ref' },
+        'olx.pl'
+      );
+
+      // Account B starts its own refresh (must NOT inherit account A's failing promise)
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-b-refreshed-ok',
+          refresh_token: 'account-b-ref-2',
+          expires_in: 3600,
+        }),
+      });
+
+      const refreshBPromise = authManager.refreshAccessToken('olx.pl');
+
+      // Now reject account A's stale refresh
+      rejectRefreshA(new Error('Account A refresh revoked'));
+      await expect(refreshAPromise).rejects.toThrow(/Account A refresh revoked/);
+
+      // Account B's refresh must still succeed independently
+      const refreshedB = await refreshBPromise;
+      expect(refreshedB.accessToken).toBe('account-b-refreshed-ok');
+      expect(mockRequester).toHaveBeenCalledTimes(2);
     });
   });
 

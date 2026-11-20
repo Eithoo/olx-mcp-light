@@ -344,10 +344,20 @@ export function parseDirectTokenInput(rawInput: string): ParsedDirectTokenInput 
   // Never hijack OAuth callback URLs or query strings unless it's an HTTP URL with a #token fragment and no callback code/error
   let kvSource = trimmed;
   if (isHttpUrl) {
+    let hasCallbackInSearchParams = false;
+    try {
+      const parsedUrl = new URL(trimmed);
+      hasCallbackInSearchParams =
+        parsedUrl.searchParams.has('code') || parsedUrl.searchParams.has('error');
+    } catch {
+      return undefined;
+    }
+
     const hashIndex = trimmed.indexOf('#');
     const queryPart = hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed;
     const fragmentPart = hashIndex >= 0 ? trimmed.slice(hashIndex + 1) : '';
-    const hasCallbackInQuery = /(?:^|[?&])(?:code|error)=/.test(queryPart);
+    const hasCallbackInQuery =
+      hasCallbackInSearchParams || /(?:^|[?&])(?:code|error)=/.test(queryPart);
     const hasTokenInFragment = /(?:^|&)(?:access_token|refresh_token)=/.test(fragmentPart);
     if (hasCallbackInQuery || !hasTokenInFragment) {
       return undefined;

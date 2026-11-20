@@ -133,10 +133,12 @@ export class AuthManager {
   }
 
   /**
-   * Increments the credential generation counter for `domain` when credentials are replaced or cleared.
+   * Increments the credential generation counter for `domain` when credentials are replaced or cleared,
+   * and evicts any stale in-flight refresh promise for `domain`.
    */
   private bumpCredentialGeneration(domain: OlxDomain): void {
     this.credentialGenerations.set(domain, this.getCredentialGeneration(domain) + 1);
+    this.inFlightRefreshes.delete(domain);
   }
 
   /**
@@ -267,6 +269,17 @@ export class AuthManager {
     const isStringInput = typeof input === 'string';
     const rawRedirectOrCode = isStringInput ? input : input.redirectUrlOrCode;
     const trimmedRedirectOrCode = rawRedirectOrCode?.trim() || undefined;
+
+    if (
+      !isStringInput &&
+      trimmedRedirectOrCode &&
+      (input.accessToken?.trim() || input.refreshToken?.trim())
+    ) {
+      throw new OlxAuthError(
+        'Provide either redirect_url_or_code OR explicit access_token/refresh_token, not both.'
+      );
+    }
+
     const explicitAccessToken =
       !isStringInput && input.accessToken
         ? validateTokenValue(input.accessToken, 'access_token')
@@ -592,7 +605,9 @@ export class AuthManager {
     }
 
     const refreshPromise = this.performTokenRefresh(domain).finally(() => {
-      this.inFlightRefreshes.delete(domain);
+      if (this.inFlightRefreshes.get(domain) === refreshPromise) {
+        this.inFlightRefreshes.delete(domain);
+      }
     });
 
     this.inFlightRefreshes.set(domain, refreshPromise);
