@@ -77,7 +77,7 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -88,31 +88,56 @@ jobs:
       - name: Generate release tarball
         id: pack
         run: |
-          TARBALL=$(npm pack | tail -n 1)
+          TARBALL=$(npm pack --ignore-scripts | tail -n 1)
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
 
       - name: Upload Tarball to GitHub Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          TAG_NAME="${{ github.ref_name }}"
-          echo "Attaching release tarball ${{ steps.pack.outputs.tarball }} to tag $TAG_NAME"
-          gh release upload "$TAG_NAME" "${{ steps.pack.outputs.tarball }}" --clobber 2>/dev/null || \
-          gh release create "$TAG_NAME" "${{ steps.pack.outputs.tarball }}" --generate-notes --title "$TAG_NAME" || true
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          echo "Attaching release tarball $TARBALL to tag $TAG_NAME"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$TARBALL" --clobber
+          else
+            gh release create "$TAG_NAME" "$TARBALL" --generate-notes --title "$TAG_NAME"
+          fi
 
       - name: Publish to NPM (Real Run)
         if: ${{ !inputs.dry_run }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
         run: |
-          if [ -z "${{ secrets.NPM_TOKEN }}" ]; then
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "::error::NPM_TOKEN secret is not configured in repository secrets. Cannot publish to npm registry. Please add NPM_TOKEN in repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          DIST_TAG="latest"
+          if [ -n "$INPUT_TAG" ]; then
+            DIST_TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF_FULL" == refs/tags/v* && "$REF_NAME" == *-* ]]; then
+            PRERELEASE_PART="${REF_NAME#*-}"
+            DIST_TAG="${PRERELEASE_PART%%.*}"
+            if [ -z "$DIST_TAG" ]; then
+              DIST_TAG="next"
+            fi
+          fi
+
+          if ! [[ "$DIST_TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::Invalid npm dist-tag: $DIST_TAG"
             exit 1
           fi
 
           # Determine whether to use cryptographic provenance attestation (--provenance)
           # Note: npm registry requires public repository visibility for provenance attestations.
           # If the repository is currently private, we publish without --provenance.
-          IS_PRIVATE="${{ github.event.repository.private }}"
           EXTRA_ARGS=""
           if [ "$IS_PRIVATE" != "true" ]; then
             echo "Public repository detected: publishing with verifiable npm provenance attestation (--provenance)"
@@ -121,9 +146,7 @@ jobs:
             echo "Private repository detected: publishing without --provenance (npm registry requires public source repo for provenance attestations)"
           fi
 
-          npm publish $EXTRA_ARGS --access public --tag ${{ inputs.tag || 'latest' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          npm publish $EXTRA_ARGS --access public --tag "$DIST_TAG" --ignore-scripts
 
       - name: Dry Run Notice
         if: ${{ inputs.dry_run }}
@@ -165,7 +188,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.tag == 'latest') }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v7
