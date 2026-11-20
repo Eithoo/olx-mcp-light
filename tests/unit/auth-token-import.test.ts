@@ -8,7 +8,7 @@ import { AuthManager } from '../../src/auth/manager.js';
 import { decodeJwtExpiryMs, parseDirectTokenInput, trimQuotes } from '../../src/auth/pkce.js';
 import { AuthStorage } from '../../src/auth/storage.js';
 import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
-import { OlxAuthError } from '../../src/http/errors.js';
+import { OlxApiError, OlxAuthError } from '../../src/http/errors.js';
 import { createOlxMcpServer, type OlxMcpServerContext } from '../../src/server.js';
 
 function createTestJwt(payload: Record<string, unknown>, header: Record<string, unknown> = { alg: 'RS256', typ: 'JWT' }): string {
@@ -559,15 +559,20 @@ describe('Direct Token / Session Import Flow', () => {
       });
 
       let resolveRefresh!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      let markRefreshStarted!: () => void;
+      const refreshStarted = new Promise<void>((resolve) => {
+        markRefreshStarted = resolve;
+      });
       mockRequester.mockImplementationOnce(
         () =>
           new Promise((resolve) => {
             resolveRefresh = resolve;
+            markRefreshStarted();
           })
       );
 
       const refreshPromise = authManager.refreshAccessToken('olx.pl');
-      await new Promise((r) => setTimeout(r, 10));
+      await refreshStarted;
 
       // Make storage.saveTokens slow during account B's import so account A's HTTP response arrives while B is inside saveTokens
       const originalSaveTokens = authStorage.saveTokens.bind(authStorage);
@@ -611,6 +616,113 @@ describe('Direct Token / Session Import Flow', () => {
       const stored = await authStorage.getTokens('olx.pl');
       expect(stored?.accessToken).toBe(accountBJwt);
       expect(stored?.refreshToken).toBe('account-b-slow-ref');
+    });
+
+    it('rejects out-of-range JWT exp (9000000000000) without overwriting existing credentials', async () => {
+      const validJwt = createTestJwt({ sub: 'existing-user', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin({ accessToken: validJwt, refreshToken: 'existing-ref' }, 'olx.pl');
+
+      const outOfRangeJwt = createTestJwt({ exp: 9_000_000_000_000 });
+      await expect(
+        authManager.completeLogin({ accessToken: outOfRangeJwt }, 'olx.pl')
+      ).rejects.toThrow(/out of valid Date range/i);
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe(validJwt);
+      expect(stored?.refreshToken).toBe('existing-ref');
+    });
+
+    it('aborts withAuth 401 retry when credentials change to account B during the request', async () => {
+      const accountAJwt = createTestJwt({ sub: 'account-a', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin({ accessToken: accountAJwt, refreshToken: 'ref-a' }, 'olx.pl');
+
+      let resolveRefresh!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      let markRefreshStarted!: () => void;
+      const refreshStarted = new Promise<void>((resolve) => {
+        markRefreshStarted = resolve;
+      });
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+            markRefreshStarted();
+          })
+      );
+
+      const operationTokens: string[] = [];
+      const opPromise = authManager.withAuth('olx.pl', async (token) => {
+        operationTokens.push(token);
+        throw new OlxApiError('Unauthorized', 401, 'https://www.olx.pl/api/v1/users/me');
+      });
+
+      await refreshStarted;
+
+      // Import account B while account A's 401 refresh is in flight
+      const accountBJwt = createTestJwt({ sub: 'account-b', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin({ accessToken: accountBJwt, refreshToken: 'ref-b' }, 'olx.pl');
+
+      resolveRefresh({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'refreshed-a',
+          refresh_token: 'ref-a-2',
+          expires_in: 3600,
+        }),
+      });
+
+      await expect(opPromise).rejects.toThrow(/Credentials for olx\.pl changed during the request/i);
+      expect(operationTokens).toEqual([accountAJwt]);
+    });
+
+    it('does not prevent an in-flight refresh from persisting if a replacement saveTokens fails', async () => {
+      const now = Date.now();
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'account-a-expired',
+        refreshToken: 'account-a-ref',
+        tokenType: 'Bearer',
+        expiresAt: now - 10_000,
+        obtainedAt: now - 3610_000,
+      });
+
+      let resolveRefresh!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      let markRefreshStarted!: () => void;
+      const refreshStarted = new Promise<void>((resolve) => {
+        markRefreshStarted = resolve;
+      });
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+            markRefreshStarted();
+          })
+      );
+
+      const refreshPromise = authManager.refreshAccessToken('olx.pl');
+      await refreshStarted;
+
+      // Simulate failed replacement saveTokens (disk error)
+      vi.spyOn(authStorage, 'saveTokens').mockRejectedValueOnce(new Error('ENOSPC: disk full'));
+      const accountBJwt = createTestJwt({ sub: 'account-b-fail', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await expect(
+        authManager.completeLogin({ accessToken: accountBJwt, refreshToken: 'ref-b-fail' }, 'olx.pl')
+      ).rejects.toThrow(/ENOSPC/);
+
+      resolveRefresh({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-a-refreshed-ok',
+          refresh_token: 'account-a-ref-2',
+          expires_in: 3600,
+        }),
+      });
+
+      const refreshed = await refreshPromise;
+      expect(refreshed.accessToken).toBe('account-a-refreshed-ok');
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('account-a-refreshed-ok');
     });
   });
 

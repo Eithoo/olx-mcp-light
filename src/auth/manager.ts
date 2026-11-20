@@ -95,6 +95,11 @@ const EXPIRY_BUFFER_MS = 60_000;
 const PKCE_TTL_MS = 15 * 60_000;
 
 /**
+ * Maximum absolute epoch millisecond value representable by ECMAScript `Date`.
+ */
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
+/**
  * Default OAuth 2.0 scopes requested from OLX AWS Cognito endpoints.
  */
 const DEFAULT_OAUTH_SCOPE = 'openid profile email aws.cognito.signin.user.admin';
@@ -129,6 +134,24 @@ export class AuthManager {
    */
   private bumpCredentialGeneration(domain: OlxDomain): void {
     this.credentialGenerations.set(domain, this.getCredentialGeneration(domain) + 1);
+  }
+
+  /**
+   * Validates that `expiresAt` is a finite timestamp within ECMAScript `Date` bounds (`±8.64e15` ms).
+   *
+   * @throws {OlxAuthError} If `expiresAt` is out of range or produces an invalid `Date`.
+   */
+  private validateExpiresAtMs(expiresAt: number, domain: OlxDomain): number {
+    if (
+      !Number.isFinite(expiresAt) ||
+      Math.abs(expiresAt) > MAX_VALID_DATE_MS ||
+      Number.isNaN(new Date(expiresAt).getTime())
+    ) {
+      throw new OlxAuthError(
+        `Invalid token expiration timestamp for ${domain}: out of valid Date range.`
+      );
+    }
+    return expiresAt;
   }
 
   /**
@@ -325,7 +348,7 @@ export class AuthManager {
 
     const expiresInSeconds = tokenResponse.expires_in ?? 3600;
     const now = Date.now();
-    const expiresAt = now + expiresInSeconds * 1000;
+    const expiresAt = this.validateExpiresAtMs(now + expiresInSeconds * 1000, domain);
 
     const stored: StoredTokenSet = {
       domain,
@@ -343,8 +366,8 @@ export class AuthManager {
           `Login for ${domain} was superseded or logged out while completing authentication.`
         );
       }
-      this.bumpCredentialGeneration(domain);
       await this.storage.saveTokens(stored);
+      this.bumpCredentialGeneration(domain);
     });
     logger.info(`Successfully authenticated and saved tokens for ${domain}`);
 
@@ -384,7 +407,10 @@ export class AuthManager {
           scope: parsedDirect?.scope,
         });
       } else {
-        const expiresAt = effectiveExpiresAtMs ?? now + 3600_000;
+        const expiresAt = this.validateExpiresAtMs(
+          effectiveExpiresAtMs ?? now + 3600_000,
+          domain
+        );
         stored = {
           domain,
           accessToken,
@@ -413,8 +439,8 @@ export class AuthManager {
           `Login for ${domain} was superseded or logged out while completing authentication.`
         );
       }
-      this.bumpCredentialGeneration(domain);
       await this.storage.saveTokens(stored);
+      this.bumpCredentialGeneration(domain);
     });
     logger.info(`Successfully imported authentication tokens for ${domain}`);
 
@@ -477,21 +503,17 @@ export class AuthManager {
   public async logout(domain?: OlxDomain): Promise<{ cleared: boolean; storagePath: string }> {
     if (domain) {
       return this.withCredentialLock(domain, async () => {
-        this.bumpCredentialGeneration(domain);
         const cleared = await this.storage.clearDomain(domain);
+        this.bumpCredentialGeneration(domain);
         return { cleared, storagePath: this.storage.getFilePath() };
       });
     }
 
-    for (const d of SUPPORTED_DOMAINS) {
-      this.bumpCredentialGeneration(d);
-    }
-
     return this.withAllCredentialLocks(async () => {
+      await this.storage.clearAll();
       for (const d of SUPPORTED_DOMAINS) {
         this.bumpCredentialGeneration(d);
       }
-      await this.storage.clearAll();
       return { cleared: true, storagePath: this.storage.getFilePath() };
     });
   }
@@ -501,6 +523,16 @@ export class AuthManager {
    * it via `refresh_token` if it is expired or within 60 seconds of expiring.
    */
   public async getValidAccessToken(domain: OlxDomain = DEFAULT_DOMAIN): Promise<string> {
+    const { accessToken } = await this.getValidAccessTokenWithGeneration(domain);
+    return accessToken;
+  }
+
+  /**
+   * Resolves a valid `access_token` alongside the credential generation at the time it was obtained.
+   */
+  private async getValidAccessTokenWithGeneration(
+    domain: OlxDomain
+  ): Promise<{ accessToken: string; generation: number }> {
     const config = getDomainConfig(domain);
     if (!config.supportsAuth) {
       throw new OlxAuthError(
@@ -508,7 +540,11 @@ export class AuthManager {
       );
     }
 
-    const tokens = await this.storage.getTokens(domain);
+    const { tokens, generation } = await this.withCredentialLock(domain, async () => ({
+      tokens: await this.storage.getTokens(domain),
+      generation: this.getCredentialGeneration(domain),
+    }));
+
     if (!tokens) {
       throw new OlxAuthError(
         `Not authenticated for ${domain}. Please run login_start and login_complete first.`
@@ -516,7 +552,7 @@ export class AuthManager {
     }
 
     if (Date.now() < tokens.expiresAt - EXPIRY_BUFFER_MS) {
-      return tokens.accessToken;
+      return { accessToken: tokens.accessToken, generation };
     }
 
     if (!tokens.refreshToken) {
@@ -526,7 +562,10 @@ export class AuthManager {
     }
 
     const refreshed = await this.refreshAccessToken(domain);
-    return refreshed.accessToken;
+    return {
+      accessToken: refreshed.accessToken,
+      generation: this.getCredentialGeneration(domain),
+    };
   }
 
   /**
@@ -553,8 +592,10 @@ export class AuthManager {
    * so a stale refresh never overwrites credentials imported or cleared while in flight.
    */
   private async performTokenRefresh(domain: OlxDomain): Promise<StoredTokenSet> {
-    const startGeneration = this.getCredentialGeneration(domain);
-    const existing = await this.storage.getTokens(domain);
+    const { startGeneration, existing } = await this.withCredentialLock(domain, async () => ({
+      startGeneration: this.getCredentialGeneration(domain),
+      existing: await this.storage.getTokens(domain),
+    }));
 
     if (!existing?.refreshToken) {
       throw new OlxAuthError(
@@ -625,12 +666,13 @@ export class AuthManager {
 
     const now = Date.now();
     const expiresInSeconds = response.expires_in ?? 3600;
+    const expiresAt = this.validateExpiresAtMs(now + expiresInSeconds * 1000, domain);
     return {
       domain,
       accessToken: response.access_token,
       refreshToken: response.refresh_token ?? refreshToken,
       tokenType: response.token_type ?? fallback?.tokenType ?? 'Bearer',
-      expiresAt: now + expiresInSeconds * 1000,
+      expiresAt,
       obtainedAt: now,
       scope: response.scope ?? fallback?.scope,
     };
@@ -639,18 +681,25 @@ export class AuthManager {
   /**
    * Executes an authenticated operation with a valid Bearer token, automatically
    * refreshing the token and retrying once if the upstream API responds with HTTP 401.
+   * Aborts the retry if credentials for `domain` were replaced or cleared during the request.
    */
   public async withAuth<T>(
     domain: OlxDomain,
     operation: (accessToken: string) => Promise<T>
   ): Promise<T> {
-    const token = await this.getValidAccessToken(domain);
+    const { accessToken: token, generation: initialGeneration } =
+      await this.getValidAccessTokenWithGeneration(domain);
     try {
       return await operation(token);
     } catch (error) {
       if (error instanceof OlxApiError && error.statusCode === 401) {
         logger.warn(`Received 401 Unauthorized on ${domain}, attempting token refresh and retry`);
         const refreshed = await this.refreshAccessToken(domain);
+        if (this.getCredentialGeneration(domain) !== initialGeneration) {
+          throw new OlxAuthError(
+            `Credentials for ${domain} changed during the request; please repeat the operation.`
+          );
+        }
         return await operation(refreshed.accessToken);
       }
       throw error;
