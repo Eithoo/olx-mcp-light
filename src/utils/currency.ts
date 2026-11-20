@@ -73,22 +73,39 @@ export const DEFAULT_EXCHANGE_RATES_FROM_PLN: Readonly<Record<OlxCurrency, numbe
   CZK: 5.85,
 });
 
+const envRatesCache: {
+  raw: string | undefined;
+  rates: Readonly<Partial<Record<string, number>>>;
+} = {
+  raw: undefined,
+  rates: Object.freeze({}),
+};
+
 /**
  * Parses optional runtime exchange rate overrides from `process.env.OLX_EXCHANGE_RATES_JSON`.
+ * Caches the parsed overrides keyed by raw environment string value to avoid repeated JSON.parse calls.
  * Invalid JSON or non-positive/non-finite rate entries are ignored with a warning,
  * falling back gracefully to `DEFAULT_EXCHANGE_RATES_FROM_PLN`.
  */
 export function getEnvExchangeRatesFromPln(): Readonly<Partial<Record<string, number>>> {
-  const rawJson = process.env.OLX_EXCHANGE_RATES_JSON?.trim();
+  const rawJson = process.env.OLX_EXCHANGE_RATES_JSON?.trim() ?? '';
+  if (envRatesCache.raw === rawJson) {
+    return envRatesCache.rates;
+  }
+
   if (!rawJson) {
-    return {};
+    envRatesCache.raw = rawJson;
+    envRatesCache.rates = Object.freeze({});
+    return envRatesCache.rates;
   }
 
   try {
     const parsed: unknown = JSON.parse(rawJson);
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
       logger.warn('OLX_EXCHANGE_RATES_JSON must be a JSON object mapping currency codes to rates.');
-      return {};
+      envRatesCache.raw = rawJson;
+      envRatesCache.rates = Object.freeze({});
+      return envRatesCache.rates;
     }
 
     const validOverrides: Record<string, number> = {};
@@ -103,10 +120,14 @@ export function getEnvExchangeRatesFromPln(): Readonly<Partial<Record<string, nu
         );
       }
     }
-    return validOverrides;
+    envRatesCache.raw = rawJson;
+    envRatesCache.rates = Object.freeze(validOverrides);
+    return envRatesCache.rates;
   } catch (error) {
     logger.warn('Failed to parse OLX_EXCHANGE_RATES_JSON; falling back to default rates.', error);
-    return {};
+    envRatesCache.raw = rawJson;
+    envRatesCache.rates = Object.freeze({});
+    return envRatesCache.rates;
   }
 }
 

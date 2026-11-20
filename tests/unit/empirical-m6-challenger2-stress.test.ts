@@ -480,15 +480,16 @@ describe('Empirical Challenger 2: HTTP Client Lifecycle & Adapter Robustness', (
         });
 
         // Initialize PKCE state first
-        await mcpClient.callTool({
+        const startRes = await mcpClient.callTool({
           name: 'login_start',
           arguments: { domain: 'BG' },
         });
+        const startData = parseMcpPayload<{ state: string }>(startRes);
 
         const res = await mcpClient.callTool({
           name: 'login_complete',
           arguments: {
-            redirect_url_or_code: 'https://www.olx.bg/d/callback/?code=mock-bg-code',
+            redirect_url_or_code: `https://www.olx.bg/d/callback/?code=mock-bg-code&state=${startData.state}`,
             domain: 'BG',
           },
         });

@@ -2,7 +2,7 @@
  * @fileoverview Shared MCP tool response formatting and error boundary helpers.
  *
  * Centralizes JSON serialization and `OlxError` error-to-payload mapping across all
- * 13 MCP tool handlers so tool modules remain completely DRY and declarative.
+ * 15 MCP tool handlers so tool modules remain completely DRY and declarative.
  */
 
 import { OlxError } from '../http/errors.js';

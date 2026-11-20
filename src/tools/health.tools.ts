@@ -23,6 +23,9 @@ import {
 } from '../config/domains.js';
 import { OlxHttpClient } from '../http/client.js';
 import { resolveToolMode, type OlxToolMode } from '../server.js';
+import { maskProxyUrl } from '../utils/formatters.js';
+
+export { maskProxyUrl };
 import { executeToolHandler } from './response.js';
 
 /**
@@ -140,24 +143,6 @@ export interface HealthToolsContext {
   readonly httpClient: OlxHttpClient;
   readonly authStorage: AuthStorage;
   readonly toolMode: OlxToolMode;
-}
-
-/**
- * Safely sanitizes a proxy URL by replacing any plaintext password with `***`.
- *
- * @example
- * maskProxyUrl('http://admin:secret123@proxy:8080') // 'http://admin:***@proxy:8080/'
- */
-export function maskProxyUrl(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.password) {
-      parsed.password = '***';
-    }
-    return parsed.toString();
-  } catch {
-    return rawUrl.replace(/(:\/\/[^:]+):([^@]+)@/, '$1:***@');
-  }
 }
 
 /**

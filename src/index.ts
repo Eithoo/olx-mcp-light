@@ -7,6 +7,7 @@
  * When imported as an ES module, exports all adapters, clients, services, tools, and types.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -237,6 +238,17 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
   await startServer(args);
 }
 
+function normalizeExecutionPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync(resolved);
+  } catch {
+    // Keep resolved path when target cannot be stat'ed
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
 /**
  * Determines whether the current module is being executed directly as the process entrypoint
  * rather than imported as a library (e.g. by Vitest or deal-scanner scripts).
@@ -247,12 +259,14 @@ export function isDirectExecution(): boolean {
     return false;
   }
   try {
-    const currentFile = path.resolve(fileURLToPath(import.meta.url));
-    const entryFile = path.resolve(entryArg);
+    const currentFile = normalizeExecutionPath(fileURLToPath(import.meta.url));
+    const entryFile = normalizeExecutionPath(entryArg);
+    const entryLower = entryFile.toLowerCase();
     return (
       currentFile === entryFile ||
-      entryFile.endsWith('olx-mcp-light') ||
-      entryFile.endsWith('olx-mcp-light.js')
+      entryLower.endsWith('olx-mcp-light') ||
+      entryLower.endsWith('olx-mcp-light.js') ||
+      entryLower.endsWith('olx-mcp-light.cmd')
     );
   } catch {
     return false;
