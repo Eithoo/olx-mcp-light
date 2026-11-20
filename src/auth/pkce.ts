@@ -151,6 +151,49 @@ export function parseCallbackInput(
 }
 
 const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+const TOKEN_CONTROL_OR_SPACE_RE = /[\s\u0000-\u001F\u007F]/;
+
+/**
+ * Strips leading and trailing single/double quotes in linear time (avoids regex backtracking).
+ */
+export function trimQuotes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === '"' || value[start] === "'")) {
+    start += 1;
+  }
+  while (end > start && (value[end - 1] === '"' || value[end - 1] === "'")) {
+    end -= 1;
+  }
+  return value.slice(start, end);
+}
+
+/**
+ * Strips a leading `Bearer` scheme prefix (case-insensitive) and trims surrounding whitespace.
+ * Returns `""` if the input is only `"Bearer"` or `"Bearer "`.
+ */
+export function stripBearerPrefix(value: string): string {
+  const trimmed = value.trim();
+  const match = /^Bearer(?:\s+(.*))?$/i.exec(trimmed);
+  if (match) {
+    return (match[1] ?? '').trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Safely decodes a percent-encoded string, falling back to the raw value if malformed.
+ */
+function safeDecodeURIComponent(value: string): string {
+  if (!value.includes('%')) {
+    return value;
+  }
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
 
 /**
  * Safely decodes a JSON object from a base64url-encoded JWT segment.
@@ -184,41 +227,86 @@ function nonEmptyString(value: unknown): string | undefined {
 }
 
 /**
- * Parses a positive finite numeric value (either a number or numeric string).
+ * Parses a positive finite numeric value (either a number or a positive numeric string).
  */
 function positiveFiniteNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
   }
   return undefined;
+}
+
+/**
+ * Validates and decodes all 3 segments of a JWT, returning its JSON payload object if valid.
+ */
+function parseJwtPayload(candidate: string): Record<string, unknown> | undefined {
+  const parts = candidate.split('.');
+  if (parts.length !== 3) {
+    return undefined;
+  }
+  const [header, payload, signature] = parts;
+  if (!header || !payload || !signature || !BASE64URL_SEGMENT_RE.test(signature)) {
+    return undefined;
+  }
+  if (decodeJwtJsonSegment(header) === undefined) {
+    return undefined;
+  }
+  return decodeJwtJsonSegment(payload);
 }
 
 /**
  * Checks whether `candidate` is a valid 3-segment JWT with base64url segments and JSON header/payload objects.
  */
 function isValidJwt(candidate: string): boolean {
-  const parts = candidate.split('.');
-  if (parts.length !== 3) {
-    return false;
+  return parseJwtPayload(candidate) !== undefined;
+}
+
+/**
+ * Validates a normalized `access_token` or `refresh_token` value against header/control-char injection
+ * and malformed JWT structure.
+ *
+ * @throws {OlxAuthError} If the token contains whitespace/control chars or is a malformed `eyJ...` JWT.
+ */
+export function validateTokenValue(
+  rawValue: string,
+  fieldName: 'access_token' | 'refresh_token'
+): string | undefined {
+  const unquoted = trimQuotes(rawValue.trim()).trim();
+  const normalized =
+    fieldName === 'access_token' ? trimQuotes(stripBearerPrefix(unquoted)).trim() : unquoted;
+
+  if (!normalized) {
+    return undefined;
   }
-  const [header, payload, signature] = parts;
-  if (!header || !payload || !signature || !BASE64URL_SEGMENT_RE.test(signature)) {
-    return false;
+
+  if (TOKEN_CONTROL_OR_SPACE_RE.test(normalized)) {
+    throw new OlxAuthError(
+      `Invalid ${fieldName}: must not contain whitespace or control characters.`
+    );
   }
-  return decodeJwtJsonSegment(header) !== undefined && decodeJwtJsonSegment(payload) !== undefined;
+
+  if (fieldName === 'access_token' && normalized.startsWith('eyJ') && !isValidJwt(normalized)) {
+    throw new OlxAuthError('Invalid access_token: malformed JWT.');
+  }
+
+  return normalized;
 }
 
 /**
  * Safely decodes a JWT's middle base64url JSON payload and returns its expiration in epoch milliseconds
  * (`exp * 1000`) when `exp` is a finite positive number, or `undefined` otherwise.
+ * Validates all 3 JWT segments (header, payload, signature).
  */
 export function decodeJwtExpiryMs(jwt: string): number | undefined {
-  const parts = jwt.trim().split('.');
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
-    return undefined;
-  }
-
-  const payload = decodeJwtJsonSegment(parts[1]);
+  const payload = parseJwtPayload(jwt.trim());
   if (!payload) {
     return undefined;
   }
@@ -235,11 +323,13 @@ export function decodeJwtExpiryMs(jwt: string): number | undefined {
  * Attempts to parse direct token/session input from:
  * - JSON token bundles (snake_case or camelCase)
  * - `Bearer <jwt>` or raw 3-segment JWTs
- * - `Cookie:` headers, `document.cookie` strings, or semicolon/newline key-value pairs
+ * - `Cookie:` / `Set-Cookie:` headers, `document.cookie` strings, `&`-delimited / `#`-fragment token strings,
+ *   or semicolon/newline key-value pairs
  *
  * Returns `undefined` for callback URLs, query strings, or non-token inputs so `parseCallbackInput` handles them.
  *
- * @throws {OlxAuthError} If the input starts with `{` and is invalid JSON or lacks both `access_token` and `refresh_token`.
+ * @throws {OlxAuthError} If the input starts with `{` and is invalid JSON or lacks both `access_token` and `refresh_token`,
+ *                        or if an extracted token fails safety/JWT validation.
  */
 export function parseDirectTokenInput(rawInput: string): ParsedDirectTokenInput | undefined {
   const trimmed = rawInput.trim();
@@ -247,14 +337,23 @@ export function parseDirectTokenInput(rawInput: string): ParsedDirectTokenInput 
     return undefined;
   }
 
-  // Never hijack OAuth callback URLs or query strings
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('?') ||
-    (!trimmed.startsWith('{') &&
-      (trimmed.includes('?code=') || trimmed.includes('code=') || trimmed.includes('error=')))
-  ) {
+  const isCookieHeader = /^(?:Cookie|Set-Cookie):\s*/i.test(trimmed);
+  const isHttpUrl = /^https?:\/\//i.test(trimmed);
+  const hasCallbackKey = /(?:^|[?&\s])(?:code|error)=/.test(trimmed);
+
+  // Never hijack OAuth callback URLs or query strings unless it's an HTTP URL with a #token fragment and no callback code/error
+  let kvSource = trimmed;
+  if (isHttpUrl) {
+    const hashIndex = trimmed.indexOf('#');
+    const queryPart = hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed;
+    const fragmentPart = hashIndex >= 0 ? trimmed.slice(hashIndex + 1) : '';
+    const hasCallbackInQuery = /(?:^|[?&])(?:code|error)=/.test(queryPart);
+    const hasTokenInFragment = /(?:^|&)(?:access_token|refresh_token)=/.test(fragmentPart);
+    if (hasCallbackInQuery || !hasTokenInFragment) {
+      return undefined;
+    }
+    kvSource = fragmentPart;
+  } else if (!isCookieHeader && !trimmed.startsWith('{') && hasCallbackKey) {
     return undefined;
   }
 
@@ -274,8 +373,10 @@ export function parseDirectTokenInput(rawInput: string): ParsedDirectTokenInput 
     }
 
     const obj = parsed as Record<string, unknown>;
-    const accessToken = nonEmptyString(obj.access_token ?? obj.accessToken);
-    const refreshToken = nonEmptyString(obj.refresh_token ?? obj.refreshToken);
+    const rawAccess = nonEmptyString(obj.access_token ?? obj.accessToken);
+    const rawRefresh = nonEmptyString(obj.refresh_token ?? obj.refreshToken);
+    const accessToken = rawAccess ? validateTokenValue(rawAccess, 'access_token') : undefined;
+    const refreshToken = rawRefresh ? validateTokenValue(rawRefresh, 'refresh_token') : undefined;
 
     if (!accessToken && !refreshToken) {
       throw new OlxAuthError(
@@ -308,59 +409,71 @@ export function parseDirectTokenInput(rawInput: string): ParsedDirectTokenInput 
     };
   }
 
-  // 2. Bearer <jwt> or raw 3-segment JWT
-  const bearerMatch = /^Bearer\s+(\S+)$/i.exec(trimmed);
-  const jwtCandidate = bearerMatch ? bearerMatch[1]! : trimmed;
-  if (isValidJwt(jwtCandidate)) {
-    return {
-      accessToken: jwtCandidate,
-      tokenType: 'Bearer',
-      expiresAtMs: decodeJwtExpiryMs(jwtCandidate),
-    };
+  // 2. Bearer <jwt> or raw 3-segment JWT (only when not a URL fragment)
+  if (!isHttpUrl) {
+    const jwtCandidate = stripBearerPrefix(trimmed);
+    if (jwtCandidate && isValidJwt(jwtCandidate)) {
+      return {
+        accessToken: jwtCandidate,
+        tokenType: 'Bearer',
+        expiresAtMs: decodeJwtExpiryMs(jwtCandidate),
+      };
+    }
   }
 
-  // 3. Cookie header / document.cookie / semicolon-or-newline key-value pairs
-  const cookieBody = trimmed.replace(/^Cookie:\s*/i, '');
-  const segments = cookieBody.split(/[;\r\n]+/);
+  // 3. Cookie / Set-Cookie header, document.cookie, #-fragment, &-delimited, or semicolon/newline key-value pairs
+  const normalizedKv = isCookieHeader
+    ? kvSource.replace(/^(?:Cookie|Set-Cookie):\s*/i, '')
+    : kvSource.replace(/^[?#]+/, '');
+
+  const segments = isCookieHeader
+    ? normalizedKv.split(/[;\r\n]+/)
+    : normalizedKv.split(/[;\r\n&]+/);
+
   let accessToken: string | undefined;
   let refreshToken: string | undefined;
   let tokenType: string | undefined;
   let scope: string | undefined;
+  let expiresInSec: number | undefined;
 
-  for (const segment of segments) {
+  for (const rawSegment of segments) {
+    const segment = rawSegment.replace(/^(?:Set-Cookie|Cookie):\s*/i, '');
     const eqIndex = segment.indexOf('=');
     if (eqIndex <= 0) {
       continue;
     }
 
     const key = segment.slice(0, eqIndex).trim();
-    const value = segment
-      .slice(eqIndex + 1)
-      .trim()
-      .replace(/^["']+|["']+$/g, '')
-      .trim();
+    const rawVal = trimQuotes(segment.slice(eqIndex + 1).trim());
+    const decodedVal = trimQuotes(safeDecodeURIComponent(rawVal)).trim();
 
-    if (!value) {
+    if (!decodedVal) {
       continue;
     }
 
     if (key === 'access_token' || key === 'accessToken') {
-      accessToken = value;
+      accessToken = validateTokenValue(decodedVal, 'access_token');
     } else if (key === 'refresh_token' || key === 'refreshToken') {
-      refreshToken = value;
+      refreshToken = validateTokenValue(decodedVal, 'refresh_token');
     } else if (key === 'token_type' || key === 'tokenType') {
-      tokenType = value;
+      tokenType = decodedVal;
     } else if (key === 'scope') {
-      scope = value;
+      scope = decodedVal;
+    } else if (key === 'expires_in' || key === 'expiresIn') {
+      expiresInSec = positiveFiniteNumber(decodedVal);
     }
   }
 
   if (accessToken || refreshToken) {
+    const jwtExpMs = accessToken ? decodeJwtExpiryMs(accessToken) : undefined;
+    const expiresAtMs =
+      jwtExpMs ?? (expiresInSec !== undefined ? Date.now() + expiresInSec * 1000 : undefined);
+
     return {
       accessToken,
       refreshToken,
       tokenType,
-      expiresAtMs: accessToken ? decodeJwtExpiryMs(accessToken) : undefined,
+      expiresAtMs,
       scope,
     };
   }

@@ -15,6 +15,7 @@ import {
   generatePkceChallenge,
   parseCallbackInput,
   parseDirectTokenInput,
+  validateTokenValue,
   type ParsedDirectTokenInput,
 } from './pkce.js';
 import { AuthStorage, type StoredTokenSet } from './storage.js';
@@ -181,12 +182,14 @@ export class AuthManager {
     const isStringInput = typeof input === 'string';
     const rawRedirectOrCode = isStringInput ? input : input.redirectUrlOrCode;
     const trimmedRedirectOrCode = rawRedirectOrCode?.trim() || undefined;
-    const explicitAccessToken = isStringInput
-      ? undefined
-      : input.accessToken?.trim().replace(/^Bearer\s+/i, '').trim() || undefined;
-    const explicitRefreshToken = isStringInput
-      ? undefined
-      : input.refreshToken?.trim() || undefined;
+    const explicitAccessToken =
+      !isStringInput && input.accessToken
+        ? validateTokenValue(input.accessToken, 'access_token')
+        : undefined;
+    const explicitRefreshToken =
+      !isStringInput && input.refreshToken
+        ? validateTokenValue(input.refreshToken, 'refresh_token')
+        : undefined;
 
     if (!isStringInput && !trimmedRedirectOrCode && !explicitAccessToken && !explicitRefreshToken) {
       throw new OlxAuthError(
@@ -295,7 +298,8 @@ export class AuthManager {
 
     if (accessToken) {
       const decodedExpMs = decodeJwtExpiryMs(accessToken);
-      const isExpired = decodedExpMs !== undefined && decodedExpMs <= now;
+      const effectiveExpiresAtMs = decodedExpMs ?? parsedDirect?.expiresAtMs;
+      const isExpired = effectiveExpiresAtMs !== undefined && effectiveExpiresAtMs <= now;
 
       if (isExpired) {
         if (!refreshToken) {
@@ -308,7 +312,7 @@ export class AuthManager {
           scope: parsedDirect?.scope,
         });
       } else {
-        const expiresAt = decodedExpMs ?? parsedDirect?.expiresAtMs ?? now + 3600_000;
+        const expiresAt = effectiveExpiresAtMs ?? now + 3600_000;
         stored = {
           domain,
           accessToken,
@@ -334,7 +338,7 @@ export class AuthManager {
     await this.storage.clearPendingPkce(domain);
     logger.info(`Successfully imported authentication tokens for ${domain}`);
 
-    return this.toLoginCompleteResult(stored);
+    return this.toLoginCompleteResult(stored, stored.obtainedAt);
   }
 
   /**

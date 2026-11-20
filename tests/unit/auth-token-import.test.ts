@@ -5,7 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthManager } from '../../src/auth/manager.js';
-import { decodeJwtExpiryMs, parseDirectTokenInput } from '../../src/auth/pkce.js';
+import { decodeJwtExpiryMs, parseDirectTokenInput, trimQuotes } from '../../src/auth/pkce.js';
 import { AuthStorage } from '../../src/auth/storage.js';
 import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
 import { OlxAuthError } from '../../src/http/errors.js';
@@ -33,12 +33,14 @@ describe('Direct Token / Session Import Flow', () => {
       expect(decodeJwtExpiryMs(createTestJwt({ exp: -100 }))).toBeUndefined();
     });
 
-    it('returns undefined for malformed JWTs or non-object payloads', () => {
+    it('returns undefined for malformed JWTs, non-object payloads, or trailing query text', () => {
       expect(decodeJwtExpiryMs('not-a-jwt')).toBeUndefined();
       expect(decodeJwtExpiryMs('a.b')).toBeUndefined();
       expect(decodeJwtExpiryMs('a.b.c.d')).toBeUndefined();
       const arrayPayload = Buffer.from('[1,2,3]', 'utf8').toString('base64url');
       expect(decodeJwtExpiryMs(`eyJhbGciOiJIUzI1NiJ9.${arrayPayload}.sig`)).toBeUndefined();
+      const validJwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) + 3600 });
+      expect(decodeJwtExpiryMs(`${validJwt}&refresh_token=r1`)).toBeUndefined();
     });
   });
 
@@ -148,6 +150,71 @@ describe('Direct Token / Session Import Flow', () => {
       expect(parseDirectTokenInput('code=abc')).toBeUndefined();
       expect(parseDirectTokenInput('error=access_denied')).toBeUndefined();
       expect(parseDirectTokenInput('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk.test~123')).toBeUndefined();
+    });
+
+    it('handles Cookie headers containing code=/error= substrings like country_code=pl and last_error=0', () => {
+      const jwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) + 1800 });
+      const parsed = parseDirectTokenInput(
+        `Cookie: country_code=pl; last_error=0; access_token=${jwt}; refresh_token=ref-pl-1`
+      );
+      expect(parsed?.accessToken).toBe(jwt);
+      expect(parsed?.refreshToken).toBe('ref-pl-1');
+    });
+
+    it('parses &-delimited and #-fragment token strings and URL #access_token fragments', () => {
+      const jwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) + 1800 });
+
+      const amp = parseDirectTokenInput(`access_token=${jwt}&refresh_token=ref-amp-1`);
+      expect(amp?.accessToken).toBe(jwt);
+      expect(amp?.refreshToken).toBe('ref-amp-1');
+
+      const hash = parseDirectTokenInput(`#access_token=${jwt}&refresh_token=ref-hash-2`);
+      expect(hash?.accessToken).toBe(jwt);
+      expect(hash?.refreshToken).toBe('ref-hash-2');
+
+      const urlHash = parseDirectTokenInput(
+        `https://www.olx.pl/d/callback/#access_token=${jwt}&refresh_token=ref-url-3`
+      );
+      expect(urlHash?.accessToken).toBe(jwt);
+      expect(urlHash?.refreshToken).toBe('ref-url-3');
+    });
+
+    it('parses Set-Cookie headers, percent-encoded values, malformed %, and Bearer inside cookies/JSON', () => {
+      const jwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) + 1800 });
+      const encodedBearer = encodeURIComponent(`Bearer ${jwt}`);
+
+      const setCookie = parseDirectTokenInput(
+        `Set-Cookie: access_token=${encodedBearer}; Path=/; HttpOnly; SameSite=Lax; Expires=Wed, 21 Oct 2026 07:28:00 GMT\nSet-Cookie: refresh_token=ref%2Dencoded%2D1; Path=/`
+      );
+      expect(setCookie?.accessToken).toBe(jwt);
+      expect(setCookie?.refreshToken).toBe('ref-encoded-1');
+
+      const malformedPct = parseDirectTokenInput('access_token=opaque%ZZtoken; refresh_token=ref1');
+      expect(malformedPct?.accessToken).toBe('opaque%ZZtoken');
+
+      const jsonBearer = parseDirectTokenInput(
+        JSON.stringify({
+          access_token: `bearer ${jwt}`,
+          expires_in: '1800',
+        })
+      );
+      expect(jsonBearer?.accessToken).toBe(jwt);
+      expect(jsonBearer?.expiresAtMs).toBeGreaterThan(Date.now());
+    });
+
+    it('rejects control characters/whitespace and malformed eyJ JWTs, and trims quotes in linear time', () => {
+      expect(() =>
+        parseDirectTokenInput(JSON.stringify({ access_token: 'bad\r\ntoken' }))
+      ).toThrow(OlxAuthError);
+      expect(() =>
+        parseDirectTokenInput(JSON.stringify({ refresh_token: 'bad\ntoken' }))
+      ).toThrow(OlxAuthError);
+      expect(() =>
+        parseDirectTokenInput(JSON.stringify({ access_token: 'eyJhbGciOiJIUzI1NiJ9.onlytwo' }))
+      ).toThrow(OlxAuthError);
+
+      const manyQuotes = `"`.repeat(5000) + 'abc' + `'`.repeat(5000);
+      expect(trimQuotes(manyQuotes)).toBe('abc');
     });
   });
 
@@ -315,6 +382,33 @@ describe('Direct Token / Session Import Flow', () => {
       await authManager.completeLogin({ accessToken: jwt }, 'olx.pl');
 
       expect(await authStorage.getPendingPkce('olx.pl')).toBeUndefined();
+    });
+
+    it('handles expired expires_at in JSON bundles, empty Bearer, quoted explicit tokens, and exact 3600s default', async () => {
+      const expiredAt = Date.now() - 10_000;
+      await expect(
+        authManager.completeLogin(
+          JSON.stringify({ access_token: 'opaque-expired', expires_at: expiredAt }),
+          'olx.pl'
+        )
+      ).rejects.toThrow(/already expired/i);
+
+      await expect(authManager.completeLogin({ accessToken: 'Bearer ' }, 'olx.pl')).rejects.toThrow(
+        OlxAuthError
+      );
+
+      await expect(
+        authManager.completeLogin({ accessToken: 'bad\r\nheader' }, 'olx.pl')
+      ).rejects.toThrow(/whitespace or control characters/i);
+
+      const opaqueRes = await authManager.completeLogin(
+        { accessToken: '"opaque-valid-token"', refreshToken: "'quoted-refresh'" },
+        'olx.pl'
+      );
+      expect(opaqueRes.expiresInSeconds).toBe(3600);
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('opaque-valid-token');
+      expect(stored?.refreshToken).toBe('quoted-refresh');
     });
   });
 
