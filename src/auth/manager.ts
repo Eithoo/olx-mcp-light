@@ -593,7 +593,7 @@ export class AuthManager {
     return {
       accessToken: refreshed.tokens.accessToken,
       generation: refreshed.generation,
-      switched: refreshed.switched,
+      switched: refreshed.switched || refreshed.generation !== generation,
     };
   }
 

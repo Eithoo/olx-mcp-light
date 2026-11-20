@@ -886,6 +886,61 @@ describe('Direct Token / Session Import Flow', () => {
       expect(operationCalled).toBe(false);
       expect(await authManager.getValidAccessToken('olx.pl')).toBe(accountBJwt);
     });
+
+    it('aborts withAuth if credentials switch between getValidAccessTokenWithGeneration initial read and performTokenRefresh snapshot', async () => {
+      const now = Date.now();
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'account-a-expired',
+        refreshToken: 'account-a-ref',
+        tokenType: 'Bearer',
+        expiresAt: now - 10_000,
+        obtainedAt: now - 3610_000,
+      });
+
+      const accountBJwt = createTestJwt({
+        sub: 'account-b-between-locks',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-b-refreshed',
+          refresh_token: 'account-b-ref-2',
+          expires_in: 3600,
+        }),
+      });
+
+      type LockHost = {
+        withCredentialLock: <T>(domain: string, fn: () => Promise<T>) => Promise<T>;
+      };
+      const lockHost = authManager as unknown as LockHost;
+      const origLock = lockHost.withCredentialLock.bind(authManager);
+      let injectedSwitch = false;
+
+      vi.spyOn(lockHost, 'withCredentialLock').mockImplementation(async (domain, fn) => {
+        const result = await origLock(domain, fn);
+        if (!injectedSwitch) {
+          injectedSwitch = true;
+          await authManager.completeLogin(
+            { accessToken: accountBJwt, refreshToken: 'account-b-ref' },
+            'olx.pl'
+          );
+        }
+        return result;
+      });
+
+      let operationCalled = false;
+      await expect(
+        authManager.withAuth('olx.pl', async () => {
+          operationCalled = true;
+          return 'should-not-run';
+        })
+      ).rejects.toThrow(/Credentials for olx\.pl changed during the request/i);
+      expect(operationCalled).toBe(false);
+    });
   });
 
   describe('MCP tool login_complete', () => {
