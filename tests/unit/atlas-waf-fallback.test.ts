@@ -798,7 +798,7 @@ describe('AtlasV1Adapter 403 WAF Fallback & __PRERENDERED_STATE__ Extraction', (
         .mockResolvedValueOnce({
           statusCode: 200,
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ data: [null, incompleteMatch] }),
+          body: JSON.stringify({ data: [null, { id: null }, incompleteMatch] }),
         });
 
       const details = await adapter.getListingDetails('889900', 'olx.pl');
@@ -899,6 +899,62 @@ describe('AtlasV1Adapter 403 WAF Fallback & __PRERENDERED_STATE__ Extraction', (
       expect(mockRequester.mock.calls[5]![0].url).toBe(
         'https://www.olx.pl/d/oferta/lenovo-t540p-ID16jHQb.html'
       );
+    });
+
+    it('rejects Tier 3 HTML fallback when redirect lands on a different OLX domain (finalDomain !== resolvedDomain)', async () => {
+      const roState = createSamplePrerenderedState({ id: 1009487607 });
+      const roHtml = `<html><script>window.__PRERENDERED_STATE__=${JSON.stringify(roState)}</script></html>`;
+
+      mockRequester
+        // Direct 403 on olx.pl
+        .mockResolvedValueOnce(createWaf403Response())
+        // Tier 1 search empty on olx.pl
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        })
+        // Tier 3 HTML redirects from olx.pl -> olx.ro
+        .mockResolvedValueOnce({
+          statusCode: 302,
+          headers: { location: 'https://www.olx.ro/d/oferta/cross-domain-iid-1009487607.html' },
+          body: '',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: roHtml,
+        });
+
+      await expect(
+        adapter.getListingDetails(
+          'https://www.olx.pl/d/oferta/cross-domain-iid-1009487607.html',
+          'olx.pl'
+        )
+      ).rejects.toMatchObject({ name: 'OlxApiError', statusCode: 404 });
+      expect(mockRequester).toHaveBeenCalledTimes(4);
+    });
+
+    it('resolves offerId from an http:// -iid- URL while omitting listingUrl so Tier 3 HTML fetch is skipped cleanly', async () => {
+      mockRequester
+        .mockResolvedValueOnce(createWaf403Response())
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        });
+
+      await expect(
+        adapter.getListingDetails('http://www.olx.pl/d/oferta/insecure-iid-12345.html', 'olx.pl')
+      ).rejects.toMatchObject({ name: 'OlxApiError', statusCode: 404 });
+
+      expect(mockRequester).toHaveBeenCalledTimes(2);
+      const requestedUrls = mockRequester.mock.calls.map((call) => String(call[0].url));
+      expect(requestedUrls).toEqual([
+        'https://www.olx.pl/api/v1/offers/12345',
+        'https://www.olx.pl/api/v1/offers/',
+      ]);
+      expect(requestedUrls.some((url) => url.startsWith('http://'))).toBe(false);
     });
   });
 });

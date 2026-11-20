@@ -207,7 +207,7 @@ function hasPrerenderedAd(candidate: unknown): candidate is Record<string, unkno
 
 function isValidIdValue(value: unknown): value is string | number {
   if (typeof value === 'number') {
-    return Number.isFinite(value);
+    return Number.isSafeInteger(value);
   }
   if (typeof value === 'string') {
     return value.trim().length > 0;
@@ -226,6 +226,12 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
 
 function normalizeNumericIdString(value: string): string {
   return value.replace(/^0+/, '') || '0';
+}
+
+function buildOfferCacheKey(domain: OlxDomain, offerId: string | number): string {
+  const raw = String(offerId).trim();
+  const normalizedId = /^\d+$/.test(raw) ? normalizeNumericIdString(raw) : raw;
+  return `${domain}:${normalizedId}`;
 }
 
 function offerIdsMatch(a: string, b: string): boolean {
@@ -663,7 +669,7 @@ export class AtlasV1Adapter implements OlxAdapter {
     const offers = Array.isArray(response.data) ? response.data : [];
     for (const offer of offers) {
       if (offer && typeof offer === 'object' && offer.id != null && offer.description !== undefined) {
-        this.offerCache.set(`${domain}:${offer.id}`, offer);
+        this.offerCache.set(buildOfferCacheKey(domain, offer.id), offer);
       }
     }
     const promotedIndices = new Set<number>(response.metadata?.promoted ?? []);
@@ -1041,7 +1047,7 @@ export class AtlasV1Adapter implements OlxAdapter {
         }
 
         const normalized = this.normalizeOfferDetails(response.data, resolvedDomain);
-        this.offerCache.set(`${resolvedDomain}:${offerId}`, response.data);
+        this.offerCache.set(buildOfferCacheKey(resolvedDomain, offerId), response.data);
         return normalized;
       } catch (error) {
         if (
@@ -1089,7 +1095,7 @@ export class AtlasV1Adapter implements OlxAdapter {
       if (matched) {
         const normalizedMatched = this.normalizeOfferDetails(matched, resolvedDomain);
         if (matched.description !== undefined) {
-          this.offerCache.set(`${resolvedDomain}:${offerId}`, matched);
+          this.offerCache.set(buildOfferCacheKey(resolvedDomain, offerId), matched);
           return normalizedMatched;
         }
         incompleteSearchFallback = normalizedMatched;
@@ -1099,12 +1105,21 @@ export class AtlasV1Adapter implements OlxAdapter {
     }
 
     // Fallback Tier 2: Short-TTL in-memory caches
-    const cachedOffer = this.offerCache.get(`${resolvedDomain}:${offerId}`);
+    const cachedOffer = this.offerCache.get(buildOfferCacheKey(resolvedDomain, offerId));
     if (cachedOffer) {
-      return this.normalizeOfferDetails(cachedOffer, resolvedDomain);
+      try {
+        return this.normalizeOfferDetails(cachedOffer, resolvedDomain);
+      } catch (error) {
+        logger.warn(
+          `Failed to normalize cached offer ${offerId} on ${resolvedDomain}; falling through to next fallback tier`,
+          error
+        );
+      }
     }
 
-    const cachedPrerendered = this.prerenderedDetailsCache.get(`${resolvedDomain}:${offerId}`);
+    const cachedPrerendered = this.prerenderedDetailsCache.get(
+      buildOfferCacheKey(resolvedDomain, offerId)
+    );
     if (cachedPrerendered) {
       return cachedPrerendered;
     }
@@ -1118,8 +1133,8 @@ export class AtlasV1Adapter implements OlxAdapter {
           validated.domain
         );
         const details = extractPrerenderedOfferDetails(html, finalDomain, finalUrl);
-        if (details && offerIdsMatch(details.id, offerId)) {
-          this.prerenderedDetailsCache.set(`${finalDomain}:${offerId}`, details);
+        if (details && finalDomain === resolvedDomain && offerIdsMatch(details.id, offerId)) {
+          this.prerenderedDetailsCache.set(buildOfferCacheKey(finalDomain, offerId), details);
           return details;
         }
       } catch (error) {
@@ -1172,7 +1187,7 @@ export class AtlasV1Adapter implements OlxAdapter {
     const offers = Array.isArray(response.data) ? response.data : [];
     for (const offer of offers) {
       if (offer && typeof offer === 'object' && offer.id != null && offer.description !== undefined) {
-        this.offerCache.set(`${domain}:${offer.id}`, offer);
+        this.offerCache.set(buildOfferCacheKey(domain, offer.id), offer);
       }
     }
 
@@ -1279,10 +1294,18 @@ export class AtlasV1Adapter implements OlxAdapter {
     const parsed = parseListingIdOrUrl(listingIdOrUrl);
     const effectiveDomain = parsed.detectedDomain ?? domain;
     if (parsed.numericId) {
+      let validatedListingUrl: string | undefined = undefined;
+      if (parsed.url) {
+        try {
+          validatedListingUrl = validateOlxHttpsUrl(parsed.url).url;
+        } catch {
+          validatedListingUrl = undefined;
+        }
+      }
       return {
         offerId: parsed.numericId,
         resolvedDomain: effectiveDomain,
-        listingUrl: parsed.url && parsed.detectedDomain ? parsed.url : undefined,
+        listingUrl: validatedListingUrl,
       };
     }
 
@@ -1359,7 +1382,10 @@ export class AtlasV1Adapter implements OlxAdapter {
         };
         this.offerIdCache.set(cacheKey, meta);
         if (prerenderedDetails && offerIdsMatch(prerenderedDetails.id, resolvedId)) {
-          this.prerenderedDetailsCache.set(`${finalDomain}:${resolvedId}`, prerenderedDetails);
+          this.prerenderedDetailsCache.set(
+            buildOfferCacheKey(finalDomain, resolvedId),
+            prerenderedDetails
+          );
         }
         return meta;
       }
