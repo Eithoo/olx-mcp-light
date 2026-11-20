@@ -717,7 +717,10 @@ export class AuthManager {
         }
         logger.warn(`Received 401 Unauthorized on ${domain}, attempting token refresh and retry`);
         const refreshed = await this.refreshAccessTokenWithGeneration(domain);
-        if (refreshed.generation !== initialGeneration) {
+        if (
+          refreshed.generation !== initialGeneration ||
+          this.getCredentialGeneration(domain) !== initialGeneration
+        ) {
           throw new OlxAuthError(
             `Credentials for ${domain} changed during the request; please repeat the operation.`
           );
