@@ -2,7 +2,7 @@
 
 ## 1. Overview & Objectives
 
-This document establishes the testing infrastructure, tier taxonomy, execution protocols, and quality gates for `olx-mcp-light`. It governs the verification of production readiness features specified in `ORIGINAL_REQUEST.md` and `PROJECT.md`:
+This document establishes the testing infrastructure, tier taxonomy, execution protocols, and quality gates for `olx-mcp-light`, covering core reliability and production-readiness features:
 - **P0.1**: Multi-Query Search Batching and `${domain}:${id}` Deduplication
 - **P0.2**: Resilient HTTP Client Architecture (Connection Pooling & Exponential Backoff Retry with Jitter)
 - **P1.1**: Post-Query Keyword Filtering (`exclude_terms`, `require_all_terms`, Diacritic & Case-Insensitive Matching)
@@ -74,7 +74,7 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **520 tests across 22 test files** organized into unit and integration directories:
+The test suite encompasses **531 tests across 23 test files** organized into unit and integration directories:
 
 ```
 olx-mcp-light/
@@ -102,36 +102,37 @@ olx-mcp-light/
 │       ├── multi-region-and-currency.test.ts   <-- Multi-region concurrent fan-out & currency conversion
 │       ├── panamera.test.ts                    <-- Panamera South/Southeast Asian adapter tests
 │       ├── pkce.test.ts                        <-- RFC 7636 PKCE crypto & callback parser unit tests
-│       └── production-readiness.test.ts        <-- Primary Tier 1-4 Production Readiness Suite
+│       ├── production-readiness.test.ts        <-- Primary Tier 1-4 Production Readiness Suite
+│       └── security-hardening.test.ts          <-- SSRF, PKCE state, storage locks, proxy redaction & runtime checks
 ```
 
 ---
 
 ## 5. Execution Protocol
 
-### Windows Operating System Requirements
-In Windows environments running PowerShell, direct `npm` invocations may encounter script execution policy restrictions. All test runs MUST be executed through `cmd /c` with uppercase drive letters (`C:\`):
+### Windows PowerShell Note
+On Windows systems with a restricted PowerShell execution policy, `npm` may fail to load `npm.ps1`. Invoke scripts via `npm.cmd` (or `npx.cmd`) from the repository root:
 
-```cmd
-cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm test"
+```powershell
+npm.cmd test
 ```
 
 ### Targeted Execution Commands
 - **Run Full Test Suite**:
-  ```cmd
-  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm test"
+  ```bash
+  npm test
   ```
 - **Run Production Readiness Suite Only**:
-  ```cmd
-  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npx vitest run tests/unit/production-readiness.test.ts"
+  ```bash
+  npx vitest run tests/unit/production-readiness.test.ts
   ```
 - **Run Static Type Checking**:
-  ```cmd
-  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm run typecheck"
+  ```bash
+  npm run typecheck
   ```
 - **Run Code Quality & Build Verification**:
-  ```cmd
-  cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm run build"
+  ```bash
+  npm run build
   ```
 
 ---
@@ -153,9 +154,9 @@ cmd /c "cd /d C:\Users\Dawid\Documents\OLX\olx-mcp-light && npm test"
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 22 test files (520 tests passing, 0 failures).
+- [ ] `npm test` passes with 100% success rate across all 23 test files (531 tests passing, 0 failures).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.
-- [ ] No regression introduced into existing 520 baseline tests across all 22 test files.
+- [ ] No regression introduced into existing 531 baseline tests across all 23 test files.
 

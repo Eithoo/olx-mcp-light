@@ -4,7 +4,7 @@
 [![Node Version](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-1.10.2-purple.svg)](https://modelcontextprotocol.io/)
 [![Zero Browser](https://img.shields.io/badge/Chromium-Zero%20Overhead-success.svg)]()
-[![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~80MB-blue.svg)](Dockerfile)
+[![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~53MB%20pull-blue.svg)](Dockerfile)
 
 > **Ultra-lightweight, zero-browser Model Context Protocol (MCP) server for OLX marketplaces.**  
 > Powered by multiplexed HTTP/2 TLS fingerprint impersonation (`got-scraping`) with native 9-country support, conversational OAuth 2.0 PKCE authentication, watchlist management, and direct buyer/seller chat.
@@ -33,7 +33,7 @@ Existing open-source OLX MCP servers rely on heavyweight headless browser automa
 | **Anti-Bot / WAF Strategy** | Browser stealth scripts (CDP flags) | Browser stealth scripts (CDP flags) | **Chrome JA3/TLS & ALPN fingerprint impersonation** |
 | **Authentication Flow** | ❌ None (Anonymous access only) | ❌ None (Anonymous access only) | ✅ **OAuth 2.0 PKCE + Auto Token Refresh** |
 | **Tool Surface Area** | 2 tools (`searchListings`, `getListingDetails`) | 4 tools (`searchListings`, `getListingDetails`, `getListingImages`, `searchLocations`) | **15 tools** *(or 2 tools via `OLX_TOOL_MODE=basic`)* |
-| **Base Context Overhead (Schema)** | ~394 tokens (eager) / ~12 tokens (lazy) | ~816 tokens (eager) / ~24 tokens (lazy) | **~614 tokens (`basic`) / ~3,550 tokens (`full` eager) / 80 tokens (lazy mode)** |
+| **Base Context Overhead (Schema)** | ~394 tokens (eager) / ~12 tokens (lazy) | ~816 tokens (eager) / ~24 tokens (lazy) | **~614 tokens (`basic`) / ~3,720 tokens (`full` eager) / 86 tokens (lazy mode)** |
 | **User Watchlist / Favorites** | ❌ No | ❌ No | ✅ **Full CRUD (`/api/v1/users/me/observed-offers`)** |
 | **Buyer / Seller Chat** | ❌ No | ❌ No | ✅ **Full Messaging (`/api/partner/threads` v2.0)** |
 | **Multi-Country Search** | ❌ Single domain only | ❌ Single domain only | ✅ **Concurrent fan-out (`domains: "all"` / `"europe"`)** |
@@ -73,14 +73,15 @@ src/
 │   ├── auth.tools.ts       # login_start, login_complete, get_auth_status, logout
 │   ├── search.tools.ts     # search_listings_basic, search_listings, get_listing_details, get_seller_listings
 │   ├── favorites.tools.ts  # list_favorites, add_favorite, remove_favorite
-│   └── messaging.tools.ts  # list_messages, read_thread, send_message
+│   ├── messaging.tools.ts  # list_messages, read_thread, send_message
+│   └── health.tools.ts     # check_health operational & live network reachability diagnostics
 ├── utils/
 │   ├── currency.ts         # Cross-currency conversion & ceiling rounding across all 9 OLX markets
 │   ├── formatters.ts       # Multi-script transliteration (normalizeSlug), HTML stripper & URL parser
 │   ├── lru-cache.ts        # Bounded LRU cache with optional TTL for 24/7 daemon memory safety
 │   └── logger.ts           # Stderr-only structured logger preserving stdout for MCP JSON-RPC frames
 ├── server.ts               # Dependency injection container & McpServer factory
-└── index.ts                # Public ESM library barrel export & CLI stdio entrypoint
+└── index.ts                # Public ESM library barrel export, CLI dispatcher & stdio entrypoint
 ```
 
 ---
@@ -245,7 +246,7 @@ How tool definitions impact your context window depends heavily on your **MCP ho
 #### ⚡ Lazy Loading vs. Eager Full-Schema Injection
 
 * **Lazy Clients (e.g. Antigravity, Gemini CLI)**: Modern agentic environments use deferred/lazy tool loading. Instead of dumping full JSON schemas into every prompt, they only place lightweight tool name stubs into the active prompt context (~3–8 tokens per tool). Full schemas are kept on disk and loaded on-demand.  
-  👉 In Antigravity, all 14 `olx` tools consume **exactly 80 tokens total** across the entire server!
+  👉 In Antigravity, all 15 `olx` tools consume **86 tokens total** across the entire server!
 * **Eager Clients (e.g. Claude Desktop, Cursor)**: Standard MCP hosts serialize the entire JSON schema (descriptions, types, enums, parameter constraints) into the LLM system prompt on every single turn.
 
 #### Empirical Schema Comparison (Measured via BPE `o200k_base` Tokenizer):
@@ -302,7 +303,7 @@ When an AI assistant executes an OLX tool, the response payload is returned into
 ### 💡 Context Window Optimization Tips
 
 1. **Prefer `search_listings_basic` for routine searches**: It returns a streamlined summary consuming only **~780 tokens** for 10 results instead of ~9,500 tokens in `search_listings` (saving over **8,700 tokens** per search call!).
-2. **Use `OLX_TOOL_MODE=basic` if you don't need account/advanced tools**: Setting `"OLX_TOOL_MODE": "basic"` in your client `env` registers only `search_listings_basic` and `get_listing_details`, cutting eager per-turn schema overhead from ~3,550 tokens to **~614 tokens** (or down to **~15 tokens** in lazy clients like Antigravity).
+2. **Use `OLX_TOOL_MODE=basic` if you don't need account/advanced tools**: Setting `"OLX_TOOL_MODE": "basic"` in your client `env` registers only `search_listings_basic` and `get_listing_details`, cutting eager per-turn schema overhead from ~3,720 tokens to **~614 tokens** (or down to **~15 tokens** in lazy clients like Antigravity).
 3. **Keep `include_details` and `include_images` opt-in**: Only request deep details or base64 vision images for offers you want to inspect closely.
 
 ---
@@ -514,6 +515,13 @@ npx -y olx-mcp-light --debug
 | `OLX_PROXY_URL` | *(unset)* | Optional HTTP/HTTPS/SOCKS proxy URL passed to `got-scraping` (required when querying geo-fenced `olx.in` / `olx.co.id` from outside Asia). |
 | `OLX_EXCHANGE_RATES_JSON` | *(unset)* | Optional JSON object overriding reference exchange rates per `1 PLN` (e.g. `'{"EUR":0.235,"RON":1.17}'`). |
 | `OLX_LOG_LEVEL` | `info` | Logging verbosity (`debug`, `info`, `warn`, `error`, `silent`). Written strictly to `stderr`. |
+
+---
+
+## 🤝 Contributing & Security
+
+- **Contributing**: See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for local setup, coding guidelines (zero `var`, stdio hygiene), testing expectations, and the PR workflow.
+- **Security Policy**: See [docs/SECURITY.md](docs/SECURITY.md) for private vulnerability reporting and architectural privacy guarantees.
 
 ---
 

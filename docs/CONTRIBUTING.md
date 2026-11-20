@@ -79,7 +79,7 @@ Every bug fix or feature enhancement **must** include automated tests.
    - Boundary inputs (empty strings, maximum query bounds, null descriptions).
    - Error handling (network timeouts, HTTP 400/401/403/500).
    - Tool mode isolation (`basic` mode vs `full` mode).
-3. **Verification**: All 520+ tests must pass cleanly:
+3. **Verification**: All 531 tests across 23 test files must pass cleanly:
    ```bash
    npm run typecheck
    npm test

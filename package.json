@@ -11,6 +11,8 @@
   "files": [
     "dist",
     "README.md",
+    "docs/CONTRIBUTING.md",
+    "docs/SECURITY.md",
     "docs/installation.md",
     "docs/test-infrastructure.md",
     "LICENSE"
