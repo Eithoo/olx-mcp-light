@@ -16,8 +16,8 @@
  */
 
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
-import type { OlxHttpClient } from '../http/client.js';
-import { OlxApiError } from '../http/errors.js';
+import type { OlxHttpClient, RawHttpResponse } from '../http/client.js';
+import { OlxApiError, OlxError } from '../http/errors.js';
 import type {
   AtlasBreadcrumbsResponse,
   AtlasFriendlyLinkResponse,
@@ -48,6 +48,7 @@ import {
   parseListingIdOrUrl,
   resolvePhotoUrl,
   stripHtml,
+  validateOlxHttpsUrl,
 } from '../utils/formatters.js';
 import { LruCache } from '../utils/lru-cache.js';
 import type { OlxAdapter, SellerListingsParams } from './base.js';
@@ -90,14 +91,11 @@ export class AtlasV1Adapter implements OlxAdapter {
     const offset = Math.max(params.offset ?? 0, 0);
     const sortBy = params.sortBy ? ATLAS_SORT_MAP[params.sortBy] : ATLAS_SORT_MAP.newest;
 
-    // Validate price range even when currency is omitted
-    if (params.minPrice !== undefined || params.maxPrice !== undefined) {
-      convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency);
-    }
-
-    const priceFilter = params.currency?.trim()
-      ? convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency)
-      : undefined;
+    const computedPriceFilter =
+      params.currency?.trim() || params.minPrice !== undefined || params.maxPrice !== undefined
+        ? convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency)
+        : undefined;
+    const priceFilter = params.currency?.trim() ? computedPriceFilter : undefined;
     const effectiveMinPrice = priceFilter ? priceFilter.effectiveMinPrice : params.minPrice;
     const effectiveMaxPrice = priceFilter ? priceFilter.effectiveMaxPrice : params.maxPrice;
 
@@ -571,34 +569,90 @@ export class AtlasV1Adapter implements OlxAdapter {
     }
 
     const effectiveDomain = parsed.detectedDomain ?? domain;
-    const targetUrl =
-      parsed.url ??
-      (parsed.slug
-        ? parsed.slug.startsWith('http')
-          ? parsed.slug
-          : `https://www.${effectiveDomain}/${
-              parsed.slug.replace(/^\/+/, '').startsWith('d/') ||
-              parsed.slug.replace(/^\/+/, '').startsWith('oferta/') ||
-              parsed.slug.replace(/^\/+/, '').startsWith('anuncio/')
-                ? parsed.slug.replace(/^\/+/, '')
-                : `d/oferta/${parsed.slug.replace(/^\/+/, '')}`
-            }`
-        : undefined);
+    let initialUrl: string | undefined;
 
-    if (targetUrl) {
-      const cacheKey = `${effectiveDomain}:${targetUrl}`;
+    if (parsed.url) {
+      initialUrl = validateOlxHttpsUrl(parsed.url).url;
+    } else if (parsed.slug) {
+      const rawSlug = parsed.slug.trim();
+      if (/^(?:https?:|\/\/)/i.test(rawSlug)) {
+        throw new OlxError(`Invalid listing slug: "${parsed.slug}"`, 'INVALID_LISTING_URL');
+      }
+      const cleanSlug = rawSlug.replace(/^\/+/, '');
+      if (
+        !cleanSlug ||
+        cleanSlug.includes('@') ||
+        cleanSlug.includes('\\') ||
+        cleanSlug.includes('..') ||
+        /[\s\u0000-\u001f]/.test(cleanSlug)
+      ) {
+        throw new OlxError(`Invalid listing slug: "${parsed.slug}"`, 'INVALID_LISTING_URL');
+      }
+
+      const pathPrefix =
+        cleanSlug.startsWith('d/') ||
+        cleanSlug.startsWith('oferta/') ||
+        cleanSlug.startsWith('anuncio/')
+          ? cleanSlug
+          : `d/oferta/${cleanSlug}`;
+      initialUrl = validateOlxHttpsUrl(`https://www.${effectiveDomain}/${pathPrefix}`).url;
+    }
+
+    if (initialUrl) {
+      const cacheKey = `${effectiveDomain}:${initialUrl}`;
       const cached = this.offerIdCache.get(cacheKey);
       if (cached) {
         return cached;
       }
 
-      const response = await this.httpClient.requestText({
-        url: targetUrl,
-        method: 'GET',
-        domain: effectiveDomain,
-      });
+      let currentUrl = initialUrl;
+      let currentDomain = effectiveDomain;
+      let response: RawHttpResponse | undefined;
+      const maxRedirects = 3;
 
-      const body = response.body;
+      for (let hop = 0; hop <= maxRedirects; hop++) {
+        response = await this.httpClient.requestText({
+          url: currentUrl,
+          method: 'GET',
+          domain: currentDomain,
+          followRedirect: false,
+        });
+
+        const isRedirect =
+          response.statusCode === 301 ||
+          response.statusCode === 302 ||
+          response.statusCode === 303 ||
+          response.statusCode === 307 ||
+          response.statusCode === 308;
+
+        if (!isRedirect) {
+          break;
+        }
+
+        const rawLocation = response.headers['location'] ?? response.headers['Location'];
+        const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
+        if (!location) {
+          throw new OlxApiError(
+            `Redirect (${response.statusCode}) without Location header from ${currentUrl}`,
+            response.statusCode,
+            currentUrl
+          );
+        }
+
+        if (hop === maxRedirects) {
+          throw new OlxError(
+            `Exceeded maximum redirects (${maxRedirects}) while resolving ${initialUrl}`,
+            'INVALID_LISTING_URL'
+          );
+        }
+
+        const nextUrl = new URL(location, currentUrl).toString();
+        const validatedNext = validateOlxHttpsUrl(nextUrl);
+        currentUrl = validatedNext.url;
+        currentDomain = validatedNext.domain;
+      }
+
+      const body = response?.body ?? '';
       const match =
         body.match(/"sku"\s*:\s*"(\d+)"/) ??
         body.match(/"ad"\s*:\s*\{"id"\s*:\s*(\d+)/) ??
@@ -613,13 +667,13 @@ export class AtlasV1Adapter implements OlxAdapter {
       }
 
       throw new OlxApiError(
-        `Could not resolve numeric offer ID from listing URL: ${targetUrl}`,
+        `Could not resolve numeric offer ID from listing URL: ${initialUrl}`,
         404,
-        targetUrl
+        initialUrl
       );
     }
 
-    return parsed.raw;
+    throw new OlxError('Invalid or empty listing identifier.', 'INVALID_LISTING_URL');
   }
 
   /**

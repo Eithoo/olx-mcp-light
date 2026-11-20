@@ -4,6 +4,7 @@
  */
 
 import { SUPPORTED_DOMAINS, type OlxDomain } from '../config/domains.js';
+import { OlxError } from '../http/errors.js';
 import type { SortOption } from '../types/domain.js';
 import { safeConvertPrice } from './currency.js';
 
@@ -311,6 +312,107 @@ export function extractDomainFromUrl(input: string): OlxDomain | undefined {
     // Malformed URL string; return undefined
   }
   return undefined;
+}
+
+/**
+ * Safely sanitizes a proxy URL by replacing any plaintext password with `***`.
+ *
+ * @example
+ * maskProxyUrl('http://admin:secret123@proxy:8080') // 'http://admin:***@proxy:8080/'
+ */
+export function maskProxyUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.password) {
+      parsed.password = '***';
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/(:\/\/[^:]+):([^@]+)@/, '$1:***@');
+  }
+}
+
+/**
+ * Redacts embedded proxy URL credentials and passwords from arbitrary error or log strings.
+ */
+export function redactSensitiveText(text: string, proxyUrl?: string): string {
+  let sanitized = text;
+
+  if (proxyUrl && proxyUrl.trim().length > 0) {
+    const trimmedProxy = proxyUrl.trim();
+    const masked = maskProxyUrl(trimmedProxy);
+    if (sanitized.includes(trimmedProxy)) {
+      sanitized = sanitized.split(trimmedProxy).join(masked);
+    }
+
+    try {
+      const parsedProxy = new URL(trimmedProxy);
+      if (parsedProxy.password) {
+        const candidates = new Set<string>([parsedProxy.password]);
+        try {
+          candidates.add(decodeURIComponent(parsedProxy.password));
+        } catch {
+          // Ignore malformed percent-encoding
+        }
+        for (const secret of candidates) {
+          if (secret.length >= 3 && sanitized.includes(secret)) {
+            sanitized = sanitized.split(secret).join('***');
+          }
+        }
+      }
+    } catch {
+      // Fall back to generic URL userinfo redaction below
+    }
+  }
+
+  return sanitized.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s@]+)@/gi, '$1:***@');
+}
+
+/**
+ * Validates that a listing URL uses HTTPS without embedded credentials or custom ports
+ * and points to a supported OLX marketplace domain.
+ *
+ * @throws {OlxError} With code `INVALID_LISTING_URL` if validation fails.
+ */
+export function validateOlxHttpsUrl(rawUrl: string): { url: string; domain: OlxDomain } {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new OlxError(`Invalid listing URL: "${trimmed}"`, 'INVALID_LISTING_URL');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new OlxError(
+      `Unsupported URL protocol "${parsed.protocol}" for listing URL. Only HTTPS OLX URLs are allowed.`,
+      'INVALID_LISTING_URL'
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new OlxError(
+      'Embedded credentials are not allowed in listing URLs.',
+      'INVALID_LISTING_URL'
+    );
+  }
+
+  if (parsed.port !== '') {
+    throw new OlxError(
+      `Non-standard port "${parsed.port}" is not allowed in listing URLs.`,
+      'INVALID_LISTING_URL'
+    );
+  }
+
+  const domain = extractDomainFromUrl(parsed.toString());
+  if (!domain) {
+    throw new OlxError(
+      `Unsupported listing URL host "${parsed.hostname}". Only official OLX marketplace domains are permitted.`,
+      'INVALID_LISTING_URL'
+    );
+  }
+
+  return { url: parsed.toString(), domain };
 }
 
 /**

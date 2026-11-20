@@ -164,7 +164,7 @@ export class AuthManager {
     }
 
     if (Date.now() - pending.createdAt > PKCE_TTL_MS) {
-      await this.storage.clearDomain(domain);
+      await this.storage.clearPendingPkce(domain);
       throw new OlxAuthError(
         `The pending PKCE session for ${domain} expired (>15 minutes). Please run login_start again.`
       );
@@ -234,6 +234,8 @@ export class AuthManager {
     const tokens = await this.storage.getTokens(domain);
     const pending = await this.storage.getPendingPkce(domain);
     const storagePath = this.storage.getFilePath();
+    const now = Date.now();
+    const hasValidPendingLogin = Boolean(pending && now - pending.createdAt <= PKCE_TTL_MS);
 
     if (!tokens) {
       return {
@@ -241,12 +243,11 @@ export class AuthManager {
         authenticated: false,
         isExpired: false,
         hasRefreshToken: false,
-        hasPendingLogin: Boolean(pending),
+        hasPendingLogin: hasValidPendingLogin,
         storagePath,
       };
     }
 
-    const now = Date.now();
     const remainingMs = tokens.expiresAt - now;
     const isExpired = remainingMs <= 0;
 
@@ -257,7 +258,7 @@ export class AuthManager {
       expiresAt: new Date(tokens.expiresAt).toISOString(),
       expiresInSeconds: Math.max(0, Math.floor(remainingMs / 1000)),
       hasRefreshToken: Boolean(tokens.refreshToken),
-      hasPendingLogin: Boolean(pending),
+      hasPendingLogin: hasValidPendingLogin,
       storagePath,
     };
   }

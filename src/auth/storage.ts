@@ -147,6 +147,7 @@ export class AuthStorage {
   public async save(data: AuthStoreData): Promise<void> {
     const dir = path.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    await fs.chmod(dir, 0o700).catch(() => undefined);
 
     const activeDomain = data.activeDomain ?? DEFAULT_DOMAIN;
     const activeToken = data.tokens[activeDomain];
@@ -177,6 +178,7 @@ export class AuthStorage {
         encoding: 'utf-8',
         mode: 0o600,
       });
+      await fs.chmod(this.filePath, 0o600).catch(() => undefined);
       await fs.unlink(tempPath).catch(() => undefined);
     }
   }
@@ -185,9 +187,10 @@ export class AuthStorage {
    * Retrieves the stored token set for `domain`, or `undefined` if not authenticated.
    */
   public async getTokens(domain: OlxDomain = DEFAULT_DOMAIN): Promise<StoredTokenSet | undefined> {
-    await this.mutationLock;
-    const store = await this.load();
-    return store.tokens[domain];
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      return store.tokens[domain];
+    });
   }
 
   /**
@@ -221,9 +224,26 @@ export class AuthStorage {
   public async getPendingPkce(
     domain: OlxDomain = DEFAULT_DOMAIN
   ): Promise<PendingPkceSession | undefined> {
-    await this.mutationLock;
-    const store = await this.load();
-    return store.pendingPkce[domain];
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      return store.pendingPkce[domain];
+    });
+  }
+
+  /**
+   * Clears only the pending PKCE login state for `domain` without removing active session tokens.
+   */
+  public async clearPendingPkce(domain: OlxDomain = DEFAULT_DOMAIN): Promise<boolean> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      const hadPending = Boolean(store.pendingPkce[domain]);
+      if (!hadPending) {
+        return false;
+      }
+      delete store.pendingPkce[domain];
+      await this.save(store);
+      return true;
+    });
   }
 
   /**

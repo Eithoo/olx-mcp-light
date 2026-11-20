@@ -119,9 +119,11 @@ export function parseCallbackInput(
 
     const hasStateParam = searchParams.has('state');
     const state = searchParams.get('state')?.trim() || undefined;
-    if (expectedState && (hasStateParam || state !== undefined) && state !== expectedState) {
+    if (expectedState && state !== expectedState) {
       throw new OlxAuthError(
-        'OAuth state mismatch. Please start a fresh login session with login_start.'
+        hasStateParam
+          ? 'OAuth state mismatch. Please start a fresh login session with login_start.'
+          : 'Missing OAuth state parameter in callback URL. Please paste the complete redirect URL or start a fresh login session with login_start.'
       );
     }
 

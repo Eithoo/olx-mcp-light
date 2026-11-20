@@ -67,13 +67,11 @@ export class PanameraAdapter implements OlxAdapter {
     const needsClientFiltering = Boolean(params.excludePromoted || params.titleOnly);
     const fetchSize = needsClientFiltering ? 50 : limit;
 
-    if (params.minPrice !== undefined || params.maxPrice !== undefined) {
-      convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency);
-    }
-
-    const priceFilter = params.currency?.trim()
-      ? convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency)
-      : undefined;
+    const computedPriceFilter =
+      params.currency?.trim() || params.minPrice !== undefined || params.maxPrice !== undefined
+        ? convertPriceFilter(params.minPrice, params.maxPrice, params.currency, config.currency)
+        : undefined;
+    const priceFilter = params.currency?.trim() ? computedPriceFilter : undefined;
     const effectiveMinPrice = priceFilter ? priceFilter.effectiveMinPrice : params.minPrice;
     const effectiveMaxPrice = priceFilter ? priceFilter.effectiveMaxPrice : params.maxPrice;
 

@@ -11,6 +11,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { gotScraping } from 'got-scraping';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
+import { redactSensitiveText } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
 import { OlxApiError, OlxGeoBlockError, OlxWafError } from './errors.js';
 
@@ -36,6 +37,8 @@ export interface HttpRequestOptions {
   timeoutMs?: number;
   /** Per-request maximum retry attempts override. */
   maxRetries?: number;
+  /** Whether HTTP redirects should be followed automatically (defaults to transport behavior when omitted). */
+  followRedirect?: boolean;
 }
 
 /**
@@ -304,6 +307,10 @@ export class OlxHttpClient {
       requestConfig.body = bodyPayload;
     }
 
+    if (options.followRedirect !== undefined) {
+      requestConfig.followRedirect = options.followRedirect;
+    }
+
     if (this.proxyUrl) {
       requestConfig.proxyUrl = this.proxyUrl;
     } else if (this.httpAgent && this.httpsAgent) {
@@ -313,10 +320,11 @@ export class OlxHttpClient {
       };
     }
 
+    const safeUrl = redactSensitiveText(options.url, this.proxyUrl);
     let attempt = 0;
     while (true) {
       try {
-        logger.debug(`HTTP ${method} ${options.url} (attempt ${attempt + 1})`);
+        logger.debug(`HTTP ${method} ${safeUrl} (attempt ${attempt + 1})`);
         const response = await this.requester(requestConfig);
 
         if (TRANSIENT_STATUS_CODES.has(response.statusCode) && attempt < maxRetries) {
@@ -325,13 +333,13 @@ export class OlxHttpClient {
             response.headers['retry-after'] ?? response.headers['Retry-After'];
           const delayMs = this.calculateBackoffDelay(attempt, retryAfterHeader);
           logger.warn(
-            `Transient status ${response.statusCode} on ${options.url}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`
+            `Transient status ${response.statusCode} on ${safeUrl}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`
           );
           await this.sleep(delayMs);
           continue;
         }
 
-        this.inspectForBlocksAndErrors(response, domain, options.url);
+        this.inspectForBlocksAndErrors(response, domain, safeUrl);
         return response;
       } catch (error) {
         if (
@@ -342,12 +350,14 @@ export class OlxHttpClient {
           throw error;
         }
 
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const safeMessage = redactSensitiveText(rawMessage, this.proxyUrl);
+
         if (isTransientNetworkError(error) && attempt < maxRetries) {
           attempt++;
           const delayMs = this.calculateBackoffDelay(attempt);
           logger.warn(
-            `Transient network error on ${options.url}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`,
-            error
+            `Transient network error on ${safeUrl}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms: ${safeMessage}`
           );
           await this.sleep(delayMs);
           continue;
@@ -355,14 +365,22 @@ export class OlxHttpClient {
 
         if (isTransientNetworkError(error)) {
           throw new OlxApiError(
-            `Network request failed for ${options.url}: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            `Network request failed for ${safeUrl}: ${safeMessage}`,
             0,
-            options.url,
+            safeUrl,
             undefined,
             { cause: error }
           );
+        }
+
+        if (error instanceof Error && safeMessage !== error.message) {
+          const sanitizedError = new Error(safeMessage, { cause: error });
+          sanitizedError.name = error.name;
+          const errWithCode = error as NodeJS.ErrnoException;
+          if (errWithCode.code !== undefined) {
+            (sanitizedError as NodeJS.ErrnoException).code = errWithCode.code;
+          }
+          throw sanitizedError;
         }
 
         throw error;
