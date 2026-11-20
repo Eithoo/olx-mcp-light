@@ -35,14 +35,25 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
 
   server.tool(
     'login_complete',
-    'Completes the OLX PKCE login flow by exchanging the callback URL (or raw authorization code) for access and refresh tokens stored in ~/.olx/auth.json.',
+    'Completes OLX login using a PKCE callback URL/code, or by importing an access_token / refresh_token (JSON bundle, Cookie string, or Bearer JWT).',
     {
       redirect_url_or_code: z
         .string()
         .min(1)
+        .optional()
         .describe(
-          'Full callback redirect URL (e.g. https://www.olx.pl/d/callback/?code=...) or raw authorization code'
+          'Callback URL (?code=...), raw code, JSON token bundle, Cookie string, or Bearer JWT'
         ),
+      access_token: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Optional OLX access_token (JWT) copied from browser cookies or DevTools'),
+      refresh_token: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Optional OLX refresh_token copied from browser cookies or DevTools'),
       domain: z
         .string()
         .default(DEFAULT_DOMAIN)
@@ -50,9 +61,16 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
           'Target OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
         ),
     },
-    async ({ redirect_url_or_code, domain }) =>
+    async ({ redirect_url_or_code, access_token, refresh_token, domain }) =>
       executeToolHandler(() =>
-        authManager.completeLogin(redirect_url_or_code, resolveSingleDomain(domain))
+        authManager.completeLogin(
+          {
+            redirectUrlOrCode: redirect_url_or_code,
+            accessToken: access_token,
+            refreshToken: refresh_token,
+          },
+          resolveSingleDomain(domain)
+        )
       )
   );
 
