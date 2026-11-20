@@ -492,6 +492,126 @@ describe('Direct Token / Session Import Flow', () => {
       expect(stored?.accessToken).toBe(accountBJwt);
       expect(stored?.refreshToken).toBe('account-b-refresh');
     });
+
+    it('rejects an in-flight refresh-only completeLogin if logout(domain) or logout() runs before it finishes', async () => {
+      // 1. logout(domain) mid-flight
+      let resolveGrant1!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveGrant1 = resolve;
+          })
+      );
+
+      const loginPromise1 = authManager.completeLogin({ refreshToken: 'inflight-ref-1' }, 'olx.pl');
+      await new Promise((r) => setTimeout(r, 10));
+      await authManager.logout('olx.pl');
+
+      resolveGrant1({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'resurrected-token-1',
+          refresh_token: 'resurrected-ref-1',
+          expires_in: 3600,
+        }),
+      });
+
+      await expect(loginPromise1).rejects.toThrow(/superseded or logged out/i);
+      expect(await authStorage.getTokens('olx.pl')).toBeUndefined();
+
+      // 2. logout() (all domains) mid-flight
+      let resolveGrant2!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveGrant2 = resolve;
+          })
+      );
+
+      const loginPromise2 = authManager.completeLogin({ refreshToken: 'inflight-ref-2' }, 'olx.ro');
+      await new Promise((r) => setTimeout(r, 10));
+      await authManager.logout();
+
+      resolveGrant2({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'resurrected-token-2',
+          refresh_token: 'resurrected-ref-2',
+          expires_in: 3600,
+        }),
+      });
+
+      await expect(loginPromise2).rejects.toThrow(/superseded or logged out/i);
+      expect(await authStorage.getTokens('olx.ro')).toBeUndefined();
+    });
+
+    it('serializes slow saveTokens in account B completeLogin against in-flight refreshAccessToken for account A', async () => {
+      const now = Date.now();
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'account-a-expired',
+        refreshToken: 'account-a-ref',
+        tokenType: 'Bearer',
+        expiresAt: now - 10_000,
+        obtainedAt: now - 3610_000,
+      });
+
+      let resolveRefresh!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          })
+      );
+
+      const refreshPromise = authManager.refreshAccessToken('olx.pl');
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Make storage.saveTokens slow during account B's import so account A's HTTP response arrives while B is inside saveTokens
+      const originalSaveTokens = authStorage.saveTokens.bind(authStorage);
+      let releaseSaveB!: () => void;
+      const saveBStarted = new Promise<void>((resolveStarted) => {
+        vi.spyOn(authStorage, 'saveTokens').mockImplementationOnce(async (tokenSet) => {
+          resolveStarted();
+          await new Promise<void>((resolveHold) => {
+            releaseSaveB = resolveHold;
+          });
+          return originalSaveTokens(tokenSet);
+        });
+      });
+
+      const accountBJwt = createTestJwt({ sub: 'account-b-slow', exp: Math.floor(Date.now() / 1000) + 3600 });
+      const importBPromise = authManager.completeLogin(
+        { accessToken: accountBJwt, refreshToken: 'account-b-slow-ref' },
+        'olx.pl'
+      );
+
+      await saveBStarted;
+
+      // Resolve account A's refresh while account B is still inside saveTokens
+      resolveRefresh({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-a-stale-overwrite-attempt',
+          refresh_token: 'account-a-stale-ref',
+          expires_in: 3600,
+        }),
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      releaseSaveB();
+
+      await importBPromise;
+      const refreshResult = await refreshPromise;
+      expect(refreshResult.accessToken).toBe(accountBJwt);
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe(accountBJwt);
+      expect(stored?.refreshToken).toBe('account-b-slow-ref');
+    });
   });
 
   describe('MCP tool login_complete', () => {

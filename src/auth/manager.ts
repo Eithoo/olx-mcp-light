@@ -6,7 +6,12 @@
  * performs single-flight background token refresh (`getValidAccessToken` / `withAuth`).
  */
 
-import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
+import {
+  DEFAULT_DOMAIN,
+  getDomainConfig,
+  SUPPORTED_DOMAINS,
+  type OlxDomain,
+} from '../config/domains.js';
 import type { OlxHttpClient } from '../http/client.js';
 import { OlxApiError, OlxAuthError } from '../http/errors.js';
 import { logger } from '../utils/logger.js';
@@ -104,6 +109,8 @@ export class AuthManager {
   private readonly inFlightRefreshes = new Map<OlxDomain, Promise<StoredTokenSet>>();
   /** Monotonic per-domain generation counter to prevent stale in-flight refreshes from overwriting newer credentials. */
   private readonly credentialGenerations = new Map<OlxDomain, number>();
+  /** Per-domain FIFO async mutex serializing credential generation checks and storage mutations. */
+  private readonly credentialLocks = new Map<OlxDomain, Promise<void>>();
 
   constructor(httpClient: OlxHttpClient, storage = new AuthStorage()) {
     this.httpClient = httpClient;
@@ -111,10 +118,53 @@ export class AuthManager {
   }
 
   /**
+   * Returns the current credential generation counter for `domain`.
+   */
+  private getCredentialGeneration(domain: OlxDomain): number {
+    return this.credentialGenerations.get(domain) ?? 0;
+  }
+
+  /**
    * Increments the credential generation counter for `domain` when credentials are replaced or cleared.
    */
   private bumpCredentialGeneration(domain: OlxDomain): void {
-    this.credentialGenerations.set(domain, (this.credentialGenerations.get(domain) ?? 0) + 1);
+    this.credentialGenerations.set(domain, this.getCredentialGeneration(domain) + 1);
+  }
+
+  /**
+   * Serializes per-domain credential generation checks and `AuthStorage` mutations.
+   */
+  private async withCredentialLock<T>(domain: OlxDomain, fn: () => Promise<T>): Promise<T> {
+    const previous = this.credentialLocks.get(domain) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.credentialLocks.set(domain, current);
+
+    try {
+      await previous;
+      return await fn();
+    } finally {
+      release();
+      if (this.credentialLocks.get(domain) === current) {
+        this.credentialLocks.delete(domain);
+      }
+    }
+  }
+
+  /**
+   * Acquires all per-domain credential locks in canonical `SUPPORTED_DOMAINS` order.
+   */
+  private async withAllCredentialLocks<T>(fn: () => Promise<T>): Promise<T> {
+    const runAt = (index: number): Promise<T> => {
+      const domain = SUPPORTED_DOMAINS[index];
+      if (!domain) {
+        return fn();
+      }
+      return this.withCredentialLock(domain, () => runAt(index + 1));
+    };
+    return runAt(0);
   }
 
   /**
@@ -244,6 +294,7 @@ export class AuthManager {
 
     const { code } = parseCallbackInput(rawRedirectOrCode!, pending.state);
     const tokenUrl = `${config.authBaseUrl}/oauth2/token`;
+    const startGeneration = this.getCredentialGeneration(domain);
 
     let tokenResponse: CognitoTokenResponse;
     try {
@@ -286,8 +337,15 @@ export class AuthManager {
       scope: tokenResponse.scope,
     };
 
-    await this.storage.saveTokens(stored);
-    this.bumpCredentialGeneration(domain);
+    await this.withCredentialLock(domain, async () => {
+      if (this.getCredentialGeneration(domain) !== startGeneration) {
+        throw new OlxAuthError(
+          `Login for ${domain} was superseded or logged out while completing authentication.`
+        );
+      }
+      this.bumpCredentialGeneration(domain);
+      await this.storage.saveTokens(stored);
+    });
     logger.info(`Successfully authenticated and saved tokens for ${domain}`);
 
     return this.toLoginCompleteResult(stored, now);
@@ -304,6 +362,8 @@ export class AuthManager {
     parsedDirect: ParsedDirectTokenInput | undefined
   ): Promise<LoginCompleteResult> {
     const now = Date.now();
+    const startGeneration = this.getCredentialGeneration(domain);
+    let ranNetworkGrant = false;
     let stored: StoredTokenSet;
 
     if (accessToken) {
@@ -318,11 +378,11 @@ export class AuthManager {
             `Provided access_token for ${domain} is already expired or expiring within 60 seconds and no refresh_token was provided. Please log in again or include refresh_token.`
           );
         }
+        ranNetworkGrant = true;
         stored = await this.requestRefreshTokenGrant(domain, refreshToken, {
           tokenType: parsedDirect?.tokenType,
           scope: parsedDirect?.scope,
         });
-        await this.storage.saveTokens(stored);
       } else {
         const expiresAt = effectiveExpiresAtMs ?? now + 3600_000;
         stored = {
@@ -334,21 +394,28 @@ export class AuthManager {
           obtainedAt: now,
           scope: parsedDirect?.scope,
         };
-        await this.storage.saveTokens(stored);
       }
     } else if (refreshToken) {
+      ranNetworkGrant = true;
       stored = await this.requestRefreshTokenGrant(domain, refreshToken, {
         tokenType: parsedDirect?.tokenType,
         scope: parsedDirect?.scope,
       });
-      await this.storage.saveTokens(stored);
     } else {
       throw new OlxAuthError(
         'Provide either redirect_url_or_code, access_token, or refresh_token to complete login.'
       );
     }
 
-    this.bumpCredentialGeneration(domain);
+    await this.withCredentialLock(domain, async () => {
+      if (ranNetworkGrant && this.getCredentialGeneration(domain) !== startGeneration) {
+        throw new OlxAuthError(
+          `Login for ${domain} was superseded or logged out while completing authentication.`
+        );
+      }
+      this.bumpCredentialGeneration(domain);
+      await this.storage.saveTokens(stored);
+    });
     logger.info(`Successfully imported authentication tokens for ${domain}`);
 
     return this.toLoginCompleteResult(stored, stored.obtainedAt);
@@ -409,18 +476,24 @@ export class AuthManager {
    */
   public async logout(domain?: OlxDomain): Promise<{ cleared: boolean; storagePath: string }> {
     if (domain) {
-      this.bumpCredentialGeneration(domain);
-      const cleared = await this.storage.clearDomain(domain);
-      return { cleared, storagePath: this.storage.getFilePath() };
+      return this.withCredentialLock(domain, async () => {
+        this.bumpCredentialGeneration(domain);
+        const cleared = await this.storage.clearDomain(domain);
+        return { cleared, storagePath: this.storage.getFilePath() };
+      });
     }
-    for (const trackedDomain of new Set([
-      ...this.credentialGenerations.keys(),
-      ...this.inFlightRefreshes.keys(),
-    ])) {
-      this.bumpCredentialGeneration(trackedDomain);
+
+    for (const d of SUPPORTED_DOMAINS) {
+      this.bumpCredentialGeneration(d);
     }
-    await this.storage.clearAll();
-    return { cleared: true, storagePath: this.storage.getFilePath() };
+
+    return this.withAllCredentialLocks(async () => {
+      for (const d of SUPPORTED_DOMAINS) {
+        this.bumpCredentialGeneration(d);
+      }
+      await this.storage.clearAll();
+      return { cleared: true, storagePath: this.storage.getFilePath() };
+    });
   }
 
   /**
@@ -476,11 +549,11 @@ export class AuthManager {
   /**
    * Executes the underlying `grant_type=refresh_token` POST request against AWS Cognito
    * using the currently stored `refresh_token` for `domain`.
-   * Checks the per-domain credential generation after the network call so a stale refresh
-   * never overwrites credentials imported or cleared while the refresh was in flight.
+   * Checks the per-domain credential generation inside the credential lock before saving
+   * so a stale refresh never overwrites credentials imported or cleared while in flight.
    */
   private async performTokenRefresh(domain: OlxDomain): Promise<StoredTokenSet> {
-    const startGeneration = this.credentialGenerations.get(domain) ?? 0;
+    const startGeneration = this.getCredentialGeneration(domain);
     const existing = await this.storage.getTokens(domain);
 
     if (!existing?.refreshToken) {
@@ -492,18 +565,20 @@ export class AuthManager {
     logger.info(`Silently refreshing OLX access token for ${domain}`);
     const updated = await this.requestRefreshTokenGrant(domain, existing.refreshToken, existing);
 
-    if ((this.credentialGenerations.get(domain) ?? 0) !== startGeneration) {
-      const newer = await this.storage.getTokens(domain);
-      if (!newer) {
-        throw new OlxAuthError(
-          `Authentication session for ${domain} was cleared while refreshing.`
-        );
+    return this.withCredentialLock(domain, async () => {
+      if (this.getCredentialGeneration(domain) !== startGeneration) {
+        const newer = await this.storage.getTokens(domain);
+        if (!newer) {
+          throw new OlxAuthError(
+            `Authentication session for ${domain} was cleared while refreshing.`
+          );
+        }
+        return newer;
       }
-      return newer;
-    }
 
-    await this.storage.saveTokens(updated);
-    return updated;
+      await this.storage.saveTokens(updated);
+      return updated;
+    });
   }
 
   /**
