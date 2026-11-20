@@ -156,6 +156,9 @@ describe('Direct Token / Session Import Flow', () => {
       expect(
         parseDirectTokenInput('https://www.olx.pl/d/callback/?%63ode=abc#access_token=tok-1')
       ).toBeUndefined();
+      expect(
+        parseDirectTokenInput('?%63ode=abc&state=expected&access_token=tok-1')
+      ).toBeUndefined();
     });
 
     it('handles Cookie headers containing code=/error= substrings like country_code=pl and last_error=0', () => {
@@ -827,6 +830,61 @@ describe('Direct Token / Session Import Flow', () => {
       const refreshedB = await refreshBPromise;
       expect(refreshedB.accessToken).toBe('account-b-refreshed-ok');
       expect(mockRequester).toHaveBeenCalledTimes(2);
+    });
+
+    it('aborts withAuth before running operation if credentials switch during initial token refresh', async () => {
+      const now = Date.now();
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'account-a-expired',
+        refreshToken: 'account-a-ref',
+        tokenType: 'Bearer',
+        expiresAt: now - 10_000,
+        obtainedAt: now - 3610_000,
+      });
+
+      let resolveRefreshA!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      let markRefreshAStarted!: () => void;
+      const refreshAStarted = new Promise<void>((resolve) => {
+        markRefreshAStarted = resolve;
+      });
+      mockRequester.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefreshA = resolve;
+            markRefreshAStarted();
+          })
+      );
+
+      let operationCalled = false;
+      const withAuthPromise = authManager.withAuth('olx.pl', async () => {
+        operationCalled = true;
+        return 'should-not-run';
+      });
+
+      await refreshAStarted;
+
+      const accountBJwt = createTestJwt({ sub: 'account-b-switch', exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin(
+        { accessToken: accountBJwt, refreshToken: 'account-b-ref' },
+        'olx.pl'
+      );
+
+      resolveRefreshA({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-a-stale',
+          refresh_token: 'account-a-ref-2',
+          expires_in: 3600,
+        }),
+      });
+
+      await expect(withAuthPromise).rejects.toThrow(
+        /Credentials for olx\.pl changed during the request/i
+      );
+      expect(operationCalled).toBe(false);
+      expect(await authManager.getValidAccessToken('olx.pl')).toBe(accountBJwt);
     });
   });
 

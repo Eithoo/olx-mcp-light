@@ -363,8 +363,17 @@ export function parseDirectTokenInput(rawInput: string): ParsedDirectTokenInput 
       return undefined;
     }
     kvSource = fragmentPart;
-  } else if (!isCookieHeader && !trimmed.startsWith('{') && hasCallbackKey) {
-    return undefined;
+  } else if (!isCookieHeader && !trimmed.startsWith('{')) {
+    if (hasCallbackKey) {
+      return undefined;
+    }
+    if (trimmed.startsWith('?') || (!trimmed.startsWith('#') && (trimmed.includes('=') || trimmed.includes('&')))) {
+      const queryPart = (trimmed.split('#')[0] ?? '').replace(/^\?+/, '');
+      const params = new URLSearchParams(queryPart);
+      if (params.has('code') || params.has('error')) {
+        return undefined;
+      }
+    }
   }
 
   // 1. JSON token bundle

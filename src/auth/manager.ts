@@ -104,6 +104,17 @@ const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
  */
 const DEFAULT_OAUTH_SCOPE = 'openid profile email aws.cognito.signin.user.admin';
 
+interface RefreshWithGenerationResult {
+  tokens: StoredTokenSet;
+  generation: number;
+  switched: boolean;
+}
+
+interface InFlightRefreshEntry {
+  promise?: Promise<RefreshWithGenerationResult>;
+  snapshotTaken: boolean;
+}
+
 /**
  * Manages conversational PKCE authentication and automatic token lifecycle for OLX marketplaces.
  */
@@ -111,10 +122,7 @@ export class AuthManager {
   private readonly httpClient: OlxHttpClient;
   private readonly storage: AuthStorage;
   /** Single-flight mutex map preventing concurrent duplicate token refreshes per domain. */
-  private readonly inFlightRefreshes = new Map<
-    OlxDomain,
-    Promise<{ tokens: StoredTokenSet; generation: number }>
-  >();
+  private readonly inFlightRefreshes = new Map<OlxDomain, InFlightRefreshEntry>();
   /** Monotonic per-domain generation counter to prevent stale in-flight refreshes from overwriting newer credentials. */
   private readonly credentialGenerations = new Map<OlxDomain, number>();
   /** Per-domain FIFO async mutex serializing credential generation checks and storage mutations. */
@@ -134,11 +142,14 @@ export class AuthManager {
 
   /**
    * Increments the credential generation counter for `domain` when credentials are replaced or cleared,
-   * and evicts any stale in-flight refresh promise for `domain`.
+   * and evicts any already-snapshotted stale in-flight refresh promise for `domain`.
    */
   private bumpCredentialGeneration(domain: OlxDomain): void {
     this.credentialGenerations.set(domain, this.getCredentialGeneration(domain) + 1);
-    this.inFlightRefreshes.delete(domain);
+    const entry = this.inFlightRefreshes.get(domain);
+    if (entry?.snapshotTaken) {
+      this.inFlightRefreshes.delete(domain);
+    }
   }
 
   /**
@@ -544,11 +555,12 @@ export class AuthManager {
   }
 
   /**
-   * Resolves a valid `access_token` alongside the credential generation at the time it was obtained.
+   * Resolves a valid `access_token` alongside the credential generation at the time it was obtained
+   * and whether credentials were switched mid-refresh.
    */
   private async getValidAccessTokenWithGeneration(
     domain: OlxDomain
-  ): Promise<{ accessToken: string; generation: number }> {
+  ): Promise<{ accessToken: string; generation: number; switched: boolean }> {
     const config = getDomainConfig(domain);
     if (!config.supportsAuth) {
       throw new OlxAuthError(
@@ -568,7 +580,7 @@ export class AuthManager {
     }
 
     if (Date.now() < tokens.expiresAt - EXPIRY_BUFFER_MS) {
-      return { accessToken: tokens.accessToken, generation };
+      return { accessToken: tokens.accessToken, generation, switched: false };
     }
 
     if (!tokens.refreshToken) {
@@ -581,6 +593,7 @@ export class AuthManager {
     return {
       accessToken: refreshed.tokens.accessToken,
       generation: refreshed.generation,
+      switched: refreshed.switched,
     };
   }
 
@@ -598,19 +611,24 @@ export class AuthManager {
    */
   private async refreshAccessTokenWithGeneration(
     domain: OlxDomain
-  ): Promise<{ tokens: StoredTokenSet; generation: number }> {
-    const existingPromise = this.inFlightRefreshes.get(domain);
-    if (existingPromise) {
-      return existingPromise;
+  ): Promise<RefreshWithGenerationResult> {
+    const existingEntry = this.inFlightRefreshes.get(domain);
+    if (existingEntry?.promise) {
+      return existingEntry.promise;
     }
 
-    const refreshPromise = this.performTokenRefresh(domain).finally(() => {
-      if (this.inFlightRefreshes.get(domain) === refreshPromise) {
+    const entry: InFlightRefreshEntry = {
+      snapshotTaken: false,
+    };
+
+    const refreshPromise = this.performTokenRefresh(domain, entry).finally(() => {
+      if (this.inFlightRefreshes.get(domain) === entry) {
         this.inFlightRefreshes.delete(domain);
       }
     });
 
-    this.inFlightRefreshes.set(domain, refreshPromise);
+    entry.promise = refreshPromise;
+    this.inFlightRefreshes.set(domain, entry);
     return refreshPromise;
   }
 
@@ -621,12 +639,16 @@ export class AuthManager {
    * so a stale refresh never overwrites credentials imported or cleared while in flight.
    */
   private async performTokenRefresh(
-    domain: OlxDomain
-  ): Promise<{ tokens: StoredTokenSet; generation: number }> {
-    const { startGeneration, existing } = await this.withCredentialLock(domain, async () => ({
-      startGeneration: this.getCredentialGeneration(domain),
-      existing: await this.storage.getTokens(domain),
-    }));
+    domain: OlxDomain,
+    entry: InFlightRefreshEntry
+  ): Promise<RefreshWithGenerationResult> {
+    const { startGeneration, existing } = await this.withCredentialLock(domain, async () => {
+      entry.snapshotTaken = true;
+      return {
+        startGeneration: this.getCredentialGeneration(domain),
+        existing: await this.storage.getTokens(domain),
+      };
+    });
 
     if (!existing?.refreshToken) {
       throw new OlxAuthError(
@@ -646,11 +668,11 @@ export class AuthManager {
             `Authentication session for ${domain} was cleared while refreshing.`
           );
         }
-        return { tokens: newer, generation: currentGeneration };
+        return { tokens: newer, generation: currentGeneration, switched: true };
       }
 
       await this.storage.saveTokens(updated);
-      return { tokens: updated, generation: currentGeneration };
+      return { tokens: updated, generation: currentGeneration, switched: false };
     });
   }
 
@@ -719,8 +741,16 @@ export class AuthManager {
     domain: OlxDomain,
     operation: (accessToken: string) => Promise<T>
   ): Promise<T> {
-    const { accessToken: token, generation: initialGeneration } =
-      await this.getValidAccessTokenWithGeneration(domain);
+    const {
+      accessToken: token,
+      generation: initialGeneration,
+      switched,
+    } = await this.getValidAccessTokenWithGeneration(domain);
+    if (switched) {
+      throw new OlxAuthError(
+        `Credentials for ${domain} changed during the request; please repeat the operation.`
+      );
+    }
     try {
       return await operation(token);
     } catch (error) {
