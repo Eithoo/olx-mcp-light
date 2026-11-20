@@ -10,7 +10,13 @@ import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domai
 import type { OlxHttpClient } from '../http/client.js';
 import { OlxApiError, OlxAuthError } from '../http/errors.js';
 import { logger } from '../utils/logger.js';
-import { generatePkceChallenge, parseCallbackInput } from './pkce.js';
+import {
+  decodeJwtExpiryMs,
+  generatePkceChallenge,
+  parseCallbackInput,
+  parseDirectTokenInput,
+  type ParsedDirectTokenInput,
+} from './pkce.js';
 import { AuthStorage, type StoredTokenSet } from './storage.js';
 
 /**
@@ -35,6 +41,16 @@ export interface LoginCompleteResult {
   expiresInSeconds: number;
   hasRefreshToken: boolean;
   storagePath: string;
+}
+
+/**
+ * Input for `AuthManager.completeLogin`, supporting either a PKCE callback URL/code
+ * or direct token/cookie/JSON import.
+ */
+export interface DirectTokenInput {
+  redirectUrlOrCode?: string;
+  accessToken?: string;
+  refreshToken?: string;
 }
 
 /**
@@ -135,20 +151,26 @@ export class AuthManager {
       state: pkce.state,
       expiresInMinutes: 15,
       instructions: [
-        `1. Open the authorization URL in your browser: ${authorizationUrl}`,
-        `2. Log in to your ${domain} account naturally.`,
-        `3. Once redirected to ${config.redirectUri}?code=..., copy the full URL from your browser address bar.`,
-        `4. Call login_complete with that redirect URL (or just the code value).`,
+        `Note: OLX's ${config.redirectUri} SPA immediately auto-redirects to /, so you usually cannot copy ?code=... from the address bar.`,
+        ``,
+        `Option 1 (Recommended — Token/Cookie import, no Network Preserve Log needed):`,
+        `1. Log in normally on https://www.${domain} (or open: ${authorizationUrl}).`,
+        `2. Open DevTools -> Application -> Cookies (for https://www.${domain}) and copy access_token (and refresh_token if present), or copy a JSON token bundle / Bearer <jwt>.`,
+        `3. Call login_complete with access_token / refresh_token (or pass the Cookie/JSON/Bearer string as redirect_url_or_code).`,
+        ``,
+        `Option 2 (PKCE callback URL):`,
+        `If you captured ${config.redirectUri}?code=...&state=... before the redirect, call login_complete with that URL or code.`,
       ].join('\n'),
     };
   }
 
   /**
-   * Completes a pending PKCE login flow by exchanging the callback authorization code
-   * for an `access_token` and `refresh_token` at `/oauth2/token`.
+   * Completes login for `domain` either by importing direct tokens (`access_token`, `refresh_token`,
+   * JSON token bundle, Cookie string, or `Bearer <jwt>`) without requiring a pending PKCE session,
+   * or by exchanging a pending PKCE callback authorization code at `/oauth2/token`.
    */
   public async completeLogin(
-    redirectUrlOrCode: string,
+    input: string | DirectTokenInput,
     domain: OlxDomain = DEFAULT_DOMAIN
   ): Promise<LoginCompleteResult> {
     const config = getDomainConfig(domain);
@@ -156,10 +178,48 @@ export class AuthManager {
       throw new OlxAuthError(`Authentication is not supported for domain "${domain}".`);
     }
 
+    const isStringInput = typeof input === 'string';
+    const rawRedirectOrCode = isStringInput ? input : input.redirectUrlOrCode;
+    const trimmedRedirectOrCode = rawRedirectOrCode?.trim() || undefined;
+    const explicitAccessToken = isStringInput
+      ? undefined
+      : input.accessToken?.trim().replace(/^Bearer\s+/i, '').trim() || undefined;
+    const explicitRefreshToken = isStringInput
+      ? undefined
+      : input.refreshToken?.trim() || undefined;
+
+    if (!isStringInput && !trimmedRedirectOrCode && !explicitAccessToken && !explicitRefreshToken) {
+      throw new OlxAuthError(
+        'Provide either redirect_url_or_code, access_token, or refresh_token to complete login.'
+      );
+    }
+
+    const parsedDirect: ParsedDirectTokenInput | undefined = trimmedRedirectOrCode
+      ? parseDirectTokenInput(trimmedRedirectOrCode)
+      : undefined;
+
+    const directAccessToken = explicitAccessToken ?? parsedDirect?.accessToken;
+    const directRefreshToken = explicitRefreshToken ?? parsedDirect?.refreshToken;
+
+    if (directAccessToken || directRefreshToken) {
+      return this.completeDirectTokenImport(
+        domain,
+        directAccessToken,
+        directRefreshToken,
+        parsedDirect
+      );
+    }
+
+    if (!trimmedRedirectOrCode) {
+      throw new OlxAuthError(
+        'Provide either redirect_url_or_code, access_token, or refresh_token to complete login.'
+      );
+    }
+
     const pending = await this.storage.getPendingPkce(domain);
     if (!pending) {
       throw new OlxAuthError(
-        `No pending login session found for ${domain}. Call login_start first to generate a PKCE challenge.`
+        `No pending login session found for ${domain}. Call login_start first to generate a PKCE challenge, or pass access_token / refresh_token directly.`
       );
     }
 
@@ -170,7 +230,7 @@ export class AuthManager {
       );
     }
 
-    const { code } = parseCallbackInput(redirectUrlOrCode, pending.state);
+    const { code } = parseCallbackInput(rawRedirectOrCode!, pending.state);
     const tokenUrl = `${config.authBaseUrl}/oauth2/token`;
 
     let tokenResponse: CognitoTokenResponse;
@@ -217,11 +277,75 @@ export class AuthManager {
     await this.storage.saveTokens(stored);
     logger.info(`Successfully authenticated and saved tokens for ${domain}`);
 
+    return this.toLoginCompleteResult(stored, now);
+  }
+
+  /**
+   * Completes login via directly imported tokens (JWT, Cookie, JSON bundle, or explicit params),
+   * exchanging `refresh_token` if `access_token` is absent or already expired.
+   */
+  private async completeDirectTokenImport(
+    domain: OlxDomain,
+    accessToken: string | undefined,
+    refreshToken: string | undefined,
+    parsedDirect: ParsedDirectTokenInput | undefined
+  ): Promise<LoginCompleteResult> {
+    const now = Date.now();
+    let stored: StoredTokenSet;
+
+    if (accessToken) {
+      const decodedExpMs = decodeJwtExpiryMs(accessToken);
+      const isExpired = decodedExpMs !== undefined && decodedExpMs <= now;
+
+      if (isExpired) {
+        if (!refreshToken) {
+          throw new OlxAuthError(
+            `Provided access_token for ${domain} is already expired and no refresh_token was provided. Please log in again or include refresh_token.`
+          );
+        }
+        stored = await this.exchangeRefreshToken(domain, refreshToken, {
+          tokenType: parsedDirect?.tokenType,
+          scope: parsedDirect?.scope,
+        });
+      } else {
+        const expiresAt = decodedExpMs ?? parsedDirect?.expiresAtMs ?? now + 3600_000;
+        stored = {
+          domain,
+          accessToken,
+          refreshToken,
+          tokenType: parsedDirect?.tokenType ?? 'Bearer',
+          expiresAt,
+          obtainedAt: now,
+          scope: parsedDirect?.scope,
+        };
+        await this.storage.saveTokens(stored);
+      }
+    } else if (refreshToken) {
+      stored = await this.exchangeRefreshToken(domain, refreshToken, {
+        tokenType: parsedDirect?.tokenType,
+        scope: parsedDirect?.scope,
+      });
+    } else {
+      throw new OlxAuthError(
+        'Provide either redirect_url_or_code, access_token, or refresh_token to complete login.'
+      );
+    }
+
+    await this.storage.clearPendingPkce(domain);
+    logger.info(`Successfully imported authentication tokens for ${domain}`);
+
+    return this.toLoginCompleteResult(stored);
+  }
+
+  /**
+   * Formats a `StoredTokenSet` into the public `LoginCompleteResult` summary.
+   */
+  private toLoginCompleteResult(stored: StoredTokenSet, now = Date.now()): LoginCompleteResult {
     return {
-      domain,
+      domain: stored.domain,
       authenticated: true,
-      expiresAt: new Date(expiresAt).toISOString(),
-      expiresInSeconds,
+      expiresAt: new Date(stored.expiresAt).toISOString(),
+      expiresInSeconds: Math.max(0, Math.floor((stored.expiresAt - now) / 1000)),
       hasRefreshToken: Boolean(stored.refreshToken),
       storagePath: this.storage.getFilePath(),
     };
@@ -326,10 +450,10 @@ export class AuthManager {
   }
 
   /**
-   * Executes the underlying `grant_type=refresh_token` POST request against AWS Cognito.
+   * Executes the underlying `grant_type=refresh_token` POST request against AWS Cognito
+   * using the currently stored `refresh_token` for `domain`.
    */
   private async performTokenRefresh(domain: OlxDomain): Promise<StoredTokenSet> {
-    const config = getDomainConfig(domain);
     const existing = await this.storage.getTokens(domain);
 
     if (!existing?.refreshToken) {
@@ -338,12 +462,25 @@ export class AuthManager {
       );
     }
 
+    logger.info(`Silently refreshing OLX access token for ${domain}`);
+    return this.exchangeRefreshToken(domain, existing.refreshToken, existing);
+  }
+
+  /**
+   * Exchanges a `refresh_token` at `${config.authBaseUrl}/oauth2/token` and persists the resulting token set.
+   */
+  private async exchangeRefreshToken(
+    domain: OlxDomain,
+    refreshToken: string,
+    fallback?: { tokenType?: string | undefined; scope?: string | undefined }
+  ): Promise<StoredTokenSet> {
+    const config = getDomainConfig(domain);
+
     if (!config.authBaseUrl || !config.cognitoClientId) {
       throw new OlxAuthError(`Domain ${domain} does not have OAuth configuration.`);
     }
 
     const tokenUrl = `${config.authBaseUrl}/oauth2/token`;
-    logger.info(`Silently refreshing OLX access token for ${domain}`);
 
     let response: CognitoTokenResponse;
     try {
@@ -354,7 +491,7 @@ export class AuthManager {
         form: {
           grant_type: 'refresh_token',
           client_id: config.cognitoClientId,
-          refresh_token: existing.refreshToken,
+          refresh_token: refreshToken,
         },
       });
     } catch (error) {
@@ -375,11 +512,11 @@ export class AuthManager {
     const updated: StoredTokenSet = {
       domain,
       accessToken: response.access_token,
-      refreshToken: response.refresh_token ?? existing.refreshToken,
-      tokenType: response.token_type ?? existing.tokenType ?? 'Bearer',
+      refreshToken: response.refresh_token ?? refreshToken,
+      tokenType: response.token_type ?? fallback?.tokenType ?? 'Bearer',
       expiresAt: now + expiresInSeconds * 1000,
       obtainedAt: now,
-      scope: response.scope ?? existing.scope,
+      scope: response.scope ?? fallback?.scope,
     };
 
     await this.storage.saveTokens(updated);

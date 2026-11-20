@@ -1,0 +1,393 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthManager } from '../../src/auth/manager.js';
+import { decodeJwtExpiryMs, parseDirectTokenInput } from '../../src/auth/pkce.js';
+import { AuthStorage } from '../../src/auth/storage.js';
+import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
+import { OlxAuthError } from '../../src/http/errors.js';
+import { createOlxMcpServer, type OlxMcpServerContext } from '../../src/server.js';
+
+function createTestJwt(payload: Record<string, unknown>, header: Record<string, unknown> = { alg: 'RS256', typ: 'JWT' }): string {
+  const encodedHeader = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `${encodedHeader}.${encodedPayload}.test-signature-seg`;
+}
+
+describe('Direct Token / Session Import Flow', () => {
+  describe('decodeJwtExpiryMs', () => {
+    it('returns exp * 1000 for a valid JWT with a positive finite exp claim', () => {
+      const expSeconds = Math.floor(Date.now() / 1000) + 3600;
+      const jwt = createTestJwt({ sub: 'user-1', exp: expSeconds });
+
+      expect(decodeJwtExpiryMs(jwt)).toBe(expSeconds * 1000);
+    });
+
+    it('returns undefined when exp is missing, non-numeric, zero, or negative', () => {
+      expect(decodeJwtExpiryMs(createTestJwt({ sub: 'user-1' }))).toBeUndefined();
+      expect(decodeJwtExpiryMs(createTestJwt({ exp: '1700000000' }))).toBeUndefined();
+      expect(decodeJwtExpiryMs(createTestJwt({ exp: 0 }))).toBeUndefined();
+      expect(decodeJwtExpiryMs(createTestJwt({ exp: -100 }))).toBeUndefined();
+    });
+
+    it('returns undefined for malformed JWTs or non-object payloads', () => {
+      expect(decodeJwtExpiryMs('not-a-jwt')).toBeUndefined();
+      expect(decodeJwtExpiryMs('a.b')).toBeUndefined();
+      expect(decodeJwtExpiryMs('a.b.c.d')).toBeUndefined();
+      const arrayPayload = Buffer.from('[1,2,3]', 'utf8').toString('base64url');
+      expect(decodeJwtExpiryMs(`eyJhbGciOiJIUzI1NiJ9.${arrayPayload}.sig`)).toBeUndefined();
+    });
+  });
+
+  describe('parseDirectTokenInput', () => {
+    it('parses snake_case JSON token bundles', () => {
+      const jwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) + 1800 });
+      const parsed = parseDirectTokenInput(
+        JSON.stringify({
+          access_token: jwt,
+          refresh_token: 'refresh-snake-123',
+          expires_in: 1800,
+          token_type: 'Bearer',
+          scope: 'openid profile',
+        })
+      );
+
+      expect(parsed).toBeDefined();
+      expect(parsed?.accessToken).toBe(jwt);
+      expect(parsed?.refreshToken).toBe('refresh-snake-123');
+      expect(parsed?.tokenType).toBe('Bearer');
+      expect(parsed?.scope).toBe('openid profile');
+      expect(parsed?.expiresAtMs).toBeGreaterThan(Date.now());
+    });
+
+    it('parses camelCase JSON token bundles', () => {
+      const expiresAtMs = Date.now() + 7200_000;
+      const parsed = parseDirectTokenInput(
+        JSON.stringify({
+          accessToken: 'access-camel-123',
+          refreshToken: 'refresh-camel-456',
+          expiresAt: expiresAtMs,
+          tokenType: 'Bearer',
+          scope: 'openid',
+        })
+      );
+
+      expect(parsed).toEqual({
+        accessToken: 'access-camel-123',
+        refreshToken: 'refresh-camel-456',
+        tokenType: 'Bearer',
+        expiresAtMs,
+        scope: 'openid',
+      });
+    });
+
+    it('throws OlxAuthError for invalid JSON starting with "{"', () => {
+      expect(() => parseDirectTokenInput('{bad json')).toThrow(OlxAuthError);
+      expect(() => parseDirectTokenInput('{bad json')).toThrow(/Invalid JSON token bundle/);
+    });
+
+    it('throws OlxAuthError for JSON missing both access_token and refresh_token', () => {
+      expect(() => parseDirectTokenInput(JSON.stringify({ token_type: 'Bearer' }))).toThrow(
+        OlxAuthError
+      );
+      expect(() => parseDirectTokenInput(JSON.stringify({ token_type: 'Bearer' }))).toThrow(
+        /access_token.*refresh_token/i
+      );
+    });
+
+    it('parses Bearer <jwt> and raw 3-segment JWTs', () => {
+      const expSeconds = Math.floor(Date.now() / 1000) + 3600;
+      const jwt = createTestJwt({ sub: 'olx-user', exp: expSeconds });
+
+      const fromBearer = parseDirectTokenInput(`Bearer ${jwt}`);
+      expect(fromBearer).toEqual({
+        accessToken: jwt,
+        tokenType: 'Bearer',
+        expiresAtMs: expSeconds * 1000,
+      });
+
+      const fromRaw = parseDirectTokenInput(jwt);
+      expect(fromRaw).toEqual({
+        accessToken: jwt,
+        tokenType: 'Bearer',
+        expiresAtMs: expSeconds * 1000,
+      });
+    });
+
+    it('parses Cookie headers, document.cookie strings, and newline key-value pairs', () => {
+      const expSeconds = Math.floor(Date.now() / 1000) + 2400;
+      const jwt = createTestJwt({ exp: expSeconds });
+
+      const cookieHeader = `Cookie: other_cookie=foo; access_token="${jwt}"; refresh_token='ref-cookie-999'`;
+      const parsedCookie = parseDirectTokenInput(cookieHeader);
+      expect(parsedCookie).toEqual({
+        accessToken: jwt,
+        refreshToken: 'ref-cookie-999',
+        tokenType: undefined,
+        expiresAtMs: expSeconds * 1000,
+        scope: undefined,
+      });
+
+      const multiline = `access_token=${jwt}\nrefresh_token=ref-multiline-111`;
+      const parsedMultiline = parseDirectTokenInput(multiline);
+      expect(parsedMultiline?.accessToken).toBe(jwt);
+      expect(parsedMultiline?.refreshToken).toBe('ref-multiline-111');
+    });
+
+    it('returns undefined for callback URLs, query strings, error params, and raw codes', () => {
+      expect(
+        parseDirectTokenInput('https://www.olx.pl/d/callback/?code=abc&state=xyz')
+      ).toBeUndefined();
+      expect(
+        parseDirectTokenInput('http://localhost/callback?code=abc')
+      ).toBeUndefined();
+      expect(parseDirectTokenInput('?code=abc&state=xyz')).toBeUndefined();
+      expect(parseDirectTokenInput('code=abc')).toBeUndefined();
+      expect(parseDirectTokenInput('error=access_denied')).toBeUndefined();
+      expect(parseDirectTokenInput('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk.test~123')).toBeUndefined();
+    });
+  });
+
+  describe('AuthManager.startLogin & AuthManager.completeLogin', () => {
+    let tempAuthPath: string;
+    let authStorage: AuthStorage;
+    let mockRequester: ReturnType<typeof vi.fn<HttpRequester>>;
+    let httpClient: OlxHttpClient;
+    let authManager: AuthManager;
+
+    beforeEach(() => {
+      tempAuthPath = path.join(
+        os.tmpdir(),
+        `olx-token-import-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
+      );
+      authStorage = new AuthStorage(tempAuthPath);
+      mockRequester = vi.fn<HttpRequester>();
+      httpClient = new OlxHttpClient({
+        requester: mockRequester,
+        baseRetryDelayMs: 0,
+      });
+      authManager = new AuthManager(httpClient, authStorage);
+    });
+
+    afterEach(async () => {
+      await fs.unlink(tempAuthPath).catch(() => undefined);
+    });
+
+    it('startLogin instructions explain /d/callback/ auto-redirect and both import and PKCE options', async () => {
+      const start = await authManager.startLogin('olx.pl');
+
+      expect(start.instructions).toContain('/d/callback/');
+      expect(start.instructions).toContain('Option 1');
+      expect(start.instructions).toContain('Option 2');
+      expect(start.instructions).toContain('access_token');
+      expect(start.instructions).toContain('refresh_token');
+    });
+
+    it('imports a direct JWT without requiring a pending PKCE session', async () => {
+      const expSeconds = Math.floor(Date.now() / 1000) + 3600;
+      const jwt = createTestJwt({ sub: 'u1', exp: expSeconds });
+
+      const result = await authManager.completeLogin(jwt, 'olx.pl');
+
+      expect(result.authenticated).toBe(true);
+      expect(result.domain).toBe('olx.pl');
+      expect(result.hasRefreshToken).toBe(false);
+      expect(result.expiresAt).toBe(new Date(expSeconds * 1000).toISOString());
+      expect(mockRequester).not.toHaveBeenCalled();
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe(jwt);
+      expect(stored?.expiresAt).toBe(expSeconds * 1000);
+    });
+
+    it('imports a JSON token bundle and Cookie string without pending PKCE', async () => {
+      const expSeconds = Math.floor(Date.now() / 1000) + 5400;
+      const jwt = createTestJwt({ exp: expSeconds });
+
+      const jsonRes = await authManager.completeLogin(
+        JSON.stringify({
+          access_token: jwt,
+          refresh_token: 'json-refresh-1',
+          token_type: 'Bearer',
+          scope: 'openid email',
+        }),
+        'olx.pl'
+      );
+      expect(jsonRes.authenticated).toBe(true);
+      expect(jsonRes.hasRefreshToken).toBe(true);
+
+      const storedJson = await authStorage.getTokens('olx.pl');
+      expect(storedJson?.refreshToken).toBe('json-refresh-1');
+      expect(storedJson?.scope).toBe('openid email');
+
+      const cookieRes = await authManager.completeLogin(
+        `Cookie: access_token=${jwt}; refresh_token=cookie-refresh-2`,
+        'olx.ro'
+      );
+      expect(cookieRes.authenticated).toBe(true);
+      expect(cookieRes.domain).toBe('olx.ro');
+      expect(cookieRes.hasRefreshToken).toBe(true);
+
+      const storedCookie = await authStorage.getTokens('olx.ro');
+      expect(storedCookie?.accessToken).toBe(jwt);
+      expect(storedCookie?.refreshToken).toBe('cookie-refresh-2');
+    });
+
+    it('exchanges refresh_token when only refresh_token is provided', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'fresh-access-from-refresh',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        }),
+      });
+
+      const result = await authManager.completeLogin(
+        { refreshToken: 'only-refresh-token-abc' },
+        'olx.pl'
+      );
+
+      expect(result.authenticated).toBe(true);
+      expect(result.hasRefreshToken).toBe(true);
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+      const req = mockRequester.mock.calls[0]![0];
+      expect(req.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(req.body).toContain('grant_type=refresh_token');
+      expect(req.body).toContain('refresh_token=only-refresh-token-abc');
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('fresh-access-from-refresh');
+      expect(stored?.refreshToken).toBe('only-refresh-token-abc');
+    });
+
+    it('exchanges refresh_token when imported JWT is already expired and refresh_token is present', async () => {
+      const expiredJwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) - 120 });
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'refreshed-access-xyz',
+          refresh_token: 'rotated-refresh-xyz',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        }),
+      });
+
+      const result = await authManager.completeLogin(
+        {
+          accessToken: expiredJwt,
+          refreshToken: 'initial-refresh-xyz',
+        },
+        'olx.pl'
+      );
+
+      expect(result.authenticated).toBe(true);
+      expect(result.hasRefreshToken).toBe(true);
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('refreshed-access-xyz');
+      expect(stored?.refreshToken).toBe('rotated-refresh-xyz');
+    });
+
+    it('throws OlxAuthError when imported JWT is expired and no refresh_token is provided', async () => {
+      const expiredJwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) - 60 });
+
+      await expect(
+        authManager.completeLogin({ accessToken: expiredJwt }, 'olx.pl')
+      ).rejects.toThrow(OlxAuthError);
+      await expect(
+        authManager.completeLogin({ accessToken: expiredJwt }, 'olx.pl')
+      ).rejects.toThrow(/already expired/i);
+    });
+
+    it('clears any pending PKCE session after direct token import', async () => {
+      await authManager.startLogin('olx.pl');
+      expect(await authStorage.getPendingPkce('olx.pl')).toBeDefined();
+
+      const jwt = createTestJwt({ exp: Math.floor(Date.now() / 1000) + 3600 });
+      await authManager.completeLogin({ accessToken: jwt }, 'olx.pl');
+
+      expect(await authStorage.getPendingPkce('olx.pl')).toBeUndefined();
+    });
+  });
+
+  describe('MCP tool login_complete', () => {
+    let tempAuthPath: string;
+    let mockRequester: ReturnType<typeof vi.fn<HttpRequester>>;
+    let serverContext: OlxMcpServerContext;
+    let mcpClient: Client;
+
+    beforeEach(async () => {
+      tempAuthPath = path.join(
+        os.tmpdir(),
+        `olx-mcp-token-import-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
+      );
+      mockRequester = vi.fn<HttpRequester>();
+
+      serverContext = createOlxMcpServer({
+        httpClientConfig: {
+          requester: mockRequester,
+          baseRetryDelayMs: 0,
+        },
+        authFilePath: tempAuthPath,
+      });
+
+      mcpClient = new Client({ name: 'test-client', version: '1.0.0' }, { capabilities: {} });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([
+        serverContext.server.connect(serverTransport),
+        mcpClient.connect(clientTransport),
+      ]);
+    });
+
+    afterEach(async () => {
+      await mcpClient.close();
+      await serverContext.server.close();
+      serverContext.httpClient.destroy();
+      await fs.unlink(tempAuthPath).catch(() => undefined);
+    });
+
+    it('accepts explicit access_token and refresh_token arguments', async () => {
+      const expSeconds = Math.floor(Date.now() / 1000) + 3600;
+      const jwt = createTestJwt({ exp: expSeconds });
+
+      const res = await mcpClient.callTool({
+        name: 'login_complete',
+        arguments: {
+          access_token: jwt,
+          refresh_token: 'mcp-refresh-123',
+          domain: 'PL',
+        },
+      });
+
+      expect(res.isError).toBeFalsy();
+      const text = (res.content as Array<{ type: string; text: string }>)[0]!.text;
+      const parsed = JSON.parse(text) as {
+        domain: string;
+        authenticated: boolean;
+        hasRefreshToken: boolean;
+      };
+      expect(parsed.domain).toBe('olx.pl');
+      expect(parsed.authenticated).toBe(true);
+      expect(parsed.hasRefreshToken).toBe(true);
+    });
+
+    it('returns an error when all token/code arguments are omitted', async () => {
+      const res = await mcpClient.callTool({
+        name: 'login_complete',
+        arguments: { domain: 'olx.pl' },
+      });
+
+      expect(res.isError).toBe(true);
+      const text = (res.content as Array<{ type: string; text: string }>)[0]!.text;
+      expect(text).toContain('Provide either redirect_url_or_code, access_token, or refresh_token');
+    });
+  });
+});
