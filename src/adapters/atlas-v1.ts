@@ -17,7 +17,7 @@
 
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import type { OlxHttpClient, RawHttpResponse } from '../http/client.js';
-import { OlxApiError, OlxError } from '../http/errors.js';
+import { OlxApiError, OlxError, OlxWafError } from '../http/errors.js';
 import type {
   AtlasBreadcrumbsResponse,
   AtlasFriendlyLinkResponse,
@@ -50,8 +50,459 @@ import {
   stripHtml,
   validateOlxHttpsUrl,
 } from '../utils/formatters.js';
+import { logger } from '../utils/logger.js';
 import { LruCache } from '../utils/lru-cache.js';
 import type { OlxAdapter, SellerListingsParams } from './base.js';
+
+/**
+ * Cooldown duration (5 minutes) for bypassing the WAF-blocked direct `/api/v1/offers/{id}`
+ * endpoint per Atlas domain before re-probing.
+ */
+const DIRECT_OFFER_WAF_COOLDOWN_MS = 5 * 60_000;
+
+interface PrerenderedPrice {
+  free?: boolean;
+  exchange?: boolean;
+  displayValue?: string;
+  regularPrice?: {
+    value?: number;
+    currencyCode?: string;
+    negotiable?: boolean;
+    previousValue?: number;
+  };
+}
+
+interface PrerenderedLocation {
+  cityName?: string;
+  districtName?: string;
+  regionName?: string;
+  pathName?: string;
+}
+
+interface PrerenderedParam {
+  key?: string;
+  name?: string;
+  value?: unknown;
+  normalizedValue?: string | number;
+}
+
+interface PrerenderedUser {
+  id?: number | string;
+  name?: string;
+  isOnline?: boolean;
+  is_online?: boolean;
+  companyName?: string;
+  company_name?: string;
+  created?: string;
+  lastSeen?: string;
+  last_seen?: string;
+  photo?: string | null;
+  logo?: string | null;
+}
+
+interface PrerenderedAd {
+  id?: number | string;
+  title?: string;
+  url?: string;
+  description?: string;
+  price?: PrerenderedPrice;
+  location?: PrerenderedLocation;
+  map?: { lat?: number; lon?: number };
+  createdTime?: string;
+  lastRefreshTime?: string;
+  validToTime?: string;
+  status?: string;
+  category?: { id?: number | string };
+  photos?: Array<string | { link?: string }>;
+  params?: PrerenderedParam[];
+  itemCondition?: string;
+  isPromoted?: boolean;
+  isHighlighted?: boolean;
+  promotion?: {
+    highlighted?: boolean;
+    top_ad?: boolean;
+    urgent?: boolean;
+  };
+  isBusiness?: boolean;
+  delivery?: {
+    rock?: {
+      active?: boolean;
+    };
+  };
+  user?: PrerenderedUser;
+  contact?: {
+    chat?: boolean;
+    phone?: boolean;
+    negotiation?: boolean;
+    courier?: boolean;
+  };
+}
+
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function scanJsonStringLiteralEnd(html: string, startQuoteIdx: number): number {
+  let i = startQuoteIdx + 1;
+  while (i < html.length) {
+    const ch = html[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return i + 1;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function scanJsonObjectLiteralEnd(html: string, startBraceIdx: number): number {
+  let i = startBraceIdx;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  while (i < html.length) {
+    const ch = html[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+    i++;
+  }
+
+  return -1;
+}
+
+function parsePrerenderedState(html: string): Record<string, unknown> | undefined {
+  const marker = 'window.__PRERENDERED_STATE__';
+  let searchFrom = 0;
+
+  while (searchFrom < html.length) {
+    const markerIdx = html.indexOf(marker, searchFrom);
+    if (markerIdx === -1) {
+      return undefined;
+    }
+
+    let pos = markerIdx + marker.length;
+    while (pos < html.length && isAsciiWhitespace(html[pos]!)) {
+      pos++;
+    }
+
+    // Require assignment `=`, ignoring comparisons (`==`, `===`) or truthiness checks
+    if (html[pos] !== '=' || html[pos + 1] === '=') {
+      searchFrom = pos + 1;
+      continue;
+    }
+
+    pos++;
+    while (pos < html.length && isAsciiWhitespace(html[pos]!)) {
+      pos++;
+    }
+
+    const firstChar = html[pos];
+    if (firstChar === '"') {
+      const end = scanJsonStringLiteralEnd(html, pos);
+      if (end === -1) {
+        return undefined;
+      }
+      try {
+        const outer = JSON.parse(html.slice(pos, end)) as unknown;
+        const inner = typeof outer === 'string' ? (JSON.parse(outer) as unknown) : outer;
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          return inner as Record<string, unknown>;
+        }
+      } catch {
+        // Malformed literal; continue scanning in case another assignment follows
+      }
+      searchFrom = end;
+      continue;
+    }
+
+    if (firstChar === '{') {
+      const end = scanJsonObjectLiteralEnd(html, pos);
+      if (end === -1) {
+        return undefined;
+      }
+      try {
+        const parsed = JSON.parse(html.slice(pos, end)) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Malformed object literal; continue scanning
+      }
+      searchFrom = end;
+      continue;
+    }
+
+    searchFrom = pos + 1;
+  }
+
+  return undefined;
+}
+
+/**
+ * Extracts and normalizes full listing details from `window.__PRERENDERED_STATE__`
+ * embedded in an OLX listing HTML page (`state.ad.ad`). Uses a linear, ReDoS-safe
+ * quote/brace scanner supporting both JSON-encoded string literals and raw JSON objects.
+ */
+export function extractPrerenderedOfferDetails(
+  html: string,
+  domain: OlxDomain,
+  fallbackUrl: string
+): NormalizedListingDetails | undefined {
+  const state = parsePrerenderedState(html);
+  if (!state) {
+    return undefined;
+  }
+
+  const adContainer = state.ad;
+  if (!adContainer || typeof adContainer !== 'object' || Array.isArray(adContainer)) {
+    return undefined;
+  }
+
+  const rawAd = (adContainer as { ad?: unknown }).ad;
+  if (!rawAd || typeof rawAd !== 'object' || Array.isArray(rawAd)) {
+    return undefined;
+  }
+
+  const ad = rawAd as PrerenderedAd;
+  if (ad.id === undefined || ad.id === null || String(ad.id).trim() === '') {
+    return undefined;
+  }
+
+  const config = getDomainConfig(domain);
+
+  const priceObj = ad.price;
+  let price: NormalizedPrice;
+  if (!priceObj || typeof priceObj !== 'object') {
+    price = {
+      amount: null,
+      currency: config.currency,
+      display: 'Price not specified',
+      negotiable: false,
+      free: false,
+      exchange: false,
+    };
+  } else {
+    const isFree = Boolean(priceObj.free);
+    const isExchange = Boolean(priceObj.exchange);
+    const regular = priceObj.regularPrice;
+    const amount =
+      !isFree && !isExchange && typeof regular?.value === 'number' ? regular.value : null;
+    const previousAmount =
+      typeof regular?.previousValue === 'number' ? regular.previousValue : undefined;
+    const currency =
+      typeof regular?.currencyCode === 'string' && regular.currencyCode
+        ? regular.currencyCode
+        : config.currency;
+    const negotiable = Boolean(regular?.negotiable);
+
+    let display = typeof priceObj.displayValue === 'string' ? priceObj.displayValue : '';
+    if (!display) {
+      if (isFree) {
+        display = 'Free';
+      } else if (isExchange) {
+        display = 'Exchange';
+      } else if (amount !== null) {
+        display = `${amount} ${currency}`;
+      } else {
+        display = 'Price not specified';
+      }
+    }
+
+    price = {
+      amount,
+      ...(previousAmount !== undefined ? { previousAmount } : {}),
+      currency,
+      display,
+      negotiable,
+      free: isFree,
+      exchange: isExchange,
+    };
+  }
+
+  const city =
+    typeof ad.location?.cityName === 'string' && ad.location.cityName
+      ? ad.location.cityName
+      : undefined;
+  const district =
+    typeof ad.location?.districtName === 'string' && ad.location.districtName
+      ? ad.location.districtName
+      : undefined;
+  const region =
+    typeof ad.location?.regionName === 'string' && ad.location.regionName
+      ? ad.location.regionName
+      : undefined;
+  const locationParts = [city, district, region].filter(Boolean);
+  const pathFallback =
+    typeof ad.location?.pathName === 'string' && ad.location.pathName
+      ? ad.location.pathName
+      : undefined;
+  const location: NormalizedLocation = {
+    city,
+    district,
+    region,
+    fullLocation: locationParts.join(', ') || pathFallback || 'Unknown location',
+    latitude: typeof ad.map?.lat === 'number' ? ad.map.lat : undefined,
+    longitude: typeof ad.map?.lon === 'number' ? ad.map.lon : undefined,
+  };
+
+  const rawPhotoLinks = Array.isArray(ad.photos)
+    ? ad.photos
+        .map((photo) => {
+          if (typeof photo === 'string') {
+            return photo;
+          }
+          if (photo && typeof photo === 'object' && typeof photo.link === 'string') {
+            return photo.link;
+          }
+          return undefined;
+        })
+        .filter((link): link is string => Boolean(link))
+    : [];
+
+  const photos = rawPhotoLinks
+    .map((link) => resolvePhotoUrl(link, 1200, 900))
+    .filter((url): url is string => Boolean(url));
+  const thumbnailUrl =
+    rawPhotoLinks.length > 0 ? resolvePhotoUrl(rawPhotoLinks[0], 1000, 700) : undefined;
+
+  const rawParams = Array.isArray(ad.params) ? ad.params : [];
+  const parameters: NormalizedParameter[] = rawParams
+    .filter(
+      (param): param is PrerenderedParam & { key: string } =>
+        Boolean(param && typeof param.key === 'string' && param.key !== 'price')
+    )
+    .map((param) => {
+      let valueStr = '';
+      let normalizedVal: string | number | undefined = undefined;
+      if (param.value !== undefined && param.value !== null && typeof param.value === 'object') {
+        const nested = param.value as { label?: unknown; key?: unknown; value?: unknown };
+        valueStr =
+          typeof nested.label === 'string'
+            ? nested.label
+            : nested.value !== undefined && nested.value !== null
+              ? String(nested.value)
+              : '';
+        normalizedVal =
+          typeof nested.key === 'string'
+            ? nested.key
+            : typeof nested.value === 'string' || typeof nested.value === 'number'
+              ? nested.value
+              : undefined;
+      } else {
+        valueStr =
+          param.value !== undefined && param.value !== null ? String(param.value) : '';
+        normalizedVal =
+          typeof param.normalizedValue === 'string' || typeof param.normalizedValue === 'number'
+            ? param.normalizedValue
+            : typeof param.value === 'string' || typeof param.value === 'number'
+              ? param.value
+              : undefined;
+      }
+
+      return {
+        key: param.key,
+        name: typeof param.name === 'string' ? param.name : param.key,
+        value: valueStr,
+        ...(normalizedVal !== undefined ? { normalizedValue: normalizedVal } : {}),
+      };
+    });
+
+  const stateParam = parameters.find((param) => param.key === 'state');
+  const condition =
+    (stateParam?.value ? stateParam.value : undefined) ??
+    (typeof ad.itemCondition === 'string' && ad.itemCondition ? ad.itemCondition : undefined);
+
+  const isPromoted = Boolean(
+    ad.isPromoted ||
+      ad.isHighlighted ||
+      ad.promotion?.highlighted ||
+      ad.promotion?.top_ad ||
+      ad.promotion?.urgent
+  );
+  const isBusiness = Boolean(ad.isBusiness);
+  const deliveryAvailable = Boolean(ad.delivery?.rock?.active);
+
+  const seller: NormalizedSeller | undefined =
+    ad.user && ad.user.id !== undefined && ad.user.id !== null
+      ? {
+          id: String(ad.user.id),
+          name: typeof ad.user.name === 'string' && ad.user.name ? ad.user.name : 'OLX User',
+          isBusiness,
+          ...(ad.user.isOnline !== undefined
+            ? { isOnline: Boolean(ad.user.isOnline) }
+            : ad.user.is_online !== undefined
+              ? { isOnline: Boolean(ad.user.is_online) }
+              : {}),
+          ...(ad.user.companyName || ad.user.company_name
+            ? { companyName: ad.user.companyName || ad.user.company_name }
+            : {}),
+          ...(typeof ad.user.created === 'string' ? { memberSince: ad.user.created } : {}),
+          ...(typeof ad.user.lastSeen === 'string' || typeof ad.user.last_seen === 'string'
+            ? { lastSeen: ad.user.lastSeen ?? ad.user.last_seen }
+            : {}),
+          ...((ad.user.photo ?? ad.user.logo)
+            ? { avatarUrl: (ad.user.photo ?? ad.user.logo) as string }
+            : {}),
+        }
+      : undefined;
+
+  const contactOptions = ad.contact
+    ? {
+        chat: Boolean(ad.contact.chat),
+        phone: Boolean(ad.contact.phone),
+        negotiation: Boolean(ad.contact.negotiation),
+        courier: Boolean(ad.contact.courier),
+      }
+    : undefined;
+
+  return {
+    id: String(ad.id),
+    title: typeof ad.title === 'string' ? ad.title : '',
+    url: typeof ad.url === 'string' && ad.url ? ad.url : fallbackUrl,
+    domain,
+    price,
+    location,
+    createdAt: typeof ad.createdTime === 'string' ? ad.createdTime : '',
+    ...(typeof ad.lastRefreshTime === 'string' ? { refreshedAt: ad.lastRefreshTime } : {}),
+    thumbnailUrl,
+    photosCount: photos.length,
+    isPromoted,
+    isSponsoredSlot: false,
+    isBusiness,
+    deliveryAvailable,
+    ...(condition !== undefined ? { condition } : {}),
+    ...(seller !== undefined ? { seller } : {}),
+    description: stripHtml(typeof ad.description === 'string' ? ad.description : undefined),
+    photos,
+    parameters,
+    ...(typeof ad.category?.id === 'number' || typeof ad.category?.id === 'string'
+      ? { categoryId: ad.category.id }
+      : {}),
+    ...(typeof ad.status === 'string' ? { status: ad.status } : {}),
+    ...(typeof ad.validToTime === 'string' ? { validToTime: ad.validToTime } : {}),
+    ...(contactOptions !== undefined ? { contactOptions } : {}),
+  };
+}
 
 /**
  * Maps normalized sort options to Atlas v1 `sort_by` query parameter values.
@@ -74,6 +525,12 @@ export class AtlasV1Adapter implements OlxAdapter {
   private readonly categoryCache = new LruCache<string, number>(500);
   private readonly breadcrumbCache = new LruCache<string, CategorySuggestion>(500);
   private readonly offerIdCache = new LruCache<string, string>(500);
+  private readonly offerCache = new LruCache<string, AtlasOffer>(200, 5 * 60_000);
+  private readonly prerenderedDetailsCache = new LruCache<string, NormalizedListingDetails>(
+    100,
+    5 * 60_000
+  );
+  private readonly directOfferBlockedUntil = new Map<OlxDomain, number>();
 
   constructor(httpClient: OlxHttpClient) {
     this.httpClient = httpClient;
@@ -150,6 +607,11 @@ export class AtlasV1Adapter implements OlxAdapter {
     });
 
     const offers = Array.isArray(response.data) ? response.data : [];
+    for (const offer of offers) {
+      if (offer.description !== undefined) {
+        this.offerCache.set(`${domain}:${offer.id}`, offer);
+      }
+    }
     const promotedIndices = new Set<number>(response.metadata?.promoted ?? []);
 
     let pairedEntries = offers.map((offer, idx) => {
@@ -490,6 +952,8 @@ export class AtlasV1Adapter implements OlxAdapter {
   /**
    * Fetches full details for a single listing by numeric offer ID or full OLX listing URL.
    * Automatically routes the request to the domain embedded in `listingIdOrUrl` if present.
+   * Falls back through exact-ID search queries, short-TTL in-memory caches, and
+   * SSRF-validated HTML `__PRERENDERED_STATE__` extraction when CloudFront WAF returns HTTP 403.
    */
   public async getListingDetails(
     listingIdOrUrl: string,
@@ -497,23 +961,127 @@ export class AtlasV1Adapter implements OlxAdapter {
   ): Promise<NormalizedListingDetails> {
     const effectiveDomain = extractDomainFromUrl(listingIdOrUrl) ?? domain;
     const config = getDomainConfig(effectiveDomain);
+    const parsed = parseListingIdOrUrl(listingIdOrUrl);
     const offerId = await this.resolveOfferId(listingIdOrUrl, effectiveDomain);
+    const directUrl = `${config.baseUrl}/api/v1/offers/${encodeURIComponent(offerId)}`;
 
-    const response = await this.httpClient.requestJson<AtlasSingleOfferResponse>({
-      url: `${config.baseUrl}/api/v1/offers/${encodeURIComponent(offerId)}`,
-      method: 'GET',
-      domain: effectiveDomain,
-    });
+    let wafError: unknown = undefined;
+    const blockedUntil = this.directOfferBlockedUntil.get(effectiveDomain) ?? 0;
 
-    if (!response.data) {
+    if (blockedUntil <= Date.now()) {
+      try {
+        const response = await this.httpClient.requestJson<AtlasSingleOfferResponse>({
+          url: directUrl,
+          method: 'GET',
+          domain: effectiveDomain,
+        });
+
+        if (!response.data) {
+          throw new OlxApiError(
+            `Offer ${offerId} not found on ${effectiveDomain}`,
+            404,
+            `${config.baseUrl}/api/v1/offers/${offerId}`
+          );
+        }
+
+        this.offerCache.set(`${effectiveDomain}:${offerId}`, response.data);
+        return this.normalizeOfferDetails(response.data, effectiveDomain);
+      } catch (error) {
+        if (
+          error instanceof OlxWafError ||
+          (error instanceof OlxApiError && error.statusCode === 403)
+        ) {
+          this.directOfferBlockedUntil.set(
+            effectiveDomain,
+            Date.now() + DIRECT_OFFER_WAF_COOLDOWN_MS
+          );
+          logger.warn(
+            `Direct offer endpoint blocked (HTTP 403/WAF) on ${effectiveDomain} for offer ${offerId}; using fallback tiers for ${DIRECT_OFFER_WAF_COOLDOWN_MS}ms`,
+            error
+          );
+          wafError = error;
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    // Fallback Tier 1: Search API exact-ID query
+    let searchFallbackSucceeded = false;
+    let searchFallbackError: unknown = undefined;
+
+    try {
+      const searchResponse = await this.httpClient.requestJson<AtlasOfferSearchResponse>({
+        url: `${config.baseUrl}/api/v1/offers/`,
+        method: 'GET',
+        domain: effectiveDomain,
+        searchParams: {
+          query: offerId,
+          limit: 10,
+        },
+      });
+      searchFallbackSucceeded = true;
+
+      const candidates = Array.isArray(searchResponse.data) ? searchResponse.data : [];
+      const matched = candidates.find((offer) => String(offer.id) === String(offerId));
+      if (matched) {
+        this.offerCache.set(`${effectiveDomain}:${offerId}`, matched);
+        return this.normalizeOfferDetails(matched, effectiveDomain);
+      }
+    } catch (error) {
+      searchFallbackError = error;
+    }
+
+    // Fallback Tier 2: Short-TTL in-memory caches
+    const cachedOffer = this.offerCache.get(`${effectiveDomain}:${offerId}`);
+    if (cachedOffer) {
+      return this.normalizeOfferDetails(cachedOffer, effectiveDomain);
+    }
+
+    const cachedPrerendered = this.prerenderedDetailsCache.get(`${effectiveDomain}:${offerId}`);
+    if (cachedPrerendered) {
+      return cachedPrerendered;
+    }
+
+    // Fallback Tier 3: SSRF-validated HTML __PRERENDERED_STATE__
+    if (parsed.url && parsed.detectedDomain) {
+      const validated = validateOlxHttpsUrl(parsed.url);
+      try {
+        const { html, finalUrl, finalDomain } = await this.fetchValidatedListingHtml(
+          validated.url,
+          validated.domain
+        );
+        const details = extractPrerenderedOfferDetails(html, finalDomain, finalUrl);
+        if (
+          details &&
+          (String(details.id) === String(offerId) ||
+            (/^\d+$/.test(details.id) &&
+              /^\d+$/.test(offerId) &&
+              Number(details.id) === Number(offerId)))
+        ) {
+          this.prerenderedDetailsCache.set(`${finalDomain}:${offerId}`, details);
+          return details;
+        }
+      } catch (error) {
+        if (error instanceof OlxError && error.code === 'INVALID_LISTING_URL') {
+          throw error;
+        }
+        logger.warn(
+          `HTML __PRERENDERED_STATE__ fallback failed for ${validated.url}`,
+          error
+        );
+      }
+    }
+
+    if (searchFallbackSucceeded) {
       throw new OlxApiError(
-        `Offer ${offerId} not found on ${effectiveDomain}`,
+        `Offer ${offerId} not found on ${effectiveDomain} (direct endpoint WAF-blocked and search fallback returned no exact match)`,
         404,
-        `${config.baseUrl}/api/v1/offers/${offerId}`
+        directUrl
       );
     }
 
-    return this.normalizeOfferDetails(response.data, effectiveDomain);
+    throw wafError ?? searchFallbackError;
   }
 
   /**
@@ -538,6 +1106,12 @@ export class AtlasV1Adapter implements OlxAdapter {
     });
 
     const offers = Array.isArray(response.data) ? response.data : [];
+    for (const offer of offers) {
+      if (offer.description !== undefined) {
+        this.offerCache.set(`${domain}:${offer.id}`, offer);
+      }
+    }
+
     const listings = offers.map((offer) => this.normalizeOfferSummary(offer, domain));
     const totalCount =
       response.metadata?.visible_total_count ??
@@ -551,6 +1125,69 @@ export class AtlasV1Adapter implements OlxAdapter {
       offset,
       limit,
       listings,
+    };
+  }
+
+  /**
+   * Fetches listing page HTML with strict SSRF validation on the initial URL and
+   * on every manual redirect hop (up to 3 hops).
+   */
+  private async fetchValidatedListingHtml(
+    initialUrl: string,
+    initialDomain: OlxDomain
+  ): Promise<{ html: string; finalUrl: string; finalDomain: OlxDomain }> {
+    const validatedInitial = validateOlxHttpsUrl(initialUrl);
+    let currentUrl = validatedInitial.url;
+    let currentDomain: OlxDomain = validatedInitial.domain ?? initialDomain;
+    let response: RawHttpResponse | undefined = undefined;
+    const maxRedirects = 3;
+
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      response = await this.httpClient.requestText({
+        url: currentUrl,
+        method: 'GET',
+        domain: currentDomain,
+        followRedirect: false,
+      });
+
+      const isRedirect =
+        response.statusCode === 301 ||
+        response.statusCode === 302 ||
+        response.statusCode === 303 ||
+        response.statusCode === 307 ||
+        response.statusCode === 308;
+
+      if (!isRedirect) {
+        break;
+      }
+
+      const rawLocation = response.headers['location'] ?? response.headers['Location'];
+      const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
+      if (!location) {
+        throw new OlxApiError(
+          `Redirect (${response.statusCode}) without Location header from ${currentUrl}`,
+          response.statusCode,
+          currentUrl
+        );
+      }
+
+      if (hop === maxRedirects) {
+        throw new OlxError(
+          `Exceeded maximum redirects (${maxRedirects}) while resolving ${initialUrl}`,
+          'INVALID_LISTING_URL'
+        );
+      }
+
+      const nextUrl = new URL(location, currentUrl).toString();
+      const validatedNext = validateOlxHttpsUrl(nextUrl);
+      currentUrl = validatedNext.url;
+      currentDomain = validatedNext.domain;
+    }
+
+    return {
+      html: response?.body ?? '',
+      finalUrl: currentUrl,
+      finalDomain: currentDomain,
     };
   }
 
@@ -569,7 +1206,7 @@ export class AtlasV1Adapter implements OlxAdapter {
     }
 
     const effectiveDomain = parsed.detectedDomain ?? domain;
-    let initialUrl: string | undefined;
+    let initialUrl: string | undefined = undefined;
 
     if (parsed.url) {
       initialUrl = validateOlxHttpsUrl(parsed.url).url;
@@ -605,65 +1242,32 @@ export class AtlasV1Adapter implements OlxAdapter {
         return cached;
       }
 
-      let currentUrl = initialUrl;
-      let currentDomain = effectiveDomain;
-      let response: RawHttpResponse | undefined;
-      const maxRedirects = 3;
+      const { html, finalUrl, finalDomain } = await this.fetchValidatedListingHtml(
+        initialUrl,
+        effectiveDomain
+      );
 
-      for (let hop = 0; hop <= maxRedirects; hop++) {
-        response = await this.httpClient.requestText({
-          url: currentUrl,
-          method: 'GET',
-          domain: currentDomain,
-          followRedirect: false,
-        });
-
-        const isRedirect =
-          response.statusCode === 301 ||
-          response.statusCode === 302 ||
-          response.statusCode === 303 ||
-          response.statusCode === 307 ||
-          response.statusCode === 308;
-
-        if (!isRedirect) {
-          break;
-        }
-
-        const rawLocation = response.headers['location'] ?? response.headers['Location'];
-        const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
-        if (!location) {
-          throw new OlxApiError(
-            `Redirect (${response.statusCode}) without Location header from ${currentUrl}`,
-            response.statusCode,
-            currentUrl
-          );
-        }
-
-        if (hop === maxRedirects) {
-          throw new OlxError(
-            `Exceeded maximum redirects (${maxRedirects}) while resolving ${initialUrl}`,
-            'INVALID_LISTING_URL'
-          );
-        }
-
-        const nextUrl = new URL(location, currentUrl).toString();
-        const validatedNext = validateOlxHttpsUrl(nextUrl);
-        currentUrl = validatedNext.url;
-        currentDomain = validatedNext.domain;
-      }
-
-      const body = response?.body ?? '';
+      const prerenderedDetails = extractPrerenderedOfferDetails(html, finalDomain, finalUrl);
       const match =
-        body.match(/"sku"\s*:\s*"(\d+)"/) ??
-        body.match(/"ad"\s*:\s*\{"id"\s*:\s*(\d+)/) ??
-        body.match(/\\"ad\\"\s*:\s*\{\\"id\\"\s*:\s*(\d+)/) ??
-        body.match(/"ad_id"\s*:\s*"?(\d+)"?/) ??
-        body.match(/data-id="(\d+)"/) ??
-        body.match(/\/api\/v1\/offers\/(\d+)/);
+        html.match(/"sku"\s*:\s*"(\d+)"/) ??
+        html.match(/"ad"\s*:\s*\{"id"\s*:\s*(\d+)/) ??
+        html.match(/\\"ad\\"\s*:\s*\{\\"id\\"\s*:\s*(\d+)/) ??
+        html.match(/"ad_id"\s*:\s*"?(\d+)"?/) ??
+        html.match(/data-id="(\d+)"/) ??
+        html.match(/\/api\/v1\/offers\/(\d+)/);
 
-      if (match?.[1]) {
-        this.offerIdCache.set(cacheKey, match[1]);
-        return match[1];
+      const resolvedId =
+        match?.[1] ??
+        (prerenderedDetails?.id && /^\d+$/.test(prerenderedDetails.id)
+          ? prerenderedDetails.id
+          : undefined);
+
+      if (resolvedId) {
+        this.offerIdCache.set(cacheKey, resolvedId);
+        if (prerenderedDetails && String(prerenderedDetails.id) === String(resolvedId)) {
+          this.prerenderedDetailsCache.set(`${finalDomain}:${resolvedId}`, prerenderedDetails);
+        }
+        return resolvedId;
       }
 
       throw new OlxApiError(
