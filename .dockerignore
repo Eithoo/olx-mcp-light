@@ -2,7 +2,11 @@ node_modules
 dist
 coverage
 tests
+docs
+examples
 .git
+.github
 .gitignore
 *.md
+*.tgz
 .env*

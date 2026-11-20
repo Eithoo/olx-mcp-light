@@ -11,7 +11,7 @@ COPY package.json package-lock.json tsconfig.json tsup.config.ts ./
 COPY src/ ./src/
 
 # Install dependencies, compile TypeScript to dist/index.js, and prune devDependencies
-RUN npm ci \
+RUN npm ci --ignore-scripts \
     && npm run build \
     && npm prune --omit=dev
 
