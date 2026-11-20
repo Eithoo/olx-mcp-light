@@ -74,7 +74,7 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **531 tests across 23 test files** organized into unit and integration directories:
+The test suite encompasses **555 tests across 24 test files** organized into unit and integration directories:
 
 ```
 olx-mcp-light/
@@ -83,6 +83,7 @@ olx-mcp-light/
 │   │   └── mcp-server.test.ts                  <-- MCP Server tool discovery, stdio subprocess & live smoke tests
 │   └── unit/
 │       ├── atlas-adapter.test.ts               <-- Atlas V1 European/Central Asian adapter tests
+│       ├── atlas-waf-fallback.test.ts          <-- Atlas V1 CloudFront WAF multi-tier fallback & HTML parser tests
 │       ├── auth-manager.test.ts                <-- OAuth2 token storage, refresh mutex & 401 retry tests
 │       ├── cli.test.ts                         <-- CLI entrypoint flags (--help, --version, --check-health)
 │       ├── code-quality.test.ts                <-- Zero "var" policy, LruCache, Node 24 engine guards
@@ -154,9 +155,9 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 23 test files (531 tests passing, 0 failures).
+- [ ] `npm test` passes with 100% success rate across all 24 test files (555 tests passing, 0 failures).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.
-- [ ] No regression introduced into existing 531 baseline tests across all 23 test files.
+- [ ] No regression introduced into existing 555 baseline tests across all 24 test files.
 
