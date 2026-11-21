@@ -973,6 +973,64 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(sent.attachments).toEqual([{ url: 'https://cdn.olx.pl/file.pdf' }]);
         expect('name' in sent.attachments[0]!).toBe(false);
       });
+
+      it('strips ?ref=iid-456 before adapter.resolveOfferId on legacy -CID99-IDxxx.html URLs so HTML resolution wins', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'text/html' },
+            body: '<html><script>window.__PRERENDERED_STATE__="{\\"ad\\":{\\"ad\\":{\\"id\\":333222111}}}";</script></html>',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: 'conv-legacy-clean',
+                messages: [{ id: 'msg-legacy-clean', text: 'Clean resolve' }],
+              },
+            }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: 'https://www.olx.pl/d/oferta/stary-CID99-IDretry1.html?ref=iid-456',
+          text: 'Clean resolve',
+        });
+
+        expect(sent.threadId).toBe('conv-legacy-clean');
+        expect(mockRequester.mock.calls[0]![0].url).toBe(
+          'https://www.olx.pl/d/oferta/stary-CID99-IDretry1.html'
+        );
+        expect(JSON.parse(mockRequester.mock.calls[1]![0].body as string).ad_id).toBe(333222111);
+      });
+
+      it('handles conversation objects with empty messages array and whitespace thread IDs consistently', async () => {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'conv-context-only',
+              conversation_id: '   ',
+              context: { ad_id: 1009487607 },
+              messages: [],
+            },
+          }),
+        });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Context only',
+          domain: 'olx.pl',
+        });
+
+        expect(sent.threadId).toBe('conv-context-only');
+        // Message id must NOT equal the conversation id 'conv-context-only'
+        expect(sent.id).not.toBe('conv-context-only');
+        expect(sent.id).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+        );
+      });
     });
   });
 });

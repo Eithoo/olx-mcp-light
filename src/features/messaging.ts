@@ -279,11 +279,10 @@ export class MessagingService {
     if (parsed.url || looksLikeHttpUrl) {
       const validated = validateOlxHttpsUrl(parsed.url ?? cleanListingId);
       effectiveDomain = validated.domain;
-      resolveTarget = validated.url;
       const validatedUrl = new URL(validated.url);
-      pathnameNumericId = parseListingIdOrUrl(
-        `${validatedUrl.origin}${validatedUrl.pathname}`
-      ).numericId;
+      const cleanPathnameUrl = `${validatedUrl.origin}${validatedUrl.pathname}`;
+      resolveTarget = cleanPathnameUrl;
+      pathnameNumericId = parseListingIdOrUrl(cleanPathnameUrl).numericId;
     }
 
     const validateNumericOffer = (
@@ -505,18 +504,27 @@ export class MessagingService {
         ? rawResponse.data
         : (rawResponse as U2uChatMessagePayload);
 
+    const pickNonEmptyId = (value: unknown): string | undefined => {
+      if (value === undefined || value === null) {
+        return undefined;
+      }
+      const trimmed = String(value).trim();
+      return trimmed || undefined;
+    };
+
     const isMessageRead = (readAt: unknown, isRead: unknown): boolean =>
       (typeof readAt === 'string' ? readAt.trim().length > 0 : Boolean(readAt)) || Boolean(isRead);
 
+    const threadId = this.extractConversationThreadId(rawResponse) ?? fallbackThreadId;
+
     if (payload && Array.isArray(payload.messages)) {
       const lastMsg = payload.messages[payload.messages.length - 1];
-      const threadId = String(
-        payload.id ?? payload.conversation_id ?? payload.thread_id ?? fallbackThreadId
-      );
       return {
-        id: String(
-          lastMsg?.id ?? lastMsg?.message_id ?? fallbackMessageId ?? `sent-${Date.now()}`
-        ),
+        id:
+          pickNonEmptyId(lastMsg?.id) ??
+          pickNonEmptyId(lastMsg?.message_id) ??
+          fallbackMessageId ??
+          `sent-${Date.now()}`,
         threadId,
         sender: 'me',
         text: lastMsg?.text ?? fallbackText,
@@ -526,11 +534,20 @@ export class MessagingService {
       };
     }
 
-    const threadId = String(
-      payload?.conversation_id ?? payload?.thread_id ?? fallbackThreadId
+    const isConversationObject = Boolean(
+      payload &&
+        typeof payload === 'object' &&
+        (payload.context !== undefined || payload.respondent !== undefined)
     );
+    const id =
+      (isConversationObject
+        ? pickNonEmptyId(payload?.message_id)
+        : (pickNonEmptyId(payload?.id) ?? pickNonEmptyId(payload?.message_id))) ??
+      fallbackMessageId ??
+      `sent-${Date.now()}`;
+
     return {
-      id: String(payload?.id ?? payload?.message_id ?? fallbackMessageId ?? `sent-${Date.now()}`),
+      id,
       threadId,
       sender: 'me',
       text: payload?.text ?? fallbackText,
