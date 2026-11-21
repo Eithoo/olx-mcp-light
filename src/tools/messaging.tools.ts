@@ -107,14 +107,23 @@ export function registerMessagingTools(
         .describe(
           'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
         ),
+      idempotency_key: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe(
+          'Optional idempotency key to safely retry a partially failed send without sending duplicate messages'
+        ),
     },
-    async ({ thread_id, listing_id, text, domain }) =>
+    async ({ thread_id, listing_id, text, domain, idempotency_key }) =>
       executeToolHandler(() =>
         messagingService.sendMessage({
           threadId: thread_id,
           listingId: listing_id,
           text,
           domain: resolveSingleDomain(domain),
+          idempotencyKey: idempotency_key,
         })
       )
   );

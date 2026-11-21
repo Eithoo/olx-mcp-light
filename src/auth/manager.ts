@@ -136,7 +136,7 @@ export class AuthManager {
   /**
    * Returns the current credential generation counter for `domain`.
    */
-  private getCredentialGeneration(domain: OlxDomain): number {
+  public getCredentialGeneration(domain: OlxDomain): number {
     return this.credentialGenerations.get(domain) ?? 0;
   }
 

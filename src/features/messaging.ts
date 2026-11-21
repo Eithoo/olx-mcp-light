@@ -35,6 +35,7 @@ export interface SendMessageOptions {
   readonly listingId?: string | undefined;
   readonly text: string;
   readonly domain?: OlxDomain | undefined;
+  readonly idempotencyKey?: string | undefined;
 }
 
 /**
@@ -73,6 +74,7 @@ type U2uChatSendResponse = { data?: U2uChatMessagePayload } | U2uChatMessagePayl
 interface PendingFinalizationEntry {
   response: U2uChatSendResponse;
   messageId: string;
+  text: string;
   expiresAt: number;
 }
 
@@ -216,6 +218,9 @@ export class MessagingService {
 
     const cleanThreadId = rawThreadId?.trim() || undefined;
     const cleanListingId = rawListingId?.trim() || undefined;
+    const cleanIdempotencyKey = isLegacyArgs
+      ? undefined
+      : threadIdOrOptions.idempotencyKey?.trim() || undefined;
 
     if (!cleanThreadId && !cleanListingId) {
       throw new OlxError(
@@ -232,7 +237,12 @@ export class MessagingService {
       return this.sendToExistingThread(cleanThreadId, cleanText, targetDomain);
     }
 
-    return this.sendToListingConversation(cleanListingId!, cleanText, targetDomain);
+    return this.sendToListingConversation(
+      cleanListingId!,
+      cleanText,
+      targetDomain,
+      cleanIdempotencyKey
+    );
   }
 
   /**
@@ -289,7 +299,8 @@ export class MessagingService {
   private async sendToListingConversation(
     cleanListingId: string,
     cleanText: string,
-    domain: OlxDomain
+    domain: OlxDomain,
+    idempotencyKey?: string
   ): Promise<NormalizedMessage> {
     const parsed = parseListingIdOrUrl(cleanListingId);
     const looksLikeHttpUrl = /^https?:\/\//i.test(cleanListingId);
@@ -332,6 +343,7 @@ export class MessagingService {
       | undefined;
     let initialFinalizationKey: string | undefined;
 
+    const operationId = idempotencyKey ?? crypto.randomUUID();
     const messageId = crypto.randomUUID();
     const fallbackMessageId = crypto.randomUUID();
 
@@ -344,12 +356,11 @@ export class MessagingService {
       }
 
       const { numericOfferId } = cachedOfferId;
-      const sessionScope = crypto
-        .createHash('sha256')
-        .update(accessToken)
-        .digest('hex')
-        .slice(0, 16);
-      const finalizationKey = `${sessionScope}:${effectiveDomain}:${numericOfferId}:${cleanText}`;
+      const credentialGen =
+        typeof this.authManager.getCredentialGeneration === 'function'
+          ? this.authManager.getCredentialGeneration(effectiveDomain)
+          : 0;
+      const finalizationKey = `gen-${credentialGen}:${effectiveDomain}:${numericOfferId}:${operationId}`;
       initialFinalizationKey ??= finalizationKey;
       const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
       const chatHeaders: Record<string, string> = {
@@ -368,6 +379,7 @@ export class MessagingService {
           method: 'POST',
           domain: effectiveDomain,
           headers: chatHeaders,
+          followRedirect: false,
           json: {
             message: {
               text: cleanText,
@@ -388,11 +400,15 @@ export class MessagingService {
         return sendToExistingConversation(cachedExistingThreadId);
       }
 
-      const clearPendingFinalizationKeys = (): void => {
-        this.pendingFinalizations.delete(finalizationKey);
-        if (initialFinalizationKey !== undefined) {
-          this.pendingFinalizations.delete(initialFinalizationKey);
+      const deleteIfOwned = (key: string | undefined, ownerMsgId: string): void => {
+        if (key !== undefined && this.pendingFinalizations.get(key)?.messageId === ownerMsgId) {
+          this.pendingFinalizations.delete(key);
         }
+      };
+
+      const clearPendingFinalizationKeys = (ownerMsgId: string): void => {
+        deleteIfOwned(finalizationKey, ownerMsgId);
+        deleteIfOwned(initialFinalizationKey, ownerMsgId);
       };
 
       const finalizeCreateResponse = async (
@@ -402,17 +418,18 @@ export class MessagingService {
       ): Promise<NormalizedMessage> => {
         const extractedThreadId = this.extractConversationThreadId(createResponse);
         if (extractedThreadId) {
-          clearPendingFinalizationKeys();
+          clearPendingFinalizationKeys(msgId);
           return this.normalizeU2uMessage(createResponse, extractedThreadId, cleanText, msgId);
         }
 
         if (initialFinalizationKey !== undefined && initialFinalizationKey !== finalizationKey) {
-          this.pendingFinalizations.delete(initialFinalizationKey);
+          deleteIfOwned(initialFinalizationKey, msgId);
         }
         this.setPendingFinalization(
           finalizationKey,
           createResponse,
           msgId,
+          cleanText,
           expiresAt ?? cachedCreateResponse?.expiresAt
         );
 
@@ -431,13 +448,19 @@ export class MessagingService {
           );
         }
 
-        clearPendingFinalizationKeys();
+        clearPendingFinalizationKeys(msgId);
         return this.normalizeU2uMessage(createResponse, resolvedThreadId, cleanText, msgId);
       };
 
       if (cachedCreateResponse === undefined) {
         const pending = this.getPendingFinalization(finalizationKey);
         if (pending) {
+          if (pending.text !== cleanText) {
+            throw new OlxError(
+              'Idempotency key was already used with different message text for this listing.',
+              'INVALID_PARAMETERS'
+            );
+          }
           cachedCreateResponse = {
             value: pending.response,
             messageId: pending.messageId,
@@ -463,6 +486,7 @@ export class MessagingService {
           method: 'POST',
           domain: effectiveDomain,
           headers: chatHeaders,
+          followRedirect: false,
           json: {
             ad_id: numericOfferId,
             message: {
@@ -528,9 +552,17 @@ export class MessagingService {
     key: string,
     response: U2uChatSendResponse,
     messageId: string,
+    text: string,
     expiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS
   ): void {
     const now = Date.now();
+    if (expiresAt <= now) {
+      if (this.pendingFinalizations.get(key)?.messageId === messageId) {
+        this.pendingFinalizations.delete(key);
+      }
+      return;
+    }
+
     for (const [existingKey, existingEntry] of this.pendingFinalizations.entries()) {
       if (existingEntry.expiresAt <= now) {
         this.pendingFinalizations.delete(existingKey);
@@ -548,6 +580,7 @@ export class MessagingService {
     this.pendingFinalizations.set(key, {
       response,
       messageId,
+      text,
       expiresAt,
     });
   }

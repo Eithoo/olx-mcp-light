@@ -396,6 +396,15 @@ export class OlxHttpClient {
     const response = await this.requestText(options);
     const trimmed = response.body.trim();
 
+    if (response.statusCode >= 300 && response.statusCode < 400) {
+      throw new OlxApiError(
+        `Unexpected HTTP ${response.statusCode} redirect from ${options.url}`,
+        response.statusCode,
+        options.url,
+        trimmed.slice(0, 500)
+      );
+    }
+
     if (!trimmed) {
       return {} as T;
     }

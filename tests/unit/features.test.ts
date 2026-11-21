@@ -8,6 +8,7 @@ import { AuthStorage } from '../../src/auth/storage.js';
 import { FavoritesService } from '../../src/features/favorites.js';
 import { MessagingService } from '../../src/features/messaging.js';
 import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
+import { OlxApiError, OlxError } from '../../src/http/errors.js';
 
 describe('Feature Services (FavoritesService & MessagingService)', () => {
   let tempAuthPath: string;
@@ -1097,7 +1098,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(mockRequester).toHaveBeenCalledTimes(1);
       });
 
-      it('resumes pending finalization via GET /api/conversations on a second sendMessage call without duplicate POST', async () => {
+      it('resumes pending finalization via GET /api/conversations when idempotencyKey matches (including across token refresh, but isolated across logout/login)', async () => {
         // Call #1: POST /api/conversations returns 201 without conversation_id, GET /api/conversations returns [] -> 502
         mockRequester
           .mockResolvedValueOnce({
@@ -1116,8 +1117,21 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
             listingId: '1009487607',
             text: 'Resume me',
             domain: 'olx.pl',
+            idempotencyKey: 'idem-resume-1',
           })
         ).rejects.toMatchObject({ statusCode: 502 });
+
+        // Rotate access token via refreshAccessToken — credentialGeneration stays constant so resume still works
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            access_token: 'rotated-token-via-refresh',
+            refresh_token: 'ref-rotated-1',
+            expires_in: 3600,
+          }),
+        });
+        await authManager.refreshAccessToken('olx.pl');
 
         // Call #2: resumes GET /api/conversations and succeeds without a second POST /api/conversations
         mockRequester.mockResolvedValueOnce({
@@ -1130,12 +1144,13 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           listingId: '1009487607',
           text: 'Resume me',
           domain: 'olx.pl',
+          idempotencyKey: 'idem-resume-1',
         });
 
         expect(resumed.threadId).toBe('resumed-conv-777');
         expect(resumed.id).toBe('msg-pending-1');
-        expect(mockRequester).toHaveBeenCalledTimes(3);
-        expect(mockRequester.mock.calls[2]![0].method).toBe('GET');
+        expect(mockRequester).toHaveBeenCalledTimes(4);
+        expect(mockRequester.mock.calls[3]![0].method).toBe('GET');
 
         // Scenario B: create response lacks message.id, Call #1 fails lookup (502),
         // and Call #2 hits a 401 token refresh during lookup — preserves Call #1's message_id!
@@ -1156,10 +1171,11 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
             listingId: '1009487608',
             text: 'Resume across 401',
             domain: 'olx.pl',
+            idempotencyKey: 'idem-resume-401',
           })
         ).rejects.toMatchObject({ statusCode: 502 });
 
-        const initialCreateBody = JSON.parse(mockRequester.mock.calls[3]![0].body as string) as {
+        const initialCreateBody = JSON.parse(mockRequester.mock.calls[4]![0].body as string) as {
           message: { message_id: string };
         };
 
@@ -1188,10 +1204,244 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           listingId: '1009487608',
           text: 'Resume across 401',
           domain: 'olx.pl',
+          idempotencyKey: 'idem-resume-401',
         });
 
         expect(resumedAfter401.threadId).toBe('resumed-conv-888');
         expect(resumedAfter401.id).toBe(initialCreateBody.message.message_id);
+
+        // Scenario C: logout + completeLogin (account switch) increments credentialGeneration,
+        // preventing the new account from resuming the old account's pending entry.
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 'old-acct-msg', text: 'Old account msg' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [] }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487609',
+            text: 'Old account msg',
+            domain: 'olx.pl',
+            idempotencyKey: 'idem-acct-isolation',
+          })
+        ).rejects.toMatchObject({ statusCode: 502 });
+
+        await authManager.logout('olx.pl');
+        await authManager.completeLogin(
+          { accessToken: 'new-account-access-token' },
+          'olx.pl'
+        );
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: { id: 'new-acct-msg', conversation_id: 'new-acct-conv', text: 'Old account msg' },
+          }),
+        });
+
+        const newAccountSent = await messagingService.sendMessage({
+          listingId: '1009487609',
+          text: 'Old account msg',
+          domain: 'olx.pl',
+          idempotencyKey: 'idem-acct-isolation',
+        });
+
+        expect(newAccountSent.id).toBe('new-acct-msg');
+        expect(newAccountSent.threadId).toBe('new-acct-conv');
+        const lastCall = mockRequester.mock.calls[mockRequester.mock.calls.length - 1]![0];
+        expect(lastCall.method).toBe('POST');
+        expect(lastCall.url).toBe('https://api.chat.olx.pl/api/conversations');
+      });
+
+      it('does not reuse pendingFinalizations across separate sendMessage calls with identical text when idempotencyKey is omitted', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 'msg-first', text: 'Same text' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [] }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487610',
+            text: 'Same text',
+            domain: 'olx.pl',
+          })
+        ).rejects.toMatchObject({ statusCode: 502 });
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: { id: 'msg-second', conversation_id: 'conv-second', text: 'Same text' },
+          }),
+        });
+
+        const second = await messagingService.sendMessage({
+          listingId: '1009487610',
+          text: 'Same text',
+          domain: 'olx.pl',
+        });
+
+        expect(second.id).toBe('msg-second');
+        expect(second.threadId).toBe('conv-second');
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        expect(mockRequester.mock.calls[2]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[2]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations'
+        );
+      });
+
+      it('throws INVALID_PARAMETERS when reusing the same idempotencyKey with different message text', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 'msg-text-1', text: 'First text' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [] }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487611',
+            text: 'First text',
+            domain: 'olx.pl',
+            idempotencyKey: 'shared-idem-key',
+          })
+        ).rejects.toMatchObject({ statusCode: 502 });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487611',
+            text: 'Different text',
+            domain: 'olx.pl',
+            idempotencyKey: 'shared-idem-key',
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        expect(mockRequester).toHaveBeenCalledTimes(2);
+      });
+
+      it('disables redirect following on both chat POSTs and rejects 307 redirects with OlxApiError', async () => {
+        // 1. POST /api/conversations receives 307 -> throws OlxApiError(307) with followRedirect: false
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 307,
+          headers: { location: 'https://evil.example/redirect' },
+          body: '',
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487612',
+            text: 'Redirect test 1',
+            domain: 'olx.pl',
+          })
+        ).rejects.toMatchObject({ statusCode: 307 });
+
+        expect(mockRequester.mock.calls[0]![0].followRedirect).toBe(false);
+
+        // 2. POST /api/conversations returns 409, GET lookup finds existing thread,
+        //    then POST /api/conversations/{threadId}/messages receives 307 -> throws OlxApiError(307)
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'already exists' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'existing-conv-307' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 307,
+            headers: { location: 'https://evil.example/redirect-msg' },
+            body: '',
+          });
+
+        const err = await messagingService
+          .sendMessage({
+            listingId: '1009487613',
+            text: 'Redirect test 2',
+            domain: 'olx.pl',
+          })
+          .catch((e: unknown) => e);
+
+        expect(err).toBeInstanceOf(OlxApiError);
+        expect((err as OlxApiError).statusCode).toBe(307);
+        expect(mockRequester.mock.calls[1]![0].followRedirect).toBe(false);
+        expect(mockRequester.mock.calls[3]![0].followRedirect).toBe(false);
+        expect(mockRequester.mock.calls[3]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations/existing-conv-307/messages'
+        );
+      });
+
+      it('rejects cached cross-marketplace offerIdCache hits in resolveOfferId while getListingDetails follows validated cross-marketplace redirects', async () => {
+        const adapter = adapterRegistry.getAdapter('olx.pl');
+        const crossUrl = 'https://www.olx.pl/d/oferta/cross-market-CID99-IDcross99.html';
+
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 302,
+            headers: { location: 'https://www.olx.ro/d/oferta/cross-market-IDcross99.html' },
+            body: '',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'text/html' },
+            body: '<html><head><script type="application/ld+json">{"sku":"77889900"}</script></head></html>',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: 77889900,
+                title: 'Cross Market Laptop',
+                url: 'https://www.olx.ro/d/oferta/cross-market-IDcross99.html',
+                description: 'Works across marketplace redirect',
+                params: [
+                  {
+                    key: 'price',
+                    name: 'Pret',
+                    type: 'price',
+                    value: { value: 500, currency: 'RON', label: '500 lei' },
+                  },
+                ],
+                location: { city: { id: 1, name: 'Bucuresti' } },
+                user: { id: 123, name: 'Seller RO' },
+                status: 'active',
+              },
+            }),
+          });
+
+        const details = await adapter.getListingDetails(crossUrl, 'olx.pl');
+        expect(details.id).toBe('77889900');
+        expect(details.domain).toBe('olx.ro');
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+
+        // Subsequent resolveOfferId hits offerIdCache populated by getListingDetails and still rejects cross-domain redirect
+        const err = await adapter.resolveOfferId(crossUrl, 'olx.pl').catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(OlxError);
+        expect((err as OlxError).code).toBe('INVALID_LISTING_URL');
+        expect(mockRequester).toHaveBeenCalledTimes(3);
       });
     });
   });
