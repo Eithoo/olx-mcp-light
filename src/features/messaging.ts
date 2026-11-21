@@ -63,6 +63,20 @@ interface U2uConversationsLookupResponse {
 }
 
 /**
+ * Union type for `POST /api/conversations` responses.
+ */
+type U2uChatSendResponse = { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
+
+/**
+ * Cached unfinalized `POST /api/conversations` response awaiting thread-ID lookup.
+ */
+interface PendingFinalizationEntry {
+  response: U2uChatSendResponse;
+  messageId: string;
+  expiresAt: number;
+}
+
+/**
  * Paginated thread list envelope returned by `MessagingService.listThreads`.
  */
 export interface ListThreadsResult {
@@ -82,12 +96,19 @@ const PARTNER_API_VERSION = '2.0';
 const U2U_CHAT_CLIENT_VERSION = '1.4.0';
 
 /**
+ * TTL (5 minutes) and capacity cap for resumable unfinalized conversation creations.
+ */
+const PENDING_FINALIZATION_TTL_MS = 5 * 60_000;
+const PENDING_FINALIZATION_MAX_ENTRIES = 100;
+
+/**
  * Service managing buyer/seller chat threads and direct messages.
  */
 export class MessagingService {
   private readonly httpClient: OlxHttpClient;
   private readonly authManager: AuthManager;
   private readonly adapterRegistry: AdapterRegistry;
+  private readonly pendingFinalizations = new Map<string, PendingFinalizationEntry>();
 
   constructor(
     httpClient: OlxHttpClient,
@@ -307,8 +328,9 @@ export class MessagingService {
     let cachedOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
     let cachedExistingThreadId: string | undefined;
     let cachedCreateResponse:
-      | { value: { data?: U2uChatMessagePayload } | U2uChatMessagePayload }
+      | { value: U2uChatSendResponse; messageId: string; expiresAt: number }
       | undefined;
+    let initialFinalizationKey: string | undefined;
 
     const messageId = crypto.randomUUID();
     const fallbackMessageId = crypto.randomUUID();
@@ -322,6 +344,13 @@ export class MessagingService {
       }
 
       const { numericOfferId } = cachedOfferId;
+      const sessionScope = crypto
+        .createHash('sha256')
+        .update(accessToken)
+        .digest('hex')
+        .slice(0, 16);
+      const finalizationKey = `${sessionScope}:${effectiveDomain}:${numericOfferId}:${cleanText}`;
+      initialFinalizationKey ??= finalizationKey;
       const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
       const chatHeaders: Record<string, string> = {
         Authorization: `Bearer ${accessToken}`,
@@ -334,9 +363,7 @@ export class MessagingService {
       const sendToExistingConversation = async (
         threadId: string
       ): Promise<NormalizedMessage> => {
-        const fallbackResponse = await this.httpClient.requestJson<
-          { data?: U2uChatMessagePayload } | U2uChatMessagePayload
-        >({
+        const fallbackResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
           url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`,
           method: 'POST',
           domain: effectiveDomain,
@@ -361,18 +388,40 @@ export class MessagingService {
         return sendToExistingConversation(cachedExistingThreadId);
       }
 
+      const clearPendingFinalizationKeys = (): void => {
+        this.pendingFinalizations.delete(finalizationKey);
+        if (initialFinalizationKey !== undefined) {
+          this.pendingFinalizations.delete(initialFinalizationKey);
+        }
+      };
+
       const finalizeCreateResponse = async (
-        createResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload
+        createResponse: U2uChatSendResponse,
+        msgId: string,
+        expiresAt?: number
       ): Promise<NormalizedMessage> => {
         const extractedThreadId = this.extractConversationThreadId(createResponse);
-        const resolvedThreadId =
-          extractedThreadId ??
-          (await this.lookupExistingConversationId(
-            chatBaseUrl,
-            effectiveDomain,
-            chatHeaders,
-            numericOfferId
-          ));
+        if (extractedThreadId) {
+          clearPendingFinalizationKeys();
+          return this.normalizeU2uMessage(createResponse, extractedThreadId, cleanText, msgId);
+        }
+
+        if (initialFinalizationKey !== undefined && initialFinalizationKey !== finalizationKey) {
+          this.pendingFinalizations.delete(initialFinalizationKey);
+        }
+        this.setPendingFinalization(
+          finalizationKey,
+          createResponse,
+          msgId,
+          expiresAt ?? cachedCreateResponse?.expiresAt
+        );
+
+        const resolvedThreadId = await this.lookupExistingConversationId(
+          chatBaseUrl,
+          effectiveDomain,
+          chatHeaders,
+          numericOfferId
+        );
 
         if (!resolvedThreadId) {
           throw new OlxApiError(
@@ -382,18 +431,34 @@ export class MessagingService {
           );
         }
 
-        return this.normalizeU2uMessage(createResponse, resolvedThreadId, cleanText, messageId);
+        clearPendingFinalizationKeys();
+        return this.normalizeU2uMessage(createResponse, resolvedThreadId, cleanText, msgId);
       };
 
-      if (cachedCreateResponse !== undefined) {
-        return finalizeCreateResponse(cachedCreateResponse.value);
+      if (cachedCreateResponse === undefined) {
+        const pending = this.getPendingFinalization(finalizationKey);
+        if (pending) {
+          cachedCreateResponse = {
+            value: pending.response,
+            messageId: pending.messageId,
+            expiresAt: pending.expiresAt,
+          };
+        }
       }
 
-      let rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
+      const activeMessageId = cachedCreateResponse?.messageId ?? messageId;
+
+      if (cachedCreateResponse !== undefined) {
+        return finalizeCreateResponse(
+          cachedCreateResponse.value,
+          activeMessageId,
+          cachedCreateResponse.expiresAt
+        );
+      }
+
+      let rawResponse: U2uChatSendResponse;
       try {
-        rawResponse = await this.httpClient.requestJson<
-          { data?: U2uChatMessagePayload } | U2uChatMessagePayload
-        >({
+        rawResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
           url: `${chatBaseUrl}/api/conversations`,
           method: 'POST',
           domain: effectiveDomain,
@@ -402,7 +467,7 @@ export class MessagingService {
             ad_id: numericOfferId,
             message: {
               text: cleanText,
-              message_id: messageId,
+              message_id: activeMessageId,
               attachments: [],
             },
           },
@@ -428,8 +493,62 @@ export class MessagingService {
         throw error;
       }
 
-      cachedCreateResponse = { value: rawResponse };
-      return finalizeCreateResponse(rawResponse);
+      cachedCreateResponse = {
+        value: rawResponse,
+        messageId: activeMessageId,
+        expiresAt: Date.now() + PENDING_FINALIZATION_TTL_MS,
+      };
+      return finalizeCreateResponse(
+        rawResponse,
+        activeMessageId,
+        cachedCreateResponse.expiresAt
+      );
+    });
+  }
+
+  /**
+   * Retrieves a non-expired pending finalization entry, pruning expired entries.
+   */
+  private getPendingFinalization(key: string): PendingFinalizationEntry | undefined {
+    const entry = this.pendingFinalizations.get(key);
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.expiresAt <= Date.now()) {
+      this.pendingFinalizations.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+
+  /**
+   * Stores a pending finalization entry with TTL pruning and bounded capacity.
+   */
+  private setPendingFinalization(
+    key: string,
+    response: U2uChatSendResponse,
+    messageId: string,
+    expiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS
+  ): void {
+    const now = Date.now();
+    for (const [existingKey, existingEntry] of this.pendingFinalizations.entries()) {
+      if (existingEntry.expiresAt <= now) {
+        this.pendingFinalizations.delete(existingKey);
+      }
+    }
+    if (
+      !this.pendingFinalizations.has(key) &&
+      this.pendingFinalizations.size >= PENDING_FINALIZATION_MAX_ENTRIES
+    ) {
+      const oldestKey = this.pendingFinalizations.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.pendingFinalizations.delete(oldestKey);
+      }
+    }
+    this.pendingFinalizations.set(key, {
+      response,
+      messageId,
+      expiresAt,
     });
   }
 

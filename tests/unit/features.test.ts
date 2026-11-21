@@ -1079,6 +1079,120 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           'https://api.chat.olx.pl/api/conversations'
         );
       });
+
+      it('rejects cross-marketplace redirect during resolveOfferId with INVALID_LISTING_URL without posting to chat API', async () => {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 302,
+          headers: { location: 'https://www.olx.ro/d/oferta/laptop-iid-987654321.html' },
+          body: '',
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: 'https://www.olx.pl/d/oferta/stary-CID99-IDcross1.html',
+            text: 'Cross domain check',
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_LISTING_URL' });
+
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+      });
+
+      it('resumes pending finalization via GET /api/conversations on a second sendMessage call without duplicate POST', async () => {
+        // Call #1: POST /api/conversations returns 201 without conversation_id, GET /api/conversations returns [] -> 502
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 'msg-pending-1', text: 'Resume me' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [] }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487607',
+            text: 'Resume me',
+            domain: 'olx.pl',
+          })
+        ).rejects.toMatchObject({ statusCode: 502 });
+
+        // Call #2: resumes GET /api/conversations and succeeds without a second POST /api/conversations
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [{ id: 'resumed-conv-777' }] }),
+        });
+
+        const resumed = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Resume me',
+          domain: 'olx.pl',
+        });
+
+        expect(resumed.threadId).toBe('resumed-conv-777');
+        expect(resumed.id).toBe('msg-pending-1');
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        expect(mockRequester.mock.calls[2]![0].method).toBe('GET');
+
+        // Scenario B: create response lacks message.id, Call #1 fails lookup (502),
+        // and Call #2 hits a 401 token refresh during lookup — preserves Call #1's message_id!
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { text: 'Resume across 401' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [] }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487608',
+            text: 'Resume across 401',
+            domain: 'olx.pl',
+          })
+        ).rejects.toMatchObject({ statusCode: 502 });
+
+        const initialCreateBody = JSON.parse(mockRequester.mock.calls[3]![0].body as string) as {
+          message: { message_id: string };
+        };
+
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 401,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'unauthorized' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              access_token: 'refreshed-pending-token',
+              refresh_token: 'ref-pending',
+              expires_in: 3600,
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'resumed-conv-888' }] }),
+          });
+
+        const resumedAfter401 = await messagingService.sendMessage({
+          listingId: '1009487608',
+          text: 'Resume across 401',
+          domain: 'olx.pl',
+        });
+
+        expect(resumedAfter401.threadId).toBe('resumed-conv-888');
+        expect(resumedAfter401.id).toBe(initialCreateBody.message.message_id);
+      });
     });
   });
 });

@@ -1213,7 +1213,8 @@ export class AtlasV1Adapter implements OlxAdapter {
    */
   private async fetchValidatedListingHtml(
     initialUrl: string,
-    initialDomain: OlxDomain
+    initialDomain: OlxDomain,
+    rejectCrossDomainRedirect = false
   ): Promise<{ html: string; finalUrl: string; finalDomain: OlxDomain }> {
     const validatedInitial = validateOlxHttpsUrl(initialUrl);
     let currentUrl = validatedInitial.url;
@@ -1259,6 +1260,12 @@ export class AtlasV1Adapter implements OlxAdapter {
 
       const nextUrl = new URL(location, currentUrl).toString();
       const validatedNext = validateOlxHttpsUrl(nextUrl);
+      if (rejectCrossDomainRedirect && validatedNext.domain !== initialDomain) {
+        throw new OlxError(
+          `Listing URL redirected across marketplaces from ${initialDomain} to ${validatedNext.domain}.`,
+          'INVALID_LISTING_URL'
+        );
+      }
       currentUrl = validatedNext.url;
       currentDomain = validatedNext.domain;
     }
@@ -1279,7 +1286,14 @@ export class AtlasV1Adapter implements OlxAdapter {
     listingIdOrUrl: string,
     domain: OlxDomain = DEFAULT_DOMAIN
   ): Promise<string> {
-    const { offerId } = await this.resolveOfferIdWithMeta(listingIdOrUrl, domain);
+    const { offerId, resolvedDomain } = await this.resolveOfferIdWithMeta(listingIdOrUrl, domain);
+    const expectedDomain = parseListingIdOrUrl(listingIdOrUrl).detectedDomain ?? domain;
+    if (resolvedDomain !== expectedDomain) {
+      throw new OlxError(
+        `Listing URL redirected across marketplaces from ${expectedDomain} to ${resolvedDomain}.`,
+        'INVALID_LISTING_URL'
+      );
+    }
     return offerId;
   }
 
@@ -1347,7 +1361,8 @@ export class AtlasV1Adapter implements OlxAdapter {
 
       const { html, finalUrl, finalDomain } = await this.fetchValidatedListingHtml(
         initialUrl,
-        effectiveDomain
+        effectiveDomain,
+        true
       );
 
       let prerenderedDetails: NormalizedListingDetails | undefined = undefined;
