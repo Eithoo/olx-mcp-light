@@ -142,7 +142,7 @@ src/
 | :--- | :--- | :--- |
 | `list_messages` | `domain` *(enum, default: `"olx.pl"`)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Lists active conversation threads, interlocutor details, unread counts, and last message previews (`GET /api/partner/threads`). |
 | `read_thread` | `thread_id` *(string, required)*,<br>`domain` *(enum, default: `"olx.pl"`)*,<br>`limit` *(int: 1–100, default: 50)*,<br>`offset` *(int, default: 0)* | Reads chronological messages and attachments within a conversation thread (`GET /api/partner/threads/{id}/messages`). |
-| `send_message` | `thread_id` *(string, required)*,<br>`text` *(string: 1–4000 chars, required)*,<br>`domain` *(enum, default: `"olx.pl"`)* | Sends a direct message in an existing conversation thread (`POST /api/partner/threads/{id}/messages`). |
+| `send_message` | `thread_id` *(string, optional)*,<br>`listing_id` *(string, optional: offer ID or listing URL)*,<br>`text` *(string: 1–4000 chars, required)*,<br>`domain` *(enum, default: `"olx.pl"`)*,<br>`idempotency_key` *(string: 1–128 chars, optional, `listing_id` only)* | Sends a direct message in an existing conversation thread (`POST /api/partner/threads/{id}/messages`) or initiates/continues a conversation on an offer via the U2U Chat API (`POST https://api.chat.{domain}/api/conversations`). |
 
 ### 5. Diagnostics & System Health Tools (`src/tools/health.tools.ts`)
 
