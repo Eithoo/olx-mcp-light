@@ -487,6 +487,230 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         );
         expect(mockRequester).not.toHaveBeenCalled();
       });
+
+      it('initiates a conversation by numeric listingId via U2U Chat API and normalizes conversation & direct message responses', async () => {
+        // 1. Conversation-envelope response ({ data: { id, messages: [lastMsg] } })
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'conv-1001',
+              messages: [
+                {
+                  id: 'u2u-msg-1',
+                  text: 'Hello, is this still available?',
+                  created_at: '2026-11-21T01:00:00Z',
+                  read_at: null,
+                  attachments: [],
+                },
+              ],
+            },
+          }),
+        });
+
+        const sentConv = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Hello, is this still available?',
+          domain: 'olx.pl',
+        });
+
+        expect(sentConv).toEqual({
+          id: 'u2u-msg-1',
+          threadId: 'conv-1001',
+          sender: 'me',
+          text: 'Hello, is this still available?',
+          createdAt: '2026-11-21T01:00:00Z',
+          isRead: false,
+          attachments: [],
+        });
+
+        const req1 = mockRequester.mock.calls[0]![0];
+        expect(req1.url).toBe('https://api.chat.olx.pl/api/conversations');
+        expect(req1.method).toBe('POST');
+        const headers1 = req1.headers as Record<string, string>;
+        expect(headers1.Authorization).toBe(`Bearer ${validToken}`);
+        expect(headers1['Content-Type']).toBe('application/json');
+        expect(headers1['X-Site-Code']).toBe('olxpl');
+        expect(headers1['X-Client']).toBe('DESKTOP');
+        expect(headers1['X-Client-Version']).toBe('1.4.0');
+
+        const body1 = JSON.parse(req1.body as string) as {
+          ad_id: number;
+          message: { text: string; message_id: string; attachments: unknown[] };
+        };
+        expect(body1.ad_id).toBe(1009487607);
+        expect(body1.message.text).toBe('Hello, is this still available?');
+        expect(body1.message.message_id).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+        );
+        expect(body1.message.attachments).toEqual([]);
+
+        // 2. Direct-message-envelope response ({ data: { id, conversation_id, text, read_at, ... } })
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'u2u-msg-2',
+              conversation_id: 'conv-1002',
+              text: 'Second message',
+              created_at: '2026-11-21T01:05:00Z',
+              read_at: '2026-11-21T01:06:00Z',
+              attachments: [{ name: 'photo.jpg', url: 'https://cdn.olx.pl/photo.jpg' }],
+            },
+          }),
+        });
+
+        const sentDirect = await messagingService.sendMessage({
+          listingId: '1009487608',
+          text: 'Second message',
+          domain: 'olx.pl',
+        });
+
+        expect(sentDirect).toEqual({
+          id: 'u2u-msg-2',
+          threadId: 'conv-1002',
+          sender: 'me',
+          text: 'Second message',
+          createdAt: '2026-11-21T01:05:00Z',
+          isRead: true,
+          attachments: [{ name: 'photo.jpg', url: 'https://cdn.olx.pl/photo.jpg' }],
+        });
+      });
+
+      it('auto-detects domain from full listing URL (olx.ro) and resolves legacy -CID99-IDxxx.html URLs via adapter', async () => {
+        await authStorage.saveTokens({
+          domain: 'olx.ro',
+          accessToken: 'ro-chat-token',
+          refreshToken: 'ro-refresh',
+          tokenType: 'Bearer',
+          expiresAt: Date.now() + 3600_000,
+          obtainedAt: Date.now(),
+        });
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'conv-ro-1',
+              messages: [{ id: 'msg-ro-1', text: 'Salut!', created_at: '2026-11-21T01:10:00Z' }],
+            },
+          }),
+        });
+
+        const resRo = await messagingService.sendMessage({
+          listingId: 'https://www.olx.ro/d/oferta/laptop-iid-987654321.html',
+          text: 'Salut!',
+        });
+
+        expect(resRo.threadId).toBe('conv-ro-1');
+        const reqRo = mockRequester.mock.calls[0]![0];
+        expect(reqRo.url).toBe('https://api.chat.olx.ro/api/conversations');
+        expect((reqRo.headers as Record<string, string>)['X-Site-Code']).toBe('olxro');
+        expect(JSON.parse(reqRo.body as string).ad_id).toBe(987654321);
+
+        // Legacy -CID99-IDxxx.html slug resolved via adapter
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'text/html' },
+            body: '<html><script>window.__PRERENDERED_STATE__="{\\"ad\\":{\\"ad\\":{\\"id\\":555444333}}}";</script></html>',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: 'conv-pl-legacy',
+                messages: [{ id: 'msg-pl-legacy', text: 'Cześć!' }],
+              },
+            }),
+          });
+
+        const resLegacy = await messagingService.sendMessage({
+          listingId: 'https://www.olx.pl/d/oferta/stary-link-CID99-IDxyz123.html',
+          text: 'Cześć!',
+        });
+
+        expect(resLegacy.threadId).toBe('conv-pl-legacy');
+        const reqLegacyPost = mockRequester.mock.calls[2]![0];
+        expect(reqLegacyPost.url).toBe('https://api.chat.olx.pl/api/conversations');
+        expect(JSON.parse(reqLegacyPost.body as string).ad_id).toBe(555444333);
+      });
+
+      it('falls back to existing conversation lookup (GET /api/conversations -> POST /messages) on 409/400', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: { message: 'Conversation already exists' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'existing-conv-77' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: 'msg-existing-1',
+                conversation_id: 'existing-conv-77',
+                text: 'Following up',
+                created_at: '2026-11-21T01:15:00Z',
+              },
+            }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Following up',
+          domain: 'olx.pl',
+        });
+
+        expect(sent.threadId).toBe('existing-conv-77');
+        expect(sent.id).toBe('msg-existing-1');
+        expect(sent.sender).toBe('me');
+
+        const lookupReq = mockRequester.mock.calls[1]![0];
+        expect(lookupReq.url).toBe('https://api.chat.olx.pl/api/conversations');
+        expect(lookupReq.method).toBe('GET');
+        expect((lookupReq.headers as Record<string, string>)['X-Api-Version']).toBe('2');
+        expect(lookupReq.searchParams).toEqual({ ad_id: 1009487607, offset: 0, limit: 40 });
+
+        const postMsgReq = mockRequester.mock.calls[2]![0];
+        expect(postMsgReq.url).toBe(
+          'https://api.chat.olx.pl/api/conversations/existing-conv-77/messages'
+        );
+        expect(postMsgReq.method).toBe('POST');
+        const msgBody = JSON.parse(postMsgReq.body as string) as {
+          message: { text: string; message_id: string; attachments: unknown[] };
+        };
+        expect(msgBody.message.text).toBe('Following up');
+      });
+
+      it('validates missing target, conflicting targets, and empty text before auth or network calls', async () => {
+        await expect(
+          messagingService.sendMessage({ text: 'Hello' })
+        ).rejects.toThrow(/Either thread_id or listing_id must be provided/);
+
+        await expect(
+          messagingService.sendMessage({
+            threadId: 'thread-1',
+            listingId: '123456',
+            text: 'Hello',
+          })
+        ).rejects.toThrow(/Provide either thread_id or listing_id, not both/);
+
+        await expect(
+          messagingService.sendMessage({ listingId: '123456', text: '   ' })
+        ).rejects.toThrow(/Message text cannot be empty/);
+
+        expect(mockRequester).not.toHaveBeenCalled();
+      });
     });
   });
 });

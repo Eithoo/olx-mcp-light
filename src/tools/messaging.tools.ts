@@ -86,9 +86,20 @@ export function registerMessagingTools(
 
   server.tool(
     'send_message',
-    'Send a direct message in an existing OLX conversation thread.',
+    'Send a direct message in an existing OLX conversation thread (thread_id) or initiate a new conversation on an offer (listing_id).',
     {
-      thread_id: z.string().min(1).describe('Conversation thread ID'),
+      thread_id: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Existing conversation thread ID (provide either thread_id or listing_id)'),
+      listing_id: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          'Offer numeric ID or full listing URL to message the seller on (provide either thread_id or listing_id)'
+        ),
       text: z.string().min(1).max(4000).describe('Message text to send'),
       domain: z
         .string()
@@ -97,9 +108,14 @@ export function registerMessagingTools(
           'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
         ),
     },
-    async ({ thread_id, text, domain }) =>
+    async ({ thread_id, listing_id, text, domain }) =>
       executeToolHandler(() =>
-        messagingService.sendMessage(thread_id, text, resolveSingleDomain(domain))
+        messagingService.sendMessage({
+          threadId: thread_id,
+          listingId: listing_id,
+          text,
+          domain: resolveSingleDomain(domain),
+        })
       )
   );
 }

@@ -7,10 +7,12 @@
  * - `POST /api/partner/threads/{threadId}/messages` (send direct message in thread)
  */
 
+import crypto from 'node:crypto';
+import { AdapterRegistry } from '../adapters/base.js';
 import type { AuthManager } from '../auth/manager.js';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import type { OlxHttpClient } from '../http/client.js';
-import { OlxError } from '../http/errors.js';
+import { OlxApiError, OlxError } from '../http/errors.js';
 import type {
   PartnerMessage,
   PartnerMessagesResponse,
@@ -22,6 +24,41 @@ import type {
   NormalizedThreadMessagesResult,
   NormalizedThreadSummary,
 } from '../types/domain.js';
+import { extractDomainFromUrl, parseListingIdOrUrl } from '../utils/formatters.js';
+
+/**
+ * Options for `MessagingService.sendMessage`, supporting either an existing `threadId`
+ * or an offer `listingId` (numeric ID or full listing URL) to start a conversation.
+ */
+export interface SendMessageOptions {
+  readonly threadId?: string | undefined;
+  readonly listingId?: string | undefined;
+  readonly text: string;
+  readonly domain?: OlxDomain | undefined;
+}
+
+/**
+ * U2U Chat API message payload shape returned by `https://api.chat.{domain}`.
+ */
+interface U2uChatMessagePayload {
+  id?: string | number;
+  message_id?: string | number;
+  conversation_id?: string | number;
+  thread_id?: string | number;
+  text?: string;
+  created_at?: string;
+  read_at?: string | null;
+  is_read?: boolean;
+  attachments?: Array<{ name?: string; url?: string }>;
+  messages?: U2uChatMessagePayload[];
+}
+
+/**
+ * U2U Chat API conversation lookup response shape.
+ */
+interface U2uConversationsLookupResponse {
+  data?: Array<{ id?: string | number }>;
+}
 
 /**
  * Paginated thread list envelope returned by `MessagingService.listThreads`.
@@ -38,15 +75,26 @@ export interface ListThreadsResult {
 const PARTNER_API_VERSION = '2.0';
 
 /**
+ * Client version header required by OLX U2U Chat API (`https://api.chat.{domain}`).
+ */
+const U2U_CHAT_CLIENT_VERSION = '1.4.0';
+
+/**
  * Service managing buyer/seller chat threads and direct messages.
  */
 export class MessagingService {
   private readonly httpClient: OlxHttpClient;
   private readonly authManager: AuthManager;
+  private readonly adapterRegistry: AdapterRegistry;
 
-  constructor(httpClient: OlxHttpClient, authManager: AuthManager) {
+  constructor(
+    httpClient: OlxHttpClient,
+    authManager: AuthManager,
+    adapterRegistry?: AdapterRegistry
+  ) {
     this.httpClient = httpClient;
     this.authManager = authManager;
+    this.adapterRegistry = adapterRegistry ?? new AdapterRegistry(httpClient);
   }
 
   /**
@@ -124,20 +172,55 @@ export class MessagingService {
   }
 
   /**
-   * Sends a direct text message in an existing conversation thread (`threadId`).
+   * Sends a direct text message either in an existing conversation thread (`threadId`)
+   * or by initiating/continuing a conversation on an offer (`listingId` or listing URL).
    */
   public async sendMessage(
-    threadId: string,
-    text: string,
+    threadIdOrOptions: string | SendMessageOptions,
+    text?: string,
     domain: OlxDomain = DEFAULT_DOMAIN
   ): Promise<NormalizedMessage> {
-    const config = getDomainConfig(domain);
-    const cleanThreadId = threadId.trim();
-    const cleanText = text.trim();
+    const isLegacyArgs = typeof threadIdOrOptions === 'string';
+    const rawThreadId = isLegacyArgs ? threadIdOrOptions : threadIdOrOptions.threadId;
+    const rawListingId = isLegacyArgs ? undefined : threadIdOrOptions.listingId;
+    const rawText = isLegacyArgs ? (text ?? '') : threadIdOrOptions.text;
+    const targetDomain = isLegacyArgs ? domain : (threadIdOrOptions.domain ?? DEFAULT_DOMAIN);
 
+    const cleanText = rawText.trim();
     if (!cleanText) {
       throw new OlxError('Message text cannot be empty.', 'INVALID_PARAMETERS');
     }
+
+    const cleanThreadId = rawThreadId?.trim() || undefined;
+    const cleanListingId = rawListingId?.trim() || undefined;
+
+    if (!cleanThreadId && !cleanListingId) {
+      throw new OlxError(
+        'Either thread_id or listing_id must be provided to send a message.',
+        'INVALID_PARAMETERS'
+      );
+    }
+
+    if (cleanThreadId && cleanListingId) {
+      throw new OlxError('Provide either thread_id or listing_id, not both.', 'INVALID_PARAMETERS');
+    }
+
+    if (cleanThreadId) {
+      return this.sendToExistingThread(cleanThreadId, cleanText, targetDomain);
+    }
+
+    return this.sendToListingConversation(cleanListingId!, cleanText, targetDomain);
+  }
+
+  /**
+   * Sends a direct message to an existing Partner API thread (`POST /api/partner/threads/{id}/messages`).
+   */
+  private async sendToExistingThread(
+    cleanThreadId: string,
+    cleanText: string,
+    domain: OlxDomain
+  ): Promise<NormalizedMessage> {
+    const config = getDomainConfig(domain);
 
     const response = await this.authManager.withAuth(domain, (accessToken) =>
       this.httpClient.requestJson<{ data?: PartnerMessage } | PartnerMessage>({
@@ -174,6 +257,171 @@ export class MessagingService {
           },
       cleanThreadId
     );
+  }
+
+  /**
+   * Initiates or continues a U2U Chat API conversation for an offer (`listingId` or URL)
+   * at `https://api.chat.{domain}`.
+   */
+  private async sendToListingConversation(
+    cleanListingId: string,
+    cleanText: string,
+    domain: OlxDomain
+  ): Promise<NormalizedMessage> {
+    const effectiveDomain = extractDomainFromUrl(cleanListingId) ?? domain;
+
+    return this.authManager.withAuth(effectiveDomain, async (accessToken) => {
+      const parsed = parseListingIdOrUrl(cleanListingId);
+      const offerId =
+        parsed.numericId ??
+        (await this.adapterRegistry
+          .getAdapter(effectiveDomain)
+          .resolveOfferId(cleanListingId, effectiveDomain));
+
+      const trimmedOfferId = String(offerId).trim();
+      const numericOfferId = Number(trimmedOfferId);
+      if (
+        !/^\d+$/.test(trimmedOfferId) ||
+        !Number.isSafeInteger(numericOfferId) ||
+        numericOfferId <= 0
+      ) {
+        throw new OlxError(
+          `Invalid listing ID "${cleanListingId}" for starting a conversation.`,
+          'INVALID_PARAMETERS'
+        );
+      }
+
+      const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
+      const chatHeaders: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'X-Site-Code': effectiveDomain.replace('.', ''),
+        'X-Client': 'DESKTOP',
+        'X-Client-Version': U2U_CHAT_CLIENT_VERSION,
+      };
+
+      const messagePayload = {
+        text: cleanText,
+        message_id: crypto.randomUUID(),
+        attachments: [],
+      };
+
+      let rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
+      try {
+        rawResponse = await this.httpClient.requestJson<
+          { data?: U2uChatMessagePayload } | U2uChatMessagePayload
+        >({
+          url: `${chatBaseUrl}/api/conversations`,
+          method: 'POST',
+          domain: effectiveDomain,
+          headers: chatHeaders,
+          json: {
+            ad_id: numericOfferId,
+            message: messagePayload,
+          },
+        });
+      } catch (error) {
+        if (
+          error instanceof OlxApiError &&
+          (error.statusCode === 400 || error.statusCode === 409 || error.statusCode === 422)
+        ) {
+          const lookup = await this.httpClient.requestJson<U2uConversationsLookupResponse>({
+            url: `${chatBaseUrl}/api/conversations`,
+            method: 'GET',
+            domain: effectiveDomain,
+            headers: {
+              ...chatHeaders,
+              'X-Api-Version': '2',
+            },
+            searchParams: {
+              ad_id: numericOfferId,
+              offset: 0,
+              limit: 40,
+            },
+          });
+
+          const existingRawId = lookup?.data?.[0]?.id;
+          const existingId =
+            existingRawId !== undefined && existingRawId !== null
+              ? String(existingRawId).trim()
+              : '';
+          if (!existingId) {
+            throw error;
+          }
+
+          rawResponse = await this.httpClient.requestJson<
+            { data?: U2uChatMessagePayload } | U2uChatMessagePayload
+          >({
+            url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(existingId)}/messages`,
+            method: 'POST',
+            domain: effectiveDomain,
+            headers: chatHeaders,
+            json: {
+              message: {
+                text: cleanText,
+                message_id: crypto.randomUUID(),
+                attachments: [],
+              },
+            },
+          });
+        } else {
+          throw error;
+        }
+      }
+
+      return this.normalizeU2uMessage(rawResponse, trimmedOfferId, cleanText);
+    });
+  }
+
+  /**
+   * Normalizes either a U2U conversation envelope (`{ data: { id, messages: [...] } }`)
+   * or a direct U2U message envelope (`{ data: { id, conversation_id, text, ... } }`).
+   */
+  private normalizeU2uMessage(
+    rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload,
+    fallbackThreadId: string,
+    fallbackText: string
+  ): NormalizedMessage {
+    const payload =
+      rawResponse && typeof rawResponse === 'object' && 'data' in rawResponse && rawResponse.data
+        ? rawResponse.data
+        : (rawResponse as U2uChatMessagePayload);
+
+    const mapAttachments = (
+      raw?: Array<{ name?: string; url?: string }>
+    ): Array<{ name?: string; url: string }> =>
+      (raw ?? [])
+        .filter((a): a is { name?: string; url: string } => typeof a.url === 'string')
+        .map((a) => ({ name: a.name, url: a.url }));
+
+    if (payload && Array.isArray(payload.messages)) {
+      const lastMsg = payload.messages[payload.messages.length - 1];
+      const threadId = String(
+        payload.id ?? payload.conversation_id ?? payload.thread_id ?? fallbackThreadId
+      );
+      return {
+        id: String(lastMsg?.id ?? lastMsg?.message_id ?? `sent-${Date.now()}`),
+        threadId,
+        sender: 'me',
+        text: lastMsg?.text ?? fallbackText,
+        createdAt: lastMsg?.created_at ?? new Date().toISOString(),
+        isRead: Boolean(lastMsg?.read_at ?? lastMsg?.is_read),
+        attachments: mapAttachments(lastMsg?.attachments),
+      };
+    }
+
+    const threadId = String(
+      payload?.conversation_id ?? payload?.thread_id ?? fallbackThreadId
+    );
+    return {
+      id: String(payload?.id ?? payload?.message_id ?? `sent-${Date.now()}`),
+      threadId,
+      sender: 'me',
+      text: payload?.text ?? fallbackText,
+      createdAt: payload?.created_at ?? new Date().toISOString(),
+      isRead: Boolean(payload?.read_at ?? payload?.is_read),
+      attachments: mapAttachments(payload?.attachments),
+    };
   }
 
   /**

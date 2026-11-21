@@ -74,7 +74,7 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
   const authManager = new AuthManager(httpClient, authStorage);
   const adapterRegistry = new AdapterRegistry(httpClient);
   const favoritesService = new FavoritesService(httpClient, authManager, adapterRegistry);
-  const messagingService = new MessagingService(httpClient, authManager);
+  const messagingService = new MessagingService(httpClient, authManager, adapterRegistry);
 
   const server = new McpServer({
     name: 'olx-mcp-light',
