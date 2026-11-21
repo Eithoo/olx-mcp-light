@@ -1031,6 +1031,54 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
         );
       });
+
+      it('retains successful create response across a lookup 401 retry without re-sending POST /api/conversations', async () => {
+        mockRequester
+          // 1. POST /api/conversations -> 201 without conversation_id
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 'msg-created-1', text: 'Created once' } }),
+          })
+          // 2. GET /api/conversations -> 401
+          .mockResolvedValueOnce({
+            statusCode: 401,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'unauthorized' }),
+          })
+          // 3. Token refresh at /oauth2/token
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              access_token: 'refreshed-lookup-token',
+              refresh_token: 'ref-lookup',
+              expires_in: 3600,
+            }),
+          })
+          // 4. Retried GET /api/conversations -> 200
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'resolved-conv-after-401' }] }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Created once',
+          domain: 'olx.pl',
+        });
+
+        expect(sent.threadId).toBe('resolved-conv-after-401');
+        expect(sent.id).toBe('msg-created-1');
+        // Total 4 calls: 1 POST /api/conversations, 1 401 GET, 1 refresh, 1 retried GET
+        expect(mockRequester).toHaveBeenCalledTimes(4);
+        expect(mockRequester.mock.calls[0]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[3]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[3]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations'
+        );
+      });
     });
   });
 });

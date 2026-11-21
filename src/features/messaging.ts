@@ -306,6 +306,9 @@ export class MessagingService {
     const rawDirectId = parsed.url || looksLikeHttpUrl ? pathnameNumericId : parsed.numericId;
     let cachedOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
     let cachedExistingThreadId: string | undefined;
+    let cachedCreateResponse:
+      | { value: { data?: U2uChatMessagePayload } | U2uChatMessagePayload }
+      | undefined;
 
     const messageId = crypto.randomUUID();
     const fallbackMessageId = crypto.randomUUID();
@@ -358,6 +361,34 @@ export class MessagingService {
         return sendToExistingConversation(cachedExistingThreadId);
       }
 
+      const finalizeCreateResponse = async (
+        createResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload
+      ): Promise<NormalizedMessage> => {
+        const extractedThreadId = this.extractConversationThreadId(createResponse);
+        const resolvedThreadId =
+          extractedThreadId ??
+          (await this.lookupExistingConversationId(
+            chatBaseUrl,
+            effectiveDomain,
+            chatHeaders,
+            numericOfferId
+          ));
+
+        if (!resolvedThreadId) {
+          throw new OlxApiError(
+            'Chat API response did not include a conversation thread ID.',
+            502,
+            `${chatBaseUrl}/api/conversations`
+          );
+        }
+
+        return this.normalizeU2uMessage(createResponse, resolvedThreadId, cleanText, messageId);
+      };
+
+      if (cachedCreateResponse !== undefined) {
+        return finalizeCreateResponse(cachedCreateResponse.value);
+      }
+
       let rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
       try {
         rawResponse = await this.httpClient.requestJson<
@@ -397,25 +428,8 @@ export class MessagingService {
         throw error;
       }
 
-      const extractedThreadId = this.extractConversationThreadId(rawResponse);
-      const resolvedThreadId =
-        extractedThreadId ??
-        (await this.lookupExistingConversationId(
-          chatBaseUrl,
-          effectiveDomain,
-          chatHeaders,
-          numericOfferId
-        ));
-
-      if (!resolvedThreadId) {
-        throw new OlxApiError(
-          'Chat API response did not include a conversation thread ID.',
-          502,
-          `${chatBaseUrl}/api/conversations`
-        );
-      }
-
-      return this.normalizeU2uMessage(rawResponse, resolvedThreadId, cleanText, messageId);
+      cachedCreateResponse = { value: rawResponse };
+      return finalizeCreateResponse(rawResponse);
     });
   }
 
