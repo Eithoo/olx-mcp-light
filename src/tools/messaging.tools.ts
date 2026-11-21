@@ -113,7 +113,7 @@ export function registerMessagingTools(
         .max(128)
         .optional()
         .describe(
-          'Optional idempotency key (listing_id sends only; rejected when thread_id is set) to deduplicate concurrent retries and resume post-create thread lookup if a response lacks a conversation ID'
+          'Optional idempotency key (listing_id sends only; rejected when thread_id is set) to deduplicate concurrent or repeated retries and resume post-create thread lookup or fallback message sends across caller retries'
         ),
     },
     async ({ thread_id, listing_id, text, domain, idempotency_key }) =>

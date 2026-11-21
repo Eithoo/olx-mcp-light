@@ -670,10 +670,16 @@ export class AuthManager {
     expectedGeneration?: number
   ): Promise<RefreshWithGenerationResult> {
     const { startGeneration, existing } = await this.withCredentialLock(domain, async () => {
+      const expectedQueuedGen = expectedGeneration ?? entry.queuedGeneration;
       const startGeneration = this.getCredentialGeneration(domain);
-      if (expectedGeneration !== undefined && startGeneration !== expectedGeneration) {
+      if (
+        this.inFlightRefreshes.get(domain) !== entry ||
+        startGeneration !== expectedQueuedGen
+      ) {
         throw new OlxAuthError(
-          `Credentials for ${domain} changed during the request; please repeat the operation.`
+          expectedGeneration !== undefined
+            ? `Credentials for ${domain} changed during the request; please repeat the operation.`
+            : `Authentication session for ${domain} changed before token refresh started; please repeat the operation.`
         );
       }
       entry.snapshotTaken = true;

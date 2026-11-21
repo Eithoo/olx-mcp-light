@@ -1983,6 +1983,177 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           )
         ).toHaveLength(3);
       });
+
+      it('resumes keyed 409 fallback send directly with the same message_id after a 500, rejects mismatched text, and does not persist unkeyed fallbacks', async () => {
+        // 1. Keyed Call #1: POST /api/conversations -> 409, GET lookup -> conv-fb-1,
+        //    POST /api/conversations/conv-fb-1/messages -> 500 (not auto-retried)
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'already exists' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'conv-fb-1' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 500,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'upstream failure' }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487700',
+            text: 'Keyed fallback message',
+            domain: 'olx.pl',
+            idempotencyKey: 'fb-retry-1',
+          })
+        ).rejects.toMatchObject({ statusCode: 500 });
+
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        const firstFallbackCall = mockRequester.mock.calls[2]![0];
+        expect(firstFallbackCall.url).toBe(
+          'https://api.chat.olx.pl/api/conversations/conv-fb-1/messages'
+        );
+        const firstFallbackMsgId = (
+          JSON.parse(firstFallbackCall.body as string) as { message: { message_id: string } }
+        ).message.message_id;
+
+        // Mismatched text on Call #2 throws INVALID_PARAMETERS without hitting network
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487700',
+            text: 'Different fallback message',
+            domain: 'olx.pl',
+            idempotencyKey: 'fb-retry-1',
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+
+        // Call #2 with same key & text skips create and lookup, directly calls fallback POST with same message_id
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'msg-fb-ok',
+              conversation_id: 'conv-fb-1',
+              text: 'Keyed fallback message',
+            },
+          }),
+        });
+
+        const resumedFallback = await messagingService.sendMessage({
+          listingId: '1009487700',
+          text: 'Keyed fallback message',
+          domain: 'olx.pl',
+          idempotencyKey: 'fb-retry-1',
+        });
+
+        expect(resumedFallback.threadId).toBe('conv-fb-1');
+        expect(resumedFallback.id).toBe('msg-fb-ok');
+        expect(mockRequester).toHaveBeenCalledTimes(4);
+        const resumedCall = mockRequester.mock.calls[3]![0];
+        expect(resumedCall.method).toBe('POST');
+        expect(resumedCall.url).toBe(
+          'https://api.chat.olx.pl/api/conversations/conv-fb-1/messages'
+        );
+        const resumedMsgId = (
+          JSON.parse(resumedCall.body as string) as { message: { message_id: string } }
+        ).message.message_id;
+        expect(resumedMsgId).toBe(firstFallbackMsgId);
+
+        // 2. Unkeyed 409 -> 500 fallback must NOT skip POST /api/conversations on a subsequent call
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'already exists' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'conv-fb-unkeyed' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 500,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'upstream failure' }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487701',
+            text: 'Unkeyed fallback message',
+            domain: 'olx.pl',
+          })
+        ).rejects.toMatchObject({ statusCode: 500 });
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'msg-unkeyed-fresh',
+              conversation_id: 'conv-unkeyed-fresh',
+              text: 'Unkeyed fallback message',
+            },
+          }),
+        });
+
+        const subsequentUnkeyed = await messagingService.sendMessage({
+          listingId: '1009487701',
+          text: 'Unkeyed fallback message',
+          domain: 'olx.pl',
+        });
+
+        expect(subsequentUnkeyed.id).toBe('msg-unkeyed-fresh');
+        expect(mockRequester.mock.calls[7]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations'
+        );
+      });
+
+      it('clones cached NormalizedMessage and attachments so caller mutations do not corrupt idempotent cache hits', async () => {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'msg-clone-1',
+              conversation_id: 'conv-clone-1',
+              text: 'Clone check',
+              attachments: [{ name: 'photo.jpg', url: 'https://cdn.olx.pl/photo.jpg' }],
+            },
+          }),
+        });
+
+        const first = await messagingService.sendMessage({
+          listingId: '1009487702',
+          text: 'Clone check',
+          domain: 'olx.pl',
+          idempotencyKey: 'clone-cache-1',
+        });
+
+        // Mutate the returned object and its attachment in place
+        first.threadId = 'mutated-thread';
+        first.attachments[0]!.url = 'https://mutated.example/evil.jpg';
+
+        const second = await messagingService.sendMessage({
+          listingId: '1009487702',
+          text: 'Clone check',
+          domain: 'olx.pl',
+          idempotencyKey: 'clone-cache-1',
+        });
+
+        expect(second.threadId).toBe('conv-clone-1');
+        expect(second.attachments).toEqual([
+          { name: 'photo.jpg', url: 'https://cdn.olx.pl/photo.jpg' },
+        ]);
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+      });
     });
   });
 });

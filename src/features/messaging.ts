@@ -79,6 +79,17 @@ interface PendingFinalizationEntry {
 }
 
 /**
+ * Cached uncompleted fallback `POST /api/conversations/{id}/messages` send
+ * awaiting caller retry after an existing conversation was discovered.
+ */
+interface PendingFallbackSendEntry {
+  existingThreadId: string;
+  fallbackMessageId: string;
+  text: string;
+  expiresAt: number;
+}
+
+/**
  * Paginated thread list envelope returned by `MessagingService.listThreads`.
  */
 export interface ListThreadsResult {
@@ -111,6 +122,7 @@ export class MessagingService {
   private readonly authManager: AuthManager;
   private readonly adapterRegistry: AdapterRegistry;
   private readonly pendingFinalizations = new Map<string, PendingFinalizationEntry>();
+  private readonly pendingFallbackSends = new Map<string, PendingFallbackSendEntry>();
   private readonly inFlightOperations = new Map<
     string,
     { text: string; promise: Promise<NormalizedMessage> }
@@ -373,6 +385,7 @@ export class MessagingService {
       );
     }
     const cleanIdempotencyKey = idempotencyKey?.trim() || undefined;
+    const isKeyed = Boolean(cleanIdempotencyKey);
 
     const executeListingSend = async (
       operationId: string,
@@ -384,8 +397,9 @@ export class MessagingService {
         | undefined;
       let initialFinalizationKey: string | undefined;
 
-      const messageId = crypto.randomUUID();
-      const fallbackMessageId = crypto.randomUUID();
+      const messageId: string = crypto.randomUUID();
+      let activeFallbackMessageId: string = crypto.randomUUID();
+      let activeFallbackExpiresAt: number | undefined;
 
       return this.authManager.withAuth(effectiveDomain, async (accessToken, initialGeneration) => {
         const callbackStartGen =
@@ -414,7 +428,8 @@ export class MessagingService {
         };
 
         const sendToExistingConversation = async (
-          threadId: string
+          threadId: string,
+          fallbackMsgId: string
         ): Promise<NormalizedMessage> => {
           const fallbackResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
             url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`,
@@ -425,21 +440,45 @@ export class MessagingService {
             json: {
               message: {
                 text: cleanText,
-                message_id: fallbackMessageId,
+                message_id: fallbackMsgId,
                 attachments: [],
               },
             },
           });
+          if (
+            isKeyed &&
+            this.pendingFallbackSends.get(finalizationKey)?.fallbackMessageId === fallbackMsgId
+          ) {
+            this.pendingFallbackSends.delete(finalizationKey);
+          }
           return this.normalizeU2uMessage(
             fallbackResponse,
             threadId,
             cleanText,
-            fallbackMessageId
+            fallbackMsgId
           );
         };
 
+        if (cachedExistingThreadId === undefined && isKeyed) {
+          const pendingFallback = this.getValidBoundedEntry(
+            this.pendingFallbackSends,
+            finalizationKey
+          );
+          if (pendingFallback) {
+            if (pendingFallback.text !== cleanText) {
+              throw new OlxError(
+                'Idempotency key was already used with different message text for this listing.',
+                'INVALID_PARAMETERS'
+              );
+            }
+            cachedExistingThreadId = pendingFallback.existingThreadId;
+            activeFallbackMessageId = pendingFallback.fallbackMessageId;
+            activeFallbackExpiresAt = pendingFallback.expiresAt;
+          }
+        }
+
         if (cachedExistingThreadId !== undefined) {
-          return sendToExistingConversation(cachedExistingThreadId);
+          return sendToExistingConversation(cachedExistingThreadId, activeFallbackMessageId);
         }
 
         const deleteIfOwned = (key: string | undefined, ownerMsgId: string): void => {
@@ -554,7 +593,17 @@ export class MessagingService {
             }
 
             cachedExistingThreadId = existingThreadId;
-            return sendToExistingConversation(existingThreadId);
+            if (isKeyed) {
+              activeFallbackExpiresAt ??= Date.now() + PENDING_FINALIZATION_TTL_MS;
+              this.setPendingFallbackSend(
+                finalizationKey,
+                existingThreadId,
+                activeFallbackMessageId,
+                cleanText,
+                activeFallbackExpiresAt
+              );
+            }
+            return sendToExistingConversation(existingThreadId, activeFallbackMessageId);
           }
           throw error;
         }
@@ -585,7 +634,7 @@ export class MessagingService {
           'INVALID_PARAMETERS'
         );
       }
-      return completed.result;
+      return this.cloneNormalizedMessage(completed.result);
     }
 
     const existingInFlight = this.inFlightOperations.get(operationKey);
@@ -596,7 +645,7 @@ export class MessagingService {
           'INVALID_PARAMETERS'
         );
       }
-      return existingInFlight.promise;
+      return existingInFlight.promise.then((res) => this.cloneNormalizedMessage(res));
     }
 
     let trackedPromise!: Promise<NormalizedMessage>;
@@ -667,6 +716,17 @@ export class MessagingService {
   }
 
   /**
+   * Returns a shallow-cloned `NormalizedMessage` with cloned attachment entries
+   * so caller mutations cannot corrupt cached idempotent results.
+   */
+  private cloneNormalizedMessage(msg: NormalizedMessage): NormalizedMessage {
+    return {
+      ...msg,
+      attachments: msg.attachments.map((attachment) => ({ ...attachment })),
+    };
+  }
+
+  /**
    * Stores a completed idempotent send entry with TTL pruning and bounded capacity.
    */
   private setCompletedIdempotentSend(key: string, text: string, result: NormalizedMessage): void {
@@ -674,8 +734,35 @@ export class MessagingService {
     this.pruneAndEvictForSet(this.completedIdempotentSends, key, now);
     this.completedIdempotentSends.set(key, {
       text,
-      result,
+      result: this.cloneNormalizedMessage(result),
       expiresAt: now + PENDING_FINALIZATION_TTL_MS,
+    });
+  }
+
+  /**
+   * Stores a pending fallback send entry with TTL pruning and bounded capacity.
+   */
+  private setPendingFallbackSend(
+    key: string,
+    existingThreadId: string,
+    fallbackMessageId: string,
+    text: string,
+    expiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS
+  ): void {
+    const now = Date.now();
+    if (expiresAt <= now) {
+      if (this.pendingFallbackSends.get(key)?.fallbackMessageId === fallbackMessageId) {
+        this.pendingFallbackSends.delete(key);
+      }
+      return;
+    }
+
+    this.pruneAndEvictForSet(this.pendingFallbackSends, key, now);
+    this.pendingFallbackSends.set(key, {
+      existingThreadId,
+      fallbackMessageId,
+      text,
+      expiresAt,
     });
   }
 
