@@ -230,20 +230,19 @@ describe('AuthManager & AuthStorage', () => {
       const result = await authManager.withAuth('olx.pl', op);
 
       expect(result).toBe('operation-result');
-      expect(op).toHaveBeenCalledWith('valid-token');
+      expect(op).toHaveBeenCalledWith('valid-token', 0);
       expect(op).toHaveBeenCalledTimes(1);
     });
 
     it('automatically refreshes token and retries once on HTTP 401', async () => {
-      const now = Date.now();
-      await authStorage.saveTokens({
-        domain: 'olx.pl',
-        accessToken: 'stale-token',
-        refreshToken: 'my-refresh-token',
-        tokenType: 'Bearer',
-        expiresAt: now + 300_000,
-        obtainedAt: now,
-      });
+      await authManager.completeLogin(
+        {
+          accessToken: 'stale-token',
+          refreshToken: 'my-refresh-token',
+        },
+        'olx.pl'
+      );
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
 
       mockRequester.mockResolvedValueOnce({
         statusCode: 200,
@@ -267,11 +266,254 @@ describe('AuthManager & AuthStorage', () => {
 
       expect(result).toEqual({ data: 'success-after-refresh' });
       expect(op).toHaveBeenCalledTimes(2);
-      expect(op).toHaveBeenNthCalledWith(1, 'stale-token');
-      expect(op).toHaveBeenNthCalledWith(2, 'new-fresh-token-401-recovery');
+      expect(op).toHaveBeenNthCalledWith(1, 'stale-token', 1);
+      expect(op).toHaveBeenNthCalledWith(2, 'new-fresh-token-401-recovery', 1);
 
       const stored = await authStorage.getTokens('olx.pl');
       expect(stored?.accessToken).toBe('new-fresh-token-401-recovery');
+    });
+
+    it('aborts 401 refresh with OlxAuthError before /oauth2/token POST when replacement completeLogin holds withCredentialLock', async () => {
+      await authManager.completeLogin(
+        {
+          accessToken: 'initial-token',
+          refreshToken: 'initial-refresh-token',
+        },
+        'olx.pl'
+      );
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
+
+      let releaseOp!: () => void;
+      const opGate = new Promise<void>((resolve) => {
+        releaseOp = resolve;
+      });
+      let notifyOpStarted!: () => void;
+      const opStarted = new Promise<void>((resolve) => {
+        notifyOpStarted = resolve;
+      });
+
+      const op = vi.fn().mockImplementationOnce(async () => {
+        notifyOpStarted();
+        await opGate;
+        throw new OlxApiError('Unauthorized', 401, 'https://www.olx.pl/api/v1/users/me');
+      });
+
+      const withAuthPromise = authManager.withAuth('olx.pl', op);
+      await opStarted;
+
+      let releaseSave!: () => void;
+      const saveGate = new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      let notifySaveEntered!: () => void;
+      const saveEntered = new Promise<void>((resolve) => {
+        notifySaveEntered = resolve;
+      });
+
+      const originalSaveTokens = authStorage.saveTokens.bind(authStorage);
+      const saveSpy = vi
+        .spyOn(authStorage, 'saveTokens')
+        .mockImplementationOnce(async (tokens) => {
+          notifySaveEntered();
+          await saveGate;
+          return originalSaveTokens(tokens);
+        });
+
+      const replacementPromise = authManager.completeLogin(
+        {
+          accessToken: 'replacement-token',
+          refreshToken: 'replacement-refresh-token',
+        },
+        'olx.pl'
+      );
+      await saveEntered;
+
+      // Replacement login holds withCredentialLock before bumping generation; trigger 401 now
+      releaseOp();
+      // Allow withAuth's 401 handler to queue behind withCredentialLock before releasing saveTokens
+      await Promise.resolve();
+      await Promise.resolve();
+
+      releaseSave();
+      await replacementPromise;
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(2);
+
+      await expect(withAuthPromise).rejects.toThrow(
+        /Credentials for olx\.pl changed during the request/
+      );
+      expect(op).toHaveBeenCalledTimes(1);
+      expect(op).toHaveBeenNthCalledWith(1, 'initial-token', 1);
+      expect(mockRequester).not.toHaveBeenCalled();
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('replacement-token');
+      saveSpy.mockRestore();
+    });
+
+    it('evicts account A queued 401 refresh on completeLogin so account B refreshAccessToken succeeds using account B refresh token', async () => {
+      await authManager.completeLogin(
+        {
+          accessToken: 'account-a-token',
+          refreshToken: 'account-a-refresh',
+        },
+        'olx.pl'
+      );
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
+
+      let releaseOp!: () => void;
+      const opGate = new Promise<void>((resolve) => {
+        releaseOp = resolve;
+      });
+      let notifyOpStarted!: () => void;
+      const opStarted = new Promise<void>((resolve) => {
+        notifyOpStarted = resolve;
+      });
+
+      const opA = vi.fn().mockImplementationOnce(async () => {
+        notifyOpStarted();
+        await opGate;
+        throw new OlxApiError('Unauthorized', 401, 'https://www.olx.pl/api/v1/users/me');
+      });
+
+      const withAuthPromise = authManager.withAuth('olx.pl', opA);
+      await opStarted;
+
+      let releaseSave!: () => void;
+      const saveGate = new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      let notifySaveEntered!: () => void;
+      const saveEntered = new Promise<void>((resolve) => {
+        notifySaveEntered = resolve;
+      });
+
+      const originalSaveTokens = authStorage.saveTokens.bind(authStorage);
+      const saveSpy = vi
+        .spyOn(authStorage, 'saveTokens')
+        .mockImplementationOnce(async (tokens) => {
+          notifySaveEntered();
+          await saveGate;
+          return originalSaveTokens(tokens);
+        });
+
+      const replacementPromise = authManager.completeLogin(
+        {
+          accessToken: 'account-b-token',
+          refreshToken: 'account-b-refresh',
+        },
+        'olx.pl'
+      );
+      await saveEntered;
+
+      // Account A hits 401 while account B's completeLogin holds withCredentialLock (snapshotTaken === false)
+      releaseOp();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-b-refreshed-token',
+          refresh_token: 'account-b-rotated-refresh',
+          expires_in: 3600,
+        }),
+      });
+
+      releaseSave();
+      await replacementPromise;
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(2);
+
+      // Account B immediately calls refreshAccessToken before/while A's queued lock unwinds
+      const refreshBPromise = authManager.refreshAccessToken('olx.pl');
+
+      await expect(withAuthPromise).rejects.toThrow(OlxAuthError);
+      const refreshedB = await refreshBPromise;
+
+      expect(refreshedB.accessToken).toBe('account-b-refreshed-token');
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+      const tokenReq = mockRequester.mock.calls[0]![0];
+      expect(tokenReq.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(tokenReq.body).toContain('refresh_token=account-b-refresh');
+      expect(tokenReq.body).not.toContain('account-a-refresh');
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('account-b-refreshed-token');
+      saveSpy.mockRestore();
+    });
+
+    it('evicts account A queued public refreshAccessToken on completeLogin without making a duplicate /oauth2/token POST for account B', async () => {
+      await authManager.completeLogin(
+        {
+          accessToken: 'account-a-token',
+          refreshToken: 'account-a-refresh',
+        },
+        'olx.pl'
+      );
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
+
+      let releaseSave!: () => void;
+      const saveGate = new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      let notifySaveEntered!: () => void;
+      const saveEntered = new Promise<void>((resolve) => {
+        notifySaveEntered = resolve;
+      });
+
+      const originalSaveTokens = authStorage.saveTokens.bind(authStorage);
+      const saveSpy = vi
+        .spyOn(authStorage, 'saveTokens')
+        .mockImplementationOnce(async (tokens) => {
+          notifySaveEntered();
+          await saveGate;
+          return originalSaveTokens(tokens);
+        });
+
+      const replacementPromise = authManager.completeLogin(
+        {
+          accessToken: 'account-b-token',
+          refreshToken: 'account-b-refresh',
+        },
+        'olx.pl'
+      );
+      await saveEntered;
+
+      // Account A calls public refreshAccessToken (no expectedGeneration) while B holds withCredentialLock
+      const refreshAPromise = authManager.refreshAccessToken('olx.pl');
+      await Promise.resolve();
+      await Promise.resolve();
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'account-b-refreshed-token',
+          refresh_token: 'account-b-rotated-refresh',
+          expires_in: 3600,
+        }),
+      });
+
+      releaseSave();
+      await replacementPromise;
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(2);
+
+      // Account B immediately calls refreshAccessToken before/while A's queued lock unwinds
+      const refreshBPromise = authManager.refreshAccessToken('olx.pl');
+
+      await expect(refreshAPromise).rejects.toThrow(OlxAuthError);
+      const refreshedB = await refreshBPromise;
+
+      expect(refreshedB.accessToken).toBe('account-b-refreshed-token');
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+      const tokenReq = mockRequester.mock.calls[0]![0];
+      expect(tokenReq.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(tokenReq.body).toContain('refresh_token=account-b-refresh');
+      expect(tokenReq.body).not.toContain('account-a-refresh');
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('account-b-refreshed-token');
+      saveSpy.mockRestore();
     });
 
     it('propagates non-401 errors without attempting refresh', async () => {

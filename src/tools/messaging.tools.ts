@@ -86,9 +86,20 @@ export function registerMessagingTools(
 
   server.tool(
     'send_message',
-    'Send a direct message in an existing OLX conversation thread.',
+    'Send a direct message in an existing OLX conversation thread (thread_id) or initiate a new conversation on an offer (listing_id).',
     {
-      thread_id: z.string().min(1).describe('Conversation thread ID'),
+      thread_id: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Existing conversation thread ID (provide either thread_id or listing_id)'),
+      listing_id: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          'Offer numeric ID or full listing URL to message the seller on (provide either thread_id or listing_id)'
+        ),
       text: z.string().min(1).max(4000).describe('Message text to send'),
       domain: z
         .string()
@@ -96,10 +107,27 @@ export function registerMessagingTools(
         .describe(
           'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
         ),
+      idempotency_key: z
+        .string()
+        .min(1)
+        .max(128)
+        .refine((val) => val.trim().length > 0, {
+          message: 'idempotency_key cannot be empty or whitespace-only.',
+        })
+        .optional()
+        .describe(
+          'Optional idempotency key (listing_id sends only; rejected when thread_id is set or whitespace-only) to deduplicate concurrent retries and resume incomplete post-create lookups, uncertain creates, or fallback sends. Process-local and bounded (5-minute TTL, max 100 entries; entries may be evicted sooner when full, after which retrying with the same key can send another message).'
+        ),
     },
-    async ({ thread_id, text, domain }) =>
+    async ({ thread_id, listing_id, text, domain, idempotency_key }) =>
       executeToolHandler(() =>
-        messagingService.sendMessage(thread_id, text, resolveSingleDomain(domain))
+        messagingService.sendMessage({
+          threadId: thread_id,
+          listingId: listing_id,
+          text,
+          domain: resolveSingleDomain(domain),
+          idempotencyKey: idempotency_key,
+        })
       )
   );
 }

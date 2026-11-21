@@ -113,6 +113,8 @@ interface RefreshWithGenerationResult {
 interface InFlightRefreshEntry {
   promise?: Promise<RefreshWithGenerationResult>;
   snapshotTaken: boolean;
+  queuedGeneration: number;
+  expectedGeneration?: number | undefined;
 }
 
 /**
@@ -136,18 +138,19 @@ export class AuthManager {
   /**
    * Returns the current credential generation counter for `domain`.
    */
-  private getCredentialGeneration(domain: OlxDomain): number {
+  public getCredentialGeneration(domain: OlxDomain): number {
     return this.credentialGenerations.get(domain) ?? 0;
   }
 
   /**
    * Increments the credential generation counter for `domain` when credentials are replaced or cleared,
-   * and evicts any already-snapshotted stale in-flight refresh promise for `domain`.
+   * and evicts any stale in-flight refresh entry (already snapshotted or queued in an earlier generation).
    */
   private bumpCredentialGeneration(domain: OlxDomain): void {
-    this.credentialGenerations.set(domain, this.getCredentialGeneration(domain) + 1);
+    const nextGen = this.getCredentialGeneration(domain) + 1;
+    this.credentialGenerations.set(domain, nextGen);
     const entry = this.inFlightRefreshes.get(domain);
-    if (entry?.snapshotTaken) {
+    if (entry && (entry.snapshotTaken || entry.queuedGeneration < nextGen)) {
       this.inFlightRefreshes.delete(domain);
     }
   }
@@ -610,22 +613,45 @@ export class AuthManager {
    * and returning both the resulting token set and the credential generation from the final lock scope.
    */
   private async refreshAccessTokenWithGeneration(
-    domain: OlxDomain
+    domain: OlxDomain,
+    expectedGeneration?: number
   ): Promise<RefreshWithGenerationResult> {
+    const currentGeneration = this.getCredentialGeneration(domain);
     const existingEntry = this.inFlightRefreshes.get(domain);
     if (existingEntry?.promise) {
-      return existingEntry.promise;
+      if (
+        expectedGeneration !== undefined &&
+        (existingEntry.queuedGeneration !== expectedGeneration ||
+          (existingEntry.expectedGeneration !== undefined &&
+            existingEntry.expectedGeneration !== expectedGeneration) ||
+          currentGeneration !== expectedGeneration)
+      ) {
+        throw new OlxAuthError(
+          `Credentials for ${domain} changed during the request; please repeat the operation.`
+        );
+      }
+      if (existingEntry.queuedGeneration !== currentGeneration) {
+        if (this.inFlightRefreshes.get(domain) === existingEntry) {
+          this.inFlightRefreshes.delete(domain);
+        }
+      } else {
+        return existingEntry.promise;
+      }
     }
 
     const entry: InFlightRefreshEntry = {
       snapshotTaken: false,
+      queuedGeneration: currentGeneration,
+      expectedGeneration,
     };
 
-    const refreshPromise = this.performTokenRefresh(domain, entry).finally(() => {
-      if (this.inFlightRefreshes.get(domain) === entry) {
-        this.inFlightRefreshes.delete(domain);
+    const refreshPromise = this.performTokenRefresh(domain, entry, expectedGeneration).finally(
+      () => {
+        if (this.inFlightRefreshes.get(domain) === entry) {
+          this.inFlightRefreshes.delete(domain);
+        }
       }
-    });
+    );
 
     entry.promise = refreshPromise;
     this.inFlightRefreshes.set(domain, entry);
@@ -640,12 +666,25 @@ export class AuthManager {
    */
   private async performTokenRefresh(
     domain: OlxDomain,
-    entry: InFlightRefreshEntry
+    entry: InFlightRefreshEntry,
+    expectedGeneration?: number
   ): Promise<RefreshWithGenerationResult> {
     const { startGeneration, existing } = await this.withCredentialLock(domain, async () => {
+      const expectedQueuedGen = expectedGeneration ?? entry.queuedGeneration;
+      const startGeneration = this.getCredentialGeneration(domain);
+      if (
+        this.inFlightRefreshes.get(domain) !== entry ||
+        startGeneration !== expectedQueuedGen
+      ) {
+        throw new OlxAuthError(
+          expectedGeneration !== undefined
+            ? `Credentials for ${domain} changed during the request; please repeat the operation.`
+            : `Authentication session for ${domain} changed before token refresh started; please repeat the operation.`
+        );
+      }
       entry.snapshotTaken = true;
       return {
-        startGeneration: this.getCredentialGeneration(domain),
+        startGeneration,
         existing: await this.storage.getTokens(domain),
       };
     });
@@ -733,44 +772,41 @@ export class AuthManager {
   }
 
   /**
-   * Executes an authenticated operation with a valid Bearer token, automatically
-   * refreshing the token and retrying once if the upstream API responds with HTTP 401.
+   * Executes an authenticated operation with a valid Bearer token and the captured credential
+   * generation, automatically refreshing the token and retrying once if the upstream API responds
+   * with HTTP 401.
    * Aborts the retry if credentials for `domain` were replaced or cleared during the request.
    */
   public async withAuth<T>(
     domain: OlxDomain,
-    operation: (accessToken: string) => Promise<T>
+    operation: (accessToken: string, generation: number) => Promise<T>
   ): Promise<T> {
-    const {
-      accessToken: token,
-      generation: initialGeneration,
-      switched,
-    } = await this.getValidAccessTokenWithGeneration(domain);
-    if (switched) {
+    const initial = await this.getValidAccessTokenWithGeneration(domain);
+    if (initial.switched) {
       throw new OlxAuthError(
         `Credentials for ${domain} changed during the request; please repeat the operation.`
       );
     }
     try {
-      return await operation(token);
+      return await operation(initial.accessToken, initial.generation);
     } catch (error) {
       if (error instanceof OlxApiError && error.statusCode === 401) {
-        if (this.getCredentialGeneration(domain) !== initialGeneration) {
+        if (this.getCredentialGeneration(domain) !== initial.generation) {
           throw new OlxAuthError(
             `Credentials for ${domain} changed during the request; please repeat the operation.`
           );
         }
         logger.warn(`Received 401 Unauthorized on ${domain}, attempting token refresh and retry`);
-        const refreshed = await this.refreshAccessTokenWithGeneration(domain);
+        const refreshed = await this.refreshAccessTokenWithGeneration(domain, initial.generation);
         if (
-          refreshed.generation !== initialGeneration ||
-          this.getCredentialGeneration(domain) !== initialGeneration
+          refreshed.generation !== initial.generation ||
+          this.getCredentialGeneration(domain) !== initial.generation
         ) {
           throw new OlxAuthError(
             `Credentials for ${domain} changed during the request; please repeat the operation.`
           );
         }
-        return await operation(refreshed.tokens.accessToken);
+        return await operation(refreshed.tokens.accessToken, refreshed.generation);
       }
       throw error;
     }
