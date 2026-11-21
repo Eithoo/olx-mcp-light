@@ -711,6 +711,115 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
 
         expect(mockRequester).not.toHaveBeenCalled();
       });
+
+      it('rejects non-OLX or non-HTTPS/credentialed listing URLs via validateOlxHttpsUrl even with -iid-12345', async () => {
+        await expect(
+          messagingService.sendMessage({
+            listingId: 'https://evil.com/d/oferta/test-iid-12345.html',
+            text: 'Hello',
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_LISTING_URL' });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: 'http://user:pass@www.olx.pl/d/oferta/test-iid-12345.html',
+            text: 'Hello',
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_LISTING_URL' });
+
+        expect(mockRequester).not.toHaveBeenCalled();
+      });
+
+      it('preserves message_id idempotency and caches resolved offerId across withAuth 401 retry', async () => {
+        mockRequester
+          // 1. Adapter resolveOfferId HTML fetch for legacy URL
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'text/html' },
+            body: '<html><script>window.__PRERENDERED_STATE__="{\\"ad\\":{\\"ad\\":{\\"id\\":777888999}}}";</script></html>',
+          })
+          // 2. First POST /api/conversations returns 401
+          .mockResolvedValueOnce({
+            statusCode: 401,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'unauthorized' }),
+          })
+          // 3. Token refresh at /oauth2/token
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              access_token: 'refreshed-chat-token',
+              refresh_token: 'new-refresh-token',
+              expires_in: 3600,
+            }),
+          })
+          // 4. Retried POST /api/conversations succeeds
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: 'conv-retry-1',
+                messages: [{ id: 'msg-retry-1', text: 'Retry test' }],
+              },
+            }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: 'https://www.olx.pl/d/oferta/stary-CID99-IDretry1.html',
+          text: 'Retry test',
+        });
+
+        expect(sent.threadId).toBe('conv-retry-1');
+        // Total 4 calls: HTML resolve (once!), 401 POST, token refresh, retried POST
+        expect(mockRequester).toHaveBeenCalledTimes(4);
+
+        const firstPostBody = JSON.parse(mockRequester.mock.calls[1]![0].body as string) as {
+          message: { message_id: string };
+        };
+        const retriedPostBody = JSON.parse(mockRequester.mock.calls[3]![0].body as string) as {
+          message: { message_id: string };
+        };
+        expect(retriedPostBody.message.message_id).toBe(firstPostBody.message.message_id);
+      });
+
+      it('handles null/non-array attachments, fallback existingThreadId, and read_at="" with is_read=true', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'exists' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'existing-conv-88' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: 'msg-fallback-88',
+                text: 'Fallback check',
+                read_at: '',
+                is_read: true,
+                attachments: [null, { name: 'valid.png', url: 'https://cdn.olx.pl/valid.png' }],
+              },
+            }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Fallback check',
+          domain: 'olx.pl',
+        });
+
+        expect(sent.threadId).toBe('existing-conv-88');
+        expect(sent.isRead).toBe(true);
+        expect(sent.attachments).toEqual([{ name: 'valid.png', url: 'https://cdn.olx.pl/valid.png' }]);
+      });
     });
   });
 });

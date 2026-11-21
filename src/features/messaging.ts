@@ -24,7 +24,7 @@ import type {
   NormalizedThreadMessagesResult,
   NormalizedThreadSummary,
 } from '../types/domain.js';
-import { extractDomainFromUrl, parseListingIdOrUrl } from '../utils/formatters.js';
+import { parseListingIdOrUrl, validateOlxHttpsUrl } from '../utils/formatters.js';
 
 /**
  * Options for `MessagingService.sendMessage`, supporting either an existing `threadId`
@@ -268,17 +268,19 @@ export class MessagingService {
     cleanText: string,
     domain: OlxDomain
   ): Promise<NormalizedMessage> {
-    const effectiveDomain = extractDomainFromUrl(cleanListingId) ?? domain;
+    const parsed = parseListingIdOrUrl(cleanListingId);
+    const looksLikeHttpUrl = /^https?:\/\//i.test(cleanListingId);
+    let effectiveDomain = domain;
 
-    return this.authManager.withAuth(effectiveDomain, async (accessToken) => {
-      const parsed = parseListingIdOrUrl(cleanListingId);
-      const offerId =
-        parsed.numericId ??
-        (await this.adapterRegistry
-          .getAdapter(effectiveDomain)
-          .resolveOfferId(cleanListingId, effectiveDomain));
+    if (parsed.url || looksLikeHttpUrl) {
+      const validated = validateOlxHttpsUrl(parsed.url ?? cleanListingId);
+      effectiveDomain = validated.domain;
+    }
 
-      const trimmedOfferId = String(offerId).trim();
+    const validateNumericOffer = (
+      rawOfferId: string | number
+    ): { trimmedOfferId: string; numericOfferId: number } => {
+      const trimmedOfferId = String(rawOfferId).trim();
       const numericOfferId = Number(trimmedOfferId);
       if (
         !/^\d+$/.test(trimmedOfferId) ||
@@ -290,7 +292,27 @@ export class MessagingService {
           'INVALID_PARAMETERS'
         );
       }
+      return { trimmedOfferId, numericOfferId };
+    };
 
+    let cachedOfferId =
+      !parsed.url && parsed.numericId ? validateNumericOffer(parsed.numericId) : undefined;
+    if (parsed.url && parsed.numericId) {
+      cachedOfferId = validateNumericOffer(parsed.numericId);
+    }
+
+    const messageId = crypto.randomUUID();
+    const fallbackMessageId = crypto.randomUUID();
+
+    return this.authManager.withAuth(effectiveDomain, async (accessToken) => {
+      if (!cachedOfferId) {
+        const resolved = await this.adapterRegistry
+          .getAdapter(effectiveDomain)
+          .resolveOfferId(cleanListingId, effectiveDomain);
+        cachedOfferId = validateNumericOffer(resolved);
+      }
+
+      const { trimmedOfferId, numericOfferId } = cachedOfferId;
       const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
       const chatHeaders: Record<string, string> = {
         Authorization: `Bearer ${accessToken}`,
@@ -302,11 +324,14 @@ export class MessagingService {
 
       const messagePayload = {
         text: cleanText,
-        message_id: crypto.randomUUID(),
+        message_id: messageId,
         attachments: [],
       };
 
       let rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
+      let fallbackThreadId = trimmedOfferId;
+      let usedMessageId = messageId;
+
       try {
         rawResponse = await this.httpClient.requestJson<
           { data?: U2uChatMessagePayload } | U2uChatMessagePayload
@@ -341,25 +366,27 @@ export class MessagingService {
           });
 
           const existingRawId = lookup?.data?.[0]?.id;
-          const existingId =
+          const existingThreadId =
             existingRawId !== undefined && existingRawId !== null
               ? String(existingRawId).trim()
               : '';
-          if (!existingId) {
+          if (!existingThreadId) {
             throw error;
           }
 
+          fallbackThreadId = existingThreadId;
+          usedMessageId = fallbackMessageId;
           rawResponse = await this.httpClient.requestJson<
             { data?: U2uChatMessagePayload } | U2uChatMessagePayload
           >({
-            url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(existingId)}/messages`,
+            url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(existingThreadId)}/messages`,
             method: 'POST',
             domain: effectiveDomain,
             headers: chatHeaders,
             json: {
               message: {
                 text: cleanText,
-                message_id: crypto.randomUUID(),
+                message_id: fallbackMessageId,
                 attachments: [],
               },
             },
@@ -369,7 +396,7 @@ export class MessagingService {
         }
       }
 
-      return this.normalizeU2uMessage(rawResponse, trimmedOfferId, cleanText);
+      return this.normalizeU2uMessage(rawResponse, fallbackThreadId, cleanText, usedMessageId);
     });
   }
 
@@ -380,19 +407,28 @@ export class MessagingService {
   private normalizeU2uMessage(
     rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload,
     fallbackThreadId: string,
-    fallbackText: string
+    fallbackText: string,
+    fallbackMessageId?: string
   ): NormalizedMessage {
     const payload =
       rawResponse && typeof rawResponse === 'object' && 'data' in rawResponse && rawResponse.data
         ? rawResponse.data
         : (rawResponse as U2uChatMessagePayload);
 
-    const mapAttachments = (
-      raw?: Array<{ name?: string; url?: string }>
-    ): Array<{ name?: string; url: string }> =>
-      (raw ?? [])
-        .filter((a): a is { name?: string; url: string } => typeof a.url === 'string')
+    const mapAttachments = (raw?: unknown): Array<{ name?: string; url: string }> => {
+      if (!Array.isArray(raw)) {
+        return [];
+      }
+      return raw
+        .filter(
+          (a): a is { name?: string; url: string } =>
+            Boolean(a && typeof a === 'object' && typeof (a as { url?: unknown }).url === 'string')
+        )
         .map((a) => ({ name: a.name, url: a.url }));
+    };
+
+    const isMessageRead = (readAt: unknown, isRead: unknown): boolean =>
+      (typeof readAt === 'string' ? readAt.trim().length > 0 : Boolean(readAt)) || Boolean(isRead);
 
     if (payload && Array.isArray(payload.messages)) {
       const lastMsg = payload.messages[payload.messages.length - 1];
@@ -400,12 +436,14 @@ export class MessagingService {
         payload.id ?? payload.conversation_id ?? payload.thread_id ?? fallbackThreadId
       );
       return {
-        id: String(lastMsg?.id ?? lastMsg?.message_id ?? `sent-${Date.now()}`),
+        id: String(
+          lastMsg?.id ?? lastMsg?.message_id ?? fallbackMessageId ?? `sent-${Date.now()}`
+        ),
         threadId,
         sender: 'me',
         text: lastMsg?.text ?? fallbackText,
         createdAt: lastMsg?.created_at ?? new Date().toISOString(),
-        isRead: Boolean(lastMsg?.read_at ?? lastMsg?.is_read),
+        isRead: isMessageRead(lastMsg?.read_at, lastMsg?.is_read),
         attachments: mapAttachments(lastMsg?.attachments),
       };
     }
@@ -414,12 +452,12 @@ export class MessagingService {
       payload?.conversation_id ?? payload?.thread_id ?? fallbackThreadId
     );
     return {
-      id: String(payload?.id ?? payload?.message_id ?? `sent-${Date.now()}`),
+      id: String(payload?.id ?? payload?.message_id ?? fallbackMessageId ?? `sent-${Date.now()}`),
       threadId,
       sender: 'me',
       text: payload?.text ?? fallbackText,
       createdAt: payload?.created_at ?? new Date().toISOString(),
-      isRead: Boolean(payload?.read_at ?? payload?.is_read),
+      isRead: isMessageRead(payload?.read_at, payload?.is_read),
       attachments: mapAttachments(payload?.attachments),
     };
   }
