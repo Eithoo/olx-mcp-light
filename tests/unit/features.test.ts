@@ -3372,6 +3372,315 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           vi.useRealTimers();
         }
       });
+
+      it('renews keyed pendingFallbackSends on 401 when token refresh fails late at second 301 so retry at second 361 resumes without re-POSTing /api/conversations', async () => {
+        vi.useFakeTimers();
+        try {
+          const baseTime = Date.now();
+          vi.setSystemTime(baseTime);
+
+          await authStorage.saveTokens({
+            domain: 'olx.pl',
+            accessToken: validToken,
+            refreshToken: 'test-refresh-token',
+            tokenType: 'Bearer',
+            expiresAt: baseTime + 3600_000,
+            obtainedAt: baseTime,
+          });
+
+          mockRequester
+            .mockResolvedValueOnce({
+              statusCode: 409,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ error: 'conversation already exists' }),
+            })
+            .mockResolvedValueOnce({
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ data: [{ id: 'conv-fb-401' }] }),
+            })
+            .mockResolvedValueOnce({
+              statusCode: 500,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ error: 'initial fallback 500' }),
+            });
+
+          await expect(
+            messagingService.sendMessage({
+              listingId: '1009487738',
+              text: 'Fallback 401 renewal',
+              domain: 'olx.pl',
+              idempotencyKey: 'fallback-401-renew-1',
+            })
+          ).rejects.toMatchObject({ statusCode: 500 });
+
+          const firstFallbackMsgId = (
+            JSON.parse(mockRequester.mock.calls[2]![0].body as string) as {
+              message: { message_id: string };
+            }
+          ).message.message_id;
+
+          // Resume near TTL expiry (second 299), then hit 401 at second 301 and fail token refresh
+          vi.setSystemTime(baseTime + 299_000);
+          mockRequester
+            .mockImplementationOnce(async () => {
+              vi.advanceTimersByTime(2_000);
+              return {
+                statusCode: 401,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ error: 'unauthorized' }),
+              };
+            })
+            .mockResolvedValueOnce({
+              statusCode: 500,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ error: 'token refresh failed' }),
+            });
+
+          await expect(
+            messagingService.sendMessage({
+              listingId: '1009487738',
+              text: 'Fallback 401 renewal',
+              domain: 'olx.pl',
+              idempotencyKey: 'fallback-401-renew-1',
+            })
+          ).rejects.toBeInstanceOf(OlxAuthError);
+
+          expect(mockRequester.mock.calls[4]![0].url).toContain('/oauth2/token');
+          const secondAttemptFallbackMsgId = (
+            JSON.parse(mockRequester.mock.calls[3]![0].body as string) as {
+              message: { message_id: string };
+            }
+          ).message.message_id;
+          expect(secondAttemptFallbackMsgId).toBe(firstFallbackMsgId);
+
+          // Retry at second 361 (well past initial 300s TTL) -> still resumes saved threadId + fallbackMessageId
+          vi.setSystemTime(baseTime + 361_000);
+          mockRequester.mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: 'srv-msg-fb-401-ok',
+                conversation_id: 'conv-fb-401',
+                text: 'Fallback 401 renewal',
+              },
+            }),
+          });
+
+          const recovered = await messagingService.sendMessage({
+            listingId: '1009487738',
+            text: 'Fallback 401 renewal',
+            domain: 'olx.pl',
+            idempotencyKey: 'fallback-401-renew-1',
+          });
+
+          expect(recovered.threadId).toBe('conv-fb-401');
+          expect(recovered.id).toBe('srv-msg-fb-401-ok');
+          expect(mockRequester).toHaveBeenCalledTimes(6);
+          expect(mockRequester.mock.calls[5]![0].method).toBe('POST');
+          expect(mockRequester.mock.calls[5]![0].url).toBe(
+            'https://api.chat.olx.pl/api/conversations/conv-fb-401/messages'
+          );
+          const finalFallbackMsgId = (
+            JSON.parse(mockRequester.mock.calls[5]![0].body as string) as {
+              message: { message_id: string };
+            }
+          ).message.message_id;
+          expect(finalFallbackMsgId).toBe(firstFallbackMsgId);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('preserves keyed pendingFallbackSends when an uncertain fallback send later hits 429', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'conversation already exists' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'conv-fb-429' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 500,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'initial fallback 500' }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487739',
+            text: 'Fallback 429 after uncertain',
+            domain: 'olx.pl',
+            idempotencyKey: 'fallback-429-1',
+          })
+        ).rejects.toMatchObject({ statusCode: 500 });
+
+        const firstFallbackMsgId = (
+          JSON.parse(mockRequester.mock.calls[2]![0].body as string) as {
+            message: { message_id: string };
+          }
+        ).message.message_id;
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 429,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ error: 'too many requests' }),
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487739',
+            text: 'Fallback 429 after uncertain',
+            domain: 'olx.pl',
+            idempotencyKey: 'fallback-429-1',
+          })
+        ).rejects.toMatchObject({
+          name: 'OlxApiError',
+          statusCode: 429,
+        });
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'srv-msg-fb-429-ok',
+              conversation_id: 'conv-fb-429',
+              text: 'Fallback 429 after uncertain',
+            },
+          }),
+        });
+
+        const recovered = await messagingService.sendMessage({
+          listingId: '1009487739',
+          text: 'Fallback 429 after uncertain',
+          domain: 'olx.pl',
+          idempotencyKey: 'fallback-429-1',
+        });
+
+        expect(recovered.threadId).toBe('conv-fb-429');
+        expect(recovered.id).toBe('srv-msg-fb-429-ok');
+        expect(mockRequester).toHaveBeenCalledTimes(5);
+        expect(mockRequester.mock.calls[3]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations/conv-fb-429/messages'
+        );
+        expect(mockRequester.mock.calls[4]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations/conv-fb-429/messages'
+        );
+        const thirdAttemptFallbackMsgId = (
+          JSON.parse(mockRequester.mock.calls[4]![0].body as string) as {
+            message: { message_id: string };
+          }
+        ).message.message_id;
+        expect(thirdAttemptFallbackMsgId).toBe(firstFallbackMsgId);
+      });
+
+      it('renews owned uncertain create record when late malformed lookup fails past TTL so retry at second 361 reconciles with original message_id', async () => {
+        vi.useFakeTimers();
+        try {
+          const baseTime = Date.now();
+          vi.setSystemTime(baseTime);
+
+          await authStorage.saveTokens({
+            domain: 'olx.pl',
+            accessToken: validToken,
+            refreshToken: 'test-refresh-token',
+            tokenType: 'Bearer',
+            expiresAt: baseTime + 3600_000,
+            obtainedAt: baseTime,
+          });
+
+          mockRequester.mockResolvedValueOnce({
+            statusCode: 500,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'initial 500' }),
+          });
+
+          await expect(
+            messagingService.sendMessage({
+              listingId: '1009487740',
+              text: 'Late malformed lookup renewal',
+              domain: 'olx.pl',
+              idempotencyKey: 'late-lookup-renew-1',
+            })
+          ).rejects.toMatchObject({ statusCode: 500 });
+
+          const originalMsgId = (
+            JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
+              message: { message_id: string };
+            }
+          ).message.message_id;
+
+          vi.setSystemTime(baseTime + 299_000);
+          mockRequester.mockImplementationOnce(async () => {
+            vi.advanceTimersByTime(3_000);
+            return {
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ data: [{}] }),
+            };
+          });
+
+          await expect(
+            messagingService.sendMessage({
+              listingId: '1009487740',
+              text: 'Late malformed lookup renewal',
+              domain: 'olx.pl',
+              idempotencyKey: 'late-lookup-renew-1',
+            })
+          ).rejects.toMatchObject({
+            name: 'OlxApiError',
+            statusCode: 502,
+          });
+
+          // Retry at second 361 (well past initial 300s TTL) -> retains original activeMessageId & reconciles with 0 duplicate POSTs
+          vi.setSystemTime(baseTime + 361_000);
+          mockRequester
+            .mockResolvedValueOnce({
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ data: [{ id: 'conv-late-lookup-1' }] }),
+            })
+            .mockResolvedValueOnce({
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                data: [
+                  {
+                    id: 'srv-msg-late-lookup-1',
+                    message_id: originalMsgId,
+                    text: 'Late malformed lookup renewal',
+                  },
+                ],
+              }),
+            });
+
+          const recovered = await messagingService.sendMessage({
+            listingId: '1009487740',
+            text: 'Late malformed lookup renewal',
+            domain: 'olx.pl',
+            idempotencyKey: 'late-lookup-renew-1',
+          });
+
+          expect(recovered.threadId).toBe('conv-late-lookup-1');
+          expect(recovered.id).toBe('srv-msg-late-lookup-1');
+          expect(recovered.text).toBe('Late malformed lookup renewal');
+          expect(mockRequester).toHaveBeenCalledTimes(4);
+          expect(mockRequester.mock.calls[1]![0].method).toBe('GET');
+          expect(mockRequester.mock.calls[2]![0].method).toBe('GET');
+          expect(mockRequester.mock.calls[3]![0].method).toBe('GET');
+          expect(mockRequester.mock.calls[3]![0].url).toBe(
+            'https://api.chat.olx.pl/api/conversations/conv-late-lookup-1/messages'
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      });
     });
   });
 });

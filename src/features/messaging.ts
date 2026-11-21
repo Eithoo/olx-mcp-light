@@ -97,6 +97,7 @@ interface PendingFallbackSendEntry {
   fallbackMessageId: string;
   text: string;
   expiresAt: number;
+  uncertain?: boolean | undefined;
 }
 
 /**
@@ -438,6 +439,7 @@ export class MessagingService {
       let adoptedReconcileThreadId: string | undefined;
       let activeFallbackMessageId: string = crypto.randomUUID();
       let activeFallbackExpiresAt: number | undefined;
+      let adoptedFallbackUncertain = false;
 
       return this.authManager.withAuth(effectiveDomain, async (accessToken, initialGeneration) => {
         const callbackStartGen =
@@ -494,17 +496,18 @@ export class MessagingService {
               );
             }
           } catch (error) {
-            if (error instanceof OlxApiError && error.statusCode === 401) {
-              throw error;
-            }
-
             if (isKeyed) {
-              if (
-                !(error instanceof OlxApiError) ||
-                error.statusCode === 0 ||
-                (error.statusCode >= 200 && error.statusCode < 300) ||
-                error.statusCode >= 500
-              ) {
+              const isUncertainFallbackError =
+                (error instanceof OlxApiError &&
+                  (error.statusCode === 401 ||
+                    error.statusCode === 429 ||
+                    error.statusCode === 0 ||
+                    (error.statusCode >= 200 && error.statusCode < 300) ||
+                    error.statusCode >= 500)) ||
+                !(error instanceof OlxApiError);
+
+              if (isUncertainFallbackError || adoptedFallbackUncertain) {
+                adoptedFallbackUncertain = true;
                 const currentFallback = this.pendingFallbackSends.get(finalizationKey);
                 if (!currentFallback || currentFallback.fallbackMessageId === fallbackMsgId) {
                   const renewedExpiresAt = Math.max(
@@ -517,12 +520,15 @@ export class MessagingService {
                     threadId,
                     fallbackMsgId,
                     cleanText,
-                    renewedExpiresAt
+                    renewedExpiresAt,
+                    true
                   );
                 }
               } else if (error.statusCode >= 400 && error.statusCode < 500) {
+                const currentFallback = this.pendingFallbackSends.get(finalizationKey);
                 if (
-                  this.pendingFallbackSends.get(finalizationKey)?.fallbackMessageId === fallbackMsgId
+                  currentFallback?.fallbackMessageId === fallbackMsgId &&
+                  !currentFallback.uncertain
                 ) {
                   this.pendingFallbackSends.delete(finalizationKey);
                 }
@@ -561,6 +567,9 @@ export class MessagingService {
             cachedExistingThreadId = pendingFallback.existingThreadId;
             activeFallbackMessageId = pendingFallback.fallbackMessageId;
             activeFallbackExpiresAt = pendingFallback.expiresAt;
+            if (pendingFallback.uncertain === true) {
+              adoptedFallbackUncertain = true;
+            }
           }
         }
 
@@ -679,23 +688,52 @@ export class MessagingService {
           }
 
           if (adoptedUncertainReconcile) {
-            const resolvedThreadId =
-              adoptedReconcileThreadId ??
-              (await this.lookupExistingConversationId(
-                chatBaseUrl,
-                effectiveDomain,
-                chatHeaders,
-                numericOfferId
-              ));
+            const renewUncertainCreateAttempt = (): void => {
+              const currentAttempt = this.pendingCreateAttempts.get(finalizationKey);
+              if (!currentAttempt || currentAttempt.messageId === activeMessageId) {
+                const freshExpiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS;
+                this.setPendingCreateAttempt(
+                  finalizationKey,
+                  activeMessageId,
+                  'uncertain',
+                  cleanText,
+                  currentAttempt
+                    ? Math.max(currentAttempt.expiresAt, freshExpiresAt)
+                    : freshExpiresAt
+                );
+              }
+            };
+
+            let resolvedThreadId: string | undefined;
+            try {
+              resolvedThreadId =
+                adoptedReconcileThreadId ??
+                (await this.lookupExistingConversationId(
+                  chatBaseUrl,
+                  effectiveDomain,
+                  chatHeaders,
+                  numericOfferId
+                ));
+            } catch (error) {
+              renewUncertainCreateAttempt();
+              throw error;
+            }
+
             if (resolvedThreadId) {
               adoptedReconcileThreadId = resolvedThreadId;
-              const confirmedMsg = await this.confirmCreatedMessageInConversation(
-                chatBaseUrl,
-                effectiveDomain,
-                chatHeaders,
-                resolvedThreadId,
-                activeMessageId
-              );
+              let confirmedMsg: U2uChatMessagePayload | undefined;
+              try {
+                confirmedMsg = await this.confirmCreatedMessageInConversation(
+                  chatBaseUrl,
+                  effectiveDomain,
+                  chatHeaders,
+                  resolvedThreadId,
+                  activeMessageId
+                );
+              } catch (error) {
+                renewUncertainCreateAttempt();
+                throw error;
+              }
               if (confirmedMsg) {
                 deleteCreateAttemptIfOwned(activeMessageId);
                 return this.normalizeU2uMessage(
@@ -705,6 +743,7 @@ export class MessagingService {
                   activeMessageId
                 );
               }
+              renewUncertainCreateAttempt();
               throw new OlxApiError(
                 `Conversation ${resolvedThreadId} exists for offer ${numericOfferId}, but message ${activeMessageId} could not be confirmed; keeping operation uncertain.`,
                 502,
@@ -968,7 +1007,8 @@ export class MessagingService {
     existingThreadId: string,
     fallbackMessageId: string,
     text: string,
-    expiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS
+    expiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS,
+    uncertain = false
   ): void {
     const now = Date.now();
     if (expiresAt <= now) {
@@ -984,6 +1024,7 @@ export class MessagingService {
       fallbackMessageId,
       text,
       expiresAt,
+      ...(uncertain ? { uncertain: true } : {}),
     });
   }
 
