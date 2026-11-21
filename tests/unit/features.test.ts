@@ -2953,6 +2953,284 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           'https://api.chat.olx.pl/api/conversations/conv-malformed-201/messages'
         );
       });
+
+      it('preserves a fresh uncertain TTL window when replaying after an empty GET /api/conversations lookup', async () => {
+        vi.useFakeTimers();
+        try {
+          const baseTime = Date.now();
+          vi.setSystemTime(baseTime);
+
+          await authStorage.saveTokens({
+            domain: 'olx.pl',
+            accessToken: validToken,
+            refreshToken: 'test-refresh-token',
+            tokenType: 'Bearer',
+            expiresAt: baseTime + 3600_000,
+            obtainedAt: baseTime,
+          });
+
+          mockRequester.mockResolvedValueOnce({
+            statusCode: 500,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'initial 500' }),
+          });
+
+          await expect(
+            messagingService.sendMessage({
+              listingId: '1009487734',
+              text: 'Replay TTL preserved',
+              domain: 'olx.pl',
+              idempotencyKey: 'replay-ttl-1',
+            })
+          ).rejects.toMatchObject({ statusCode: 500 });
+
+          const originalMsgId = (
+            JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
+              message: { message_id: string };
+            }
+          ).message.message_id;
+
+          vi.setSystemTime(baseTime + 299_000);
+
+          mockRequester
+            .mockImplementationOnce(async () => {
+              // Original 300s TTL expires while awaiting empty GET /api/conversations
+              vi.setSystemTime(baseTime + 301_000);
+              return {
+                statusCode: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ data: [] }),
+              };
+            })
+            .mockResolvedValueOnce({
+              statusCode: 500,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ error: 'replayed POST 500' }),
+            });
+
+          await expect(
+            messagingService.sendMessage({
+              listingId: '1009487734',
+              text: 'Replay TTL preserved',
+              domain: 'olx.pl',
+              idempotencyKey: 'replay-ttl-1',
+            })
+          ).rejects.toMatchObject({ statusCode: 500 });
+
+          const replayedPostMsgId = (
+            JSON.parse(mockRequester.mock.calls[2]![0].body as string) as {
+              message: { message_id: string };
+            }
+          ).message.message_id;
+          expect(replayedPostMsgId).toBe(originalMsgId);
+
+          // Advance well past original 300s window, still inside fresh replay window
+          vi.setSystemTime(baseTime + 361_000);
+
+          mockRequester
+            .mockResolvedValueOnce({
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ data: [{ id: 'conv-replay-ttl-1' }] }),
+            })
+            .mockResolvedValueOnce({
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                data: [
+                  {
+                    id: 'srv-msg-replay-ttl-1',
+                    message_id: originalMsgId,
+                    text: 'Replay TTL preserved',
+                  },
+                ],
+              }),
+            });
+
+          const recovered = await messagingService.sendMessage({
+            listingId: '1009487734',
+            text: 'Replay TTL preserved',
+            domain: 'olx.pl',
+            idempotencyKey: 'replay-ttl-1',
+          });
+
+          expect(recovered.threadId).toBe('conv-replay-ttl-1');
+          expect(recovered.id).toBe('srv-msg-replay-ttl-1');
+          expect(recovered.text).toBe('Replay TTL preserved');
+          expect(mockRequester).toHaveBeenCalledTimes(5);
+          expect(mockRequester.mock.calls[3]![0].method).toBe('GET');
+          expect(mockRequester.mock.calls[4]![0].method).toBe('GET');
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('rejects HTTP 200 error or invalid envelope on GET /api/conversations with 502 instead of re-POSTing, then reconciles on retry', async () => {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 500,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ error: 'initial 500' }),
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487735',
+            text: 'Lookup error preserves uncertain',
+            domain: 'olx.pl',
+            idempotencyKey: 'lookup-error-502-1',
+          })
+        ).rejects.toMatchObject({ statusCode: 500 });
+
+        const originalMsgId = (
+          JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
+            message: { message_id: string };
+          }
+        ).message.message_id;
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ error: { detail: 'temporary failure' } }),
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487735',
+            text: 'Lookup error preserves uncertain',
+            domain: 'olx.pl',
+            idempotencyKey: 'lookup-error-502-1',
+          })
+        ).rejects.toMatchObject({
+          name: 'OlxApiError',
+          statusCode: 502,
+        });
+        expect(mockRequester).toHaveBeenCalledTimes(2);
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487735',
+            text: 'Lookup error preserves uncertain',
+            domain: 'olx.pl',
+            idempotencyKey: 'lookup-error-502-1',
+          })
+        ).rejects.toMatchObject({
+          name: 'OlxApiError',
+          statusCode: 502,
+        });
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'conv-lookup-err-1' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 'srv-msg-lookup-err-1',
+                  message_id: originalMsgId,
+                  text: 'Lookup error preserves uncertain',
+                },
+              ],
+            }),
+          });
+
+        const recovered = await messagingService.sendMessage({
+          listingId: '1009487735',
+          text: 'Lookup error preserves uncertain',
+          domain: 'olx.pl',
+          idempotencyKey: 'lookup-error-502-1',
+        });
+
+        expect(recovered.threadId).toBe('conv-lookup-err-1');
+        expect(recovered.id).toBe('srv-msg-lookup-err-1');
+        expect(mockRequester).toHaveBeenCalledTimes(5);
+        expect(mockRequester.mock.calls[1]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[2]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[3]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[4]![0].method).toBe('GET');
+      });
+
+      it('throws OlxApiError(201) and preserves pendingFallbackSends when fallback POST returns HTTP 200 with an error body', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'conversation already exists' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'conv-fb-err-200' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: { detail: 'temporary failure' } }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487736',
+            text: 'Fallback error 200',
+            domain: 'olx.pl',
+            idempotencyKey: 'fallback-err-200-1',
+          })
+        ).rejects.toMatchObject({
+          name: 'OlxApiError',
+          statusCode: 201,
+          message: expect.stringContaining('error body with a 2xx status on fallback send'),
+        });
+
+        const firstFallbackMsgId = (
+          JSON.parse(mockRequester.mock.calls[2]![0].body as string) as {
+            message: { message_id: string };
+          }
+        ).message.message_id;
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'srv-msg-fb-err-ok',
+              conversation_id: 'conv-fb-err-200',
+              text: 'Fallback error 200',
+            },
+          }),
+        });
+
+        const resumed = await messagingService.sendMessage({
+          listingId: '1009487736',
+          text: 'Fallback error 200',
+          domain: 'olx.pl',
+          idempotencyKey: 'fallback-err-200-1',
+        });
+
+        expect(resumed.threadId).toBe('conv-fb-err-200');
+        expect(resumed.id).toBe('srv-msg-fb-err-ok');
+        expect(mockRequester).toHaveBeenCalledTimes(4);
+        expect(mockRequester.mock.calls[3]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[3]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations/conv-fb-err-200/messages'
+        );
+        const replayedFallbackMsgId = (
+          JSON.parse(mockRequester.mock.calls[3]![0].body as string) as {
+            message: { message_id: string };
+          }
+        ).message.message_id;
+        expect(replayedFallbackMsgId).toBe(firstFallbackMsgId);
+      });
     });
   });
 });

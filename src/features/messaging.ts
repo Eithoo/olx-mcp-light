@@ -135,6 +135,15 @@ const PENDING_FINALIZATION_TTL_MS = 5 * 60_000;
 const PENDING_FINALIZATION_MAX_ENTRIES = 100;
 
 /**
+ * Extracts a truthy/present `error` field from an object API response payload.
+ */
+function extractPayloadError(payload: unknown): unknown {
+  return payload && typeof payload === 'object' && 'error' in payload
+    ? (payload as { error?: unknown }).error
+    : undefined;
+}
+
+/**
  * Service managing buyer/seller chat threads and direct messages.
  */
 export class MessagingService {
@@ -474,6 +483,13 @@ export class MessagingService {
               },
             },
           });
+          if (extractPayloadError(fallbackResponse)) {
+            throw new OlxApiError(
+              'Chat API returned an error body with a 2xx status on fallback send.',
+              201,
+              `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`
+            );
+          }
           if (
             isKeyed &&
             this.pendingFallbackSends.get(finalizationKey)?.fallbackMessageId === fallbackMsgId
@@ -659,7 +675,7 @@ export class MessagingService {
               activeMessageId,
               'in_progress',
               cleanText,
-              existingAttempt?.expiresAt ?? Date.now() + PENDING_FINALIZATION_TTL_MS
+              Date.now() + PENDING_FINALIZATION_TTL_MS
             );
           } else if (!existingAttempt) {
             this.setPendingCreateAttempt(
@@ -689,11 +705,7 @@ export class MessagingService {
               },
             },
           });
-          const responseError =
-            rawResponse && typeof rawResponse === 'object' && 'error' in rawResponse
-              ? (rawResponse as { error?: unknown }).error
-              : undefined;
-          if (responseError) {
+          if (extractPayloadError(rawResponse)) {
             throw new OlxApiError(
               'Chat API returned an error body with a 2xx status.',
               201,
@@ -742,13 +754,16 @@ export class MessagingService {
           ) {
             if (isKeyed) {
               const currentAttempt = this.pendingCreateAttempts.get(finalizationKey);
-              if (currentAttempt?.messageId === activeMessageId) {
+              const freshExpiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS;
+              if (!currentAttempt || currentAttempt.messageId === activeMessageId) {
                 this.setPendingCreateAttempt(
                   finalizationKey,
                   activeMessageId,
                   'uncertain',
                   cleanText,
-                  currentAttempt.expiresAt
+                  currentAttempt
+                    ? Math.max(currentAttempt.expiresAt, freshExpiresAt)
+                    : freshExpiresAt
                 );
               }
             }
@@ -1016,7 +1031,20 @@ export class MessagingService {
       },
     });
 
-    const rows = Array.isArray(lookup?.data) ? lookup.data : [];
+    if (
+      extractPayloadError(lookup) ||
+      !lookup ||
+      typeof lookup !== 'object' ||
+      !Array.isArray(lookup.data)
+    ) {
+      throw new OlxApiError(
+        'Chat API conversation lookup returned an error or invalid envelope.',
+        502,
+        `${chatBaseUrl}/api/conversations`
+      );
+    }
+
+    const rows = lookup.data;
     for (const row of rows) {
       if (row && (typeof row.id === 'string' || typeof row.id === 'number')) {
         const trimmed = String(row.id).trim();
@@ -1053,6 +1081,14 @@ export class MessagingService {
         limit: 20,
       },
     });
+
+    if (extractPayloadError(response)) {
+      throw new OlxApiError(
+        'Chat API message lookup returned an error payload.',
+        502,
+        `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`
+      );
+    }
 
     const rows: U2uChatMessagePayload[] = Array.isArray(response)
       ? response
