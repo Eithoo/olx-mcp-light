@@ -12,7 +12,7 @@ import { AdapterRegistry } from '../adapters/base.js';
 import type { AuthManager } from '../auth/manager.js';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import type { OlxHttpClient } from '../http/client.js';
-import { OlxApiError, OlxError } from '../http/errors.js';
+import { OlxApiError, OlxAuthError, OlxError } from '../http/errors.js';
 import type {
   PartnerMessage,
   PartnerMessagesResponse,
@@ -111,6 +111,10 @@ export class MessagingService {
   private readonly authManager: AuthManager;
   private readonly adapterRegistry: AdapterRegistry;
   private readonly pendingFinalizations = new Map<string, PendingFinalizationEntry>();
+  private readonly inFlightOperations = new Map<
+    string,
+    { text: string; promise: Promise<NormalizedMessage> }
+  >();
 
   constructor(
     httpClient: OlxHttpClient,
@@ -336,198 +340,247 @@ export class MessagingService {
     };
 
     const rawDirectId = parsed.url || looksLikeHttpUrl ? pathnameNumericId : parsed.numericId;
-    let cachedOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
-    let cachedExistingThreadId: string | undefined;
-    let cachedCreateResponse:
-      | { value: U2uChatSendResponse; messageId: string; expiresAt: number }
-      | undefined;
-    let initialFinalizationKey: string | undefined;
+    const initialOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
+    const canonicalTarget = initialOfferId?.trimmedOfferId ?? resolveTarget;
+    const cleanIdempotencyKey = idempotencyKey?.trim() || undefined;
 
-    const operationId = idempotencyKey ?? crypto.randomUUID();
-    const messageId = crypto.randomUUID();
-    const fallbackMessageId = crypto.randomUUID();
+    const executeListingSend = async (operationId: string): Promise<NormalizedMessage> => {
+      let cachedOfferId = initialOfferId;
+      let cachedExistingThreadId: string | undefined;
+      let cachedCreateResponse:
+        | { value: U2uChatSendResponse; messageId: string; expiresAt: number }
+        | undefined;
+      let initialFinalizationKey: string | undefined;
 
-    return this.authManager.withAuth(effectiveDomain, async (accessToken) => {
-      if (!cachedOfferId) {
-        const resolved = await this.adapterRegistry
-          .getAdapter(effectiveDomain)
-          .resolveOfferId(resolveTarget, effectiveDomain);
-        cachedOfferId = validateNumericOffer(resolved);
-      }
+      const messageId = crypto.randomUUID();
+      const fallbackMessageId = crypto.randomUUID();
 
-      const { numericOfferId } = cachedOfferId;
-      const credentialGen =
-        typeof this.authManager.getCredentialGeneration === 'function'
-          ? this.authManager.getCredentialGeneration(effectiveDomain)
-          : 0;
-      const finalizationKey = `gen-${credentialGen}:${effectiveDomain}:${numericOfferId}:${operationId}`;
-      initialFinalizationKey ??= finalizationKey;
-      const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
-      const chatHeaders: Record<string, string> = {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-        'X-Site-Code': effectiveDomain.replace('.', ''),
-        'X-Client': 'DESKTOP',
-        'X-Client-Version': U2U_CHAT_CLIENT_VERSION,
-      };
+      return this.authManager.withAuth(effectiveDomain, async (accessToken, initialGeneration) => {
+        const callbackStartGen =
+          typeof initialGeneration === 'number'
+            ? initialGeneration
+            : typeof this.authManager.getCredentialGeneration === 'function'
+              ? this.authManager.getCredentialGeneration(effectiveDomain)
+              : 0;
 
-      const sendToExistingConversation = async (
-        threadId: string
-      ): Promise<NormalizedMessage> => {
-        const fallbackResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
-          url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`,
-          method: 'POST',
-          domain: effectiveDomain,
-          headers: chatHeaders,
-          followRedirect: false,
-          json: {
-            message: {
-              text: cleanText,
-              message_id: fallbackMessageId,
-              attachments: [],
-            },
-          },
-        });
-        return this.normalizeU2uMessage(
-          fallbackResponse,
-          threadId,
-          cleanText,
-          fallbackMessageId
-        );
-      };
-
-      if (cachedExistingThreadId !== undefined) {
-        return sendToExistingConversation(cachedExistingThreadId);
-      }
-
-      const deleteIfOwned = (key: string | undefined, ownerMsgId: string): void => {
-        if (key !== undefined && this.pendingFinalizations.get(key)?.messageId === ownerMsgId) {
-          this.pendingFinalizations.delete(key);
-        }
-      };
-
-      const clearPendingFinalizationKeys = (ownerMsgId: string): void => {
-        deleteIfOwned(finalizationKey, ownerMsgId);
-        deleteIfOwned(initialFinalizationKey, ownerMsgId);
-      };
-
-      const finalizeCreateResponse = async (
-        createResponse: U2uChatSendResponse,
-        msgId: string,
-        expiresAt?: number
-      ): Promise<NormalizedMessage> => {
-        const extractedThreadId = this.extractConversationThreadId(createResponse);
-        if (extractedThreadId) {
-          clearPendingFinalizationKeys(msgId);
-          return this.normalizeU2uMessage(createResponse, extractedThreadId, cleanText, msgId);
-        }
-
-        if (initialFinalizationKey !== undefined && initialFinalizationKey !== finalizationKey) {
-          deleteIfOwned(initialFinalizationKey, msgId);
-        }
-        this.setPendingFinalization(
-          finalizationKey,
-          createResponse,
-          msgId,
-          cleanText,
-          expiresAt ?? cachedCreateResponse?.expiresAt
-        );
-
-        const resolvedThreadId = await this.lookupExistingConversationId(
-          chatBaseUrl,
-          effectiveDomain,
-          chatHeaders,
-          numericOfferId
-        );
-
-        if (!resolvedThreadId) {
-          throw new OlxApiError(
-            'Chat API response did not include a conversation thread ID.',
-            502,
-            `${chatBaseUrl}/api/conversations`
-          );
-        }
-
-        clearPendingFinalizationKeys(msgId);
-        return this.normalizeU2uMessage(createResponse, resolvedThreadId, cleanText, msgId);
-      };
-
-      if (cachedCreateResponse === undefined) {
-        const pending = this.getPendingFinalization(finalizationKey);
-        if (pending) {
-          if (pending.text !== cleanText) {
-            throw new OlxError(
-              'Idempotency key was already used with different message text for this listing.',
-              'INVALID_PARAMETERS'
+        if (!cachedOfferId) {
+          const resolved = await this.adapterRegistry
+            .getAdapter(effectiveDomain)
+            .resolveOfferId(resolveTarget, effectiveDomain);
+          if (
+            typeof this.authManager.getCredentialGeneration === 'function' &&
+            this.authManager.getCredentialGeneration(effectiveDomain) !== callbackStartGen
+          ) {
+            throw new OlxAuthError(
+              `Credentials for ${effectiveDomain} changed during the request. Aborting operation to avoid acting under a replacement account.`
             );
           }
-          cachedCreateResponse = {
-            value: pending.response,
-            messageId: pending.messageId,
-            expiresAt: pending.expiresAt,
-          };
+          cachedOfferId = validateNumericOffer(resolved);
         }
-      }
 
-      const activeMessageId = cachedCreateResponse?.messageId ?? messageId;
+        const { numericOfferId } = cachedOfferId;
+        const finalizationKey = `gen-${callbackStartGen}:${effectiveDomain}:${numericOfferId}:${operationId}`;
+        initialFinalizationKey ??= finalizationKey;
+        const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
+        const chatHeaders: Record<string, string> = {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'X-Site-Code': effectiveDomain.replace('.', ''),
+          'X-Client': 'DESKTOP',
+          'X-Client-Version': U2U_CHAT_CLIENT_VERSION,
+        };
 
-      if (cachedCreateResponse !== undefined) {
-        return finalizeCreateResponse(
-          cachedCreateResponse.value,
-          activeMessageId,
-          cachedCreateResponse.expiresAt
-        );
-      }
-
-      let rawResponse: U2uChatSendResponse;
-      try {
-        rawResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
-          url: `${chatBaseUrl}/api/conversations`,
-          method: 'POST',
-          domain: effectiveDomain,
-          headers: chatHeaders,
-          followRedirect: false,
-          json: {
-            ad_id: numericOfferId,
-            message: {
-              text: cleanText,
-              message_id: activeMessageId,
-              attachments: [],
+        const sendToExistingConversation = async (
+          threadId: string
+        ): Promise<NormalizedMessage> => {
+          const fallbackResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
+            url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`,
+            method: 'POST',
+            domain: effectiveDomain,
+            headers: chatHeaders,
+            followRedirect: false,
+            json: {
+              message: {
+                text: cleanText,
+                message_id: fallbackMessageId,
+                attachments: [],
+              },
             },
-          },
-        });
-      } catch (error) {
-        if (
-          error instanceof OlxApiError &&
-          (error.statusCode === 400 || error.statusCode === 409 || error.statusCode === 422)
-        ) {
-          const existingThreadId = await this.lookupExistingConversationId(
+          });
+          return this.normalizeU2uMessage(
+            fallbackResponse,
+            threadId,
+            cleanText,
+            fallbackMessageId
+          );
+        };
+
+        if (cachedExistingThreadId !== undefined) {
+          return sendToExistingConversation(cachedExistingThreadId);
+        }
+
+        const deleteIfOwned = (key: string | undefined, ownerMsgId: string): void => {
+          if (key !== undefined && this.pendingFinalizations.get(key)?.messageId === ownerMsgId) {
+            this.pendingFinalizations.delete(key);
+          }
+        };
+
+        const clearPendingFinalizationKeys = (ownerMsgId: string): void => {
+          deleteIfOwned(finalizationKey, ownerMsgId);
+          deleteIfOwned(initialFinalizationKey, ownerMsgId);
+        };
+
+        const finalizeCreateResponse = async (
+          createResponse: U2uChatSendResponse,
+          msgId: string,
+          expiresAt?: number
+        ): Promise<NormalizedMessage> => {
+          const extractedThreadId = this.extractConversationThreadId(createResponse);
+          if (extractedThreadId) {
+            clearPendingFinalizationKeys(msgId);
+            return this.normalizeU2uMessage(createResponse, extractedThreadId, cleanText, msgId);
+          }
+
+          if (initialFinalizationKey !== undefined && initialFinalizationKey !== finalizationKey) {
+            deleteIfOwned(initialFinalizationKey, msgId);
+          }
+          this.setPendingFinalization(
+            finalizationKey,
+            createResponse,
+            msgId,
+            cleanText,
+            expiresAt ?? cachedCreateResponse?.expiresAt
+          );
+
+          const resolvedThreadId = await this.lookupExistingConversationId(
             chatBaseUrl,
             effectiveDomain,
             chatHeaders,
             numericOfferId
           );
-          if (!existingThreadId) {
-            throw error;
+
+          if (!resolvedThreadId) {
+            throw new OlxApiError(
+              'Chat API response did not include a conversation thread ID.',
+              502,
+              `${chatBaseUrl}/api/conversations`
+            );
           }
 
-          cachedExistingThreadId = existingThreadId;
-          return sendToExistingConversation(existingThreadId);
-        }
-        throw error;
-      }
+          clearPendingFinalizationKeys(msgId);
+          return this.normalizeU2uMessage(createResponse, resolvedThreadId, cleanText, msgId);
+        };
 
-      cachedCreateResponse = {
-        value: rawResponse,
-        messageId: activeMessageId,
-        expiresAt: Date.now() + PENDING_FINALIZATION_TTL_MS,
-      };
-      return finalizeCreateResponse(
-        rawResponse,
-        activeMessageId,
-        cachedCreateResponse.expiresAt
-      );
+        if (cachedCreateResponse === undefined) {
+          const pending = this.getPendingFinalization(finalizationKey);
+          if (pending) {
+            if (pending.text !== cleanText) {
+              throw new OlxError(
+                'Idempotency key was already used with different message text for this listing.',
+                'INVALID_PARAMETERS'
+              );
+            }
+            cachedCreateResponse = {
+              value: pending.response,
+              messageId: pending.messageId,
+              expiresAt: pending.expiresAt,
+            };
+          }
+        }
+
+        const activeMessageId = cachedCreateResponse?.messageId ?? messageId;
+
+        if (cachedCreateResponse !== undefined) {
+          return finalizeCreateResponse(
+            cachedCreateResponse.value,
+            activeMessageId,
+            cachedCreateResponse.expiresAt
+          );
+        }
+
+        let rawResponse: U2uChatSendResponse;
+        try {
+          rawResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
+            url: `${chatBaseUrl}/api/conversations`,
+            method: 'POST',
+            domain: effectiveDomain,
+            headers: chatHeaders,
+            followRedirect: false,
+            json: {
+              ad_id: numericOfferId,
+              message: {
+                text: cleanText,
+                message_id: activeMessageId,
+                attachments: [],
+              },
+            },
+          });
+        } catch (error) {
+          if (
+            error instanceof OlxApiError &&
+            (error.statusCode === 400 || error.statusCode === 409 || error.statusCode === 422)
+          ) {
+            const existingThreadId = await this.lookupExistingConversationId(
+              chatBaseUrl,
+              effectiveDomain,
+              chatHeaders,
+              numericOfferId
+            );
+            if (!existingThreadId) {
+              throw error;
+            }
+
+            cachedExistingThreadId = existingThreadId;
+            return sendToExistingConversation(existingThreadId);
+          }
+          throw error;
+        }
+
+        cachedCreateResponse = {
+          value: rawResponse,
+          messageId: activeMessageId,
+          expiresAt: Date.now() + PENDING_FINALIZATION_TTL_MS,
+        };
+        return finalizeCreateResponse(
+          rawResponse,
+          activeMessageId,
+          cachedCreateResponse.expiresAt
+        );
+      });
+    };
+
+    if (!cleanIdempotencyKey) {
+      return executeListingSend(crypto.randomUUID());
+    }
+
+    const preflightGen =
+      typeof this.authManager.getCredentialGeneration === 'function'
+        ? this.authManager.getCredentialGeneration(effectiveDomain)
+        : 0;
+    const inFlightKey = `gen-${preflightGen}:${effectiveDomain}:${canonicalTarget}:${cleanIdempotencyKey}`;
+    const existingInFlight = this.inFlightOperations.get(inFlightKey);
+    if (existingInFlight) {
+      if (existingInFlight.text !== cleanText) {
+        throw new OlxError(
+          'Idempotency key was already used with different message text for this listing.',
+          'INVALID_PARAMETERS'
+        );
+      }
+      return existingInFlight.promise;
+    }
+
+    let trackedPromise!: Promise<NormalizedMessage>;
+    trackedPromise = executeListingSend(cleanIdempotencyKey).finally(() => {
+      const current = this.inFlightOperations.get(inFlightKey);
+      if (current?.promise === trackedPromise) {
+        this.inFlightOperations.delete(inFlightKey);
+      }
     });
+    this.inFlightOperations.set(inFlightKey, {
+      text: cleanText,
+      promise: trackedPromise,
+    });
+    return trackedPromise;
   }
 
   /**

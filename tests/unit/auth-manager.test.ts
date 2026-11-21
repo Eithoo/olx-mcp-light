@@ -230,7 +230,7 @@ describe('AuthManager & AuthStorage', () => {
       const result = await authManager.withAuth('olx.pl', op);
 
       expect(result).toBe('operation-result');
-      expect(op).toHaveBeenCalledWith('valid-token');
+      expect(op).toHaveBeenCalledWith('valid-token', 0);
       expect(op).toHaveBeenCalledTimes(1);
     });
 
@@ -267,8 +267,8 @@ describe('AuthManager & AuthStorage', () => {
 
       expect(result).toEqual({ data: 'success-after-refresh' });
       expect(op).toHaveBeenCalledTimes(2);
-      expect(op).toHaveBeenNthCalledWith(1, 'stale-token');
-      expect(op).toHaveBeenNthCalledWith(2, 'new-fresh-token-401-recovery');
+      expect(op).toHaveBeenNthCalledWith(1, 'stale-token', 0);
+      expect(op).toHaveBeenNthCalledWith(2, 'new-fresh-token-401-recovery', 0);
 
       const stored = await authStorage.getTokens('olx.pl');
       expect(stored?.accessToken).toBe('new-fresh-token-401-recovery');

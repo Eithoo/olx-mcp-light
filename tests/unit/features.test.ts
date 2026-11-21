@@ -8,7 +8,7 @@ import { AuthStorage } from '../../src/auth/storage.js';
 import { FavoritesService } from '../../src/features/favorites.js';
 import { MessagingService } from '../../src/features/messaging.js';
 import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
-import { OlxApiError, OlxError } from '../../src/http/errors.js';
+import { OlxApiError, OlxAuthError, OlxError } from '../../src/http/errors.js';
 
 describe('Feature Services (FavoritesService & MessagingService)', () => {
   let tempAuthPath: string;
@@ -1442,6 +1442,201 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(err).toBeInstanceOf(OlxError);
         expect((err as OlxError).code).toBe('INVALID_LISTING_URL');
         expect(mockRequester).toHaveBeenCalledTimes(3);
+      });
+
+      it('deduplicates concurrent sendMessage calls sharing an idempotencyKey before the first network response and rejects mismatched text', async () => {
+        let resolvePost!: (value: {
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }) => void;
+        const deferredPost = new Promise<{
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }>((resolve) => {
+          resolvePost = resolve;
+        });
+
+        mockRequester.mockImplementationOnce(() => deferredPost);
+
+        const p1 = messagingService.sendMessage({
+          listingId: '1009487620',
+          text: 'Concurrent idem',
+          domain: 'olx.pl',
+          idempotencyKey: 'concurrent-idem-1',
+        });
+        const p2 = messagingService.sendMessage({
+          listingId: '1009487620',
+          text: 'Concurrent idem',
+          domain: 'olx.pl',
+          idempotencyKey: 'concurrent-idem-1',
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487620',
+            text: 'Different concurrent text',
+            domain: 'olx.pl',
+            idempotencyKey: 'concurrent-idem-1',
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        await vi.waitFor(() => {
+          expect(mockRequester).toHaveBeenCalledTimes(1);
+        });
+
+        resolvePost({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'msg-concurrent-1',
+              conversation_id: 'conv-concurrent-1',
+              text: 'Concurrent idem',
+            },
+          }),
+        });
+
+        const [res1, res2] = await Promise.all([p1, p2]);
+        expect(res1).toEqual(res2);
+        expect(res1.id).toBe('msg-concurrent-1');
+        expect(res1.threadId).toBe('conv-concurrent-1');
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+        expect(mockRequester.mock.calls[0]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[0]![0].url).toBe('https://api.chat.olx.pl/api/conversations');
+      });
+
+      it('keeps concurrent and sequential sendMessage calls without idempotencyKey as separate operations', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: { id: 'msg-no-idem-1', conversation_id: 'conv-no-idem-1', text: 'Same hello' },
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: { id: 'msg-no-idem-2', conversation_id: 'conv-no-idem-2', text: 'Same hello' },
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: { id: 'msg-no-idem-3', conversation_id: 'conv-no-idem-3', text: 'Same hello' },
+            }),
+          });
+
+        const [first, second] = await Promise.all([
+          messagingService.sendMessage({
+            listingId: '1009487621',
+            text: 'Same hello',
+            domain: 'olx.pl',
+          }),
+          messagingService.sendMessage({
+            listingId: '1009487621',
+            text: 'Same hello',
+            domain: 'olx.pl',
+          }),
+        ]);
+
+        const third = await messagingService.sendMessage({
+          listingId: '1009487621',
+          text: 'Same hello',
+          domain: 'olx.pl',
+        });
+
+        expect(first.id).toBe('msg-no-idem-1');
+        expect(second.id).toBe('msg-no-idem-2');
+        expect(third.id).toBe('msg-no-idem-3');
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        expect(mockRequester.mock.calls[0]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[1]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[2]![0].method).toBe('POST');
+      });
+
+      it('aborts with OlxAuthError and skips POST /api/conversations or caching when credentials switch during resolveOfferId await', async () => {
+        let resolveHtml!: (value: {
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }) => void;
+        const deferredHtml = new Promise<{
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }>((resolve) => {
+          resolveHtml = resolve;
+        });
+
+        mockRequester.mockImplementationOnce(() => deferredHtml);
+
+        const sendPromise = messagingService.sendMessage({
+          listingId: 'https://www.olx.pl/d/oferta/test-offer-CID99-IDabcde.html',
+          text: 'Hello during switch',
+          domain: 'olx.pl',
+          idempotencyKey: 'idem-switch-resolve',
+        });
+
+        await vi.waitFor(() => {
+          expect(mockRequester).toHaveBeenCalledTimes(1);
+        });
+        expect(mockRequester.mock.calls[0]![0].url).toBe(
+          'https://www.olx.pl/d/oferta/test-offer-CID99-IDabcde.html'
+        );
+
+        await authManager.completeLogin(
+          { accessToken: 'replacement-account-token' },
+          'olx.pl'
+        );
+        expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
+
+        resolveHtml({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: '<html><head><script type="application/ld+json">{"sku":"55667788"}</script></head></html>',
+        });
+
+        const err = await sendPromise.catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(OlxAuthError);
+        expect((err as OlxAuthError).message).toContain(
+          'Credentials for olx.pl changed during the request'
+        );
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'msg-replacement-acct',
+              conversation_id: 'conv-replacement-acct',
+              text: 'Hello during switch',
+            },
+          }),
+        });
+
+        const replacementResult = await messagingService.sendMessage({
+          listingId: '55667788',
+          text: 'Hello during switch',
+          domain: 'olx.pl',
+          idempotencyKey: 'idem-switch-resolve',
+        });
+
+        expect(replacementResult.id).toBe('msg-replacement-acct');
+        expect(replacementResult.threadId).toBe('conv-replacement-acct');
+        expect(mockRequester).toHaveBeenCalledTimes(2);
+        expect(mockRequester.mock.calls[1]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[1]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations'
+        );
+        expect(
+          (mockRequester.mock.calls[1]![0].headers as Record<string, string>)?.Authorization
+        ).toBe('Bearer replacement-account-token');
       });
     });
   });
