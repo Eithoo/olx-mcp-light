@@ -425,6 +425,8 @@ export class MessagingService {
 
       const messageId: string = crypto.randomUUID();
       let adoptedCreateMessageId: string = messageId;
+      let adoptedUncertainReconcile = false;
+      let adoptedReconcileThreadId: string | undefined;
       let activeFallbackMessageId: string = crypto.randomUUID();
       let activeFallbackExpiresAt: number | undefined;
 
@@ -614,44 +616,52 @@ export class MessagingService {
             activeMessageId = existingAttempt.messageId;
             adoptedCreateMessageId = activeMessageId;
             if (existingAttempt.status === 'uncertain') {
-              const resolvedThreadId = await this.lookupExistingConversationId(
+              adoptedUncertainReconcile = true;
+            }
+          }
+
+          if (adoptedUncertainReconcile) {
+            const resolvedThreadId =
+              adoptedReconcileThreadId ??
+              (await this.lookupExistingConversationId(
                 chatBaseUrl,
                 effectiveDomain,
                 chatHeaders,
                 numericOfferId
+              ));
+            if (resolvedThreadId) {
+              adoptedReconcileThreadId = resolvedThreadId;
+              const confirmedMsg = await this.confirmCreatedMessageInConversation(
+                chatBaseUrl,
+                effectiveDomain,
+                chatHeaders,
+                resolvedThreadId,
+                activeMessageId
               );
-              if (resolvedThreadId) {
-                const confirmedMsg = await this.confirmCreatedMessageInConversation(
-                  chatBaseUrl,
-                  effectiveDomain,
-                  chatHeaders,
+              if (confirmedMsg) {
+                deleteCreateAttemptIfOwned(activeMessageId);
+                return this.normalizeU2uMessage(
+                  confirmedMsg,
                   resolvedThreadId,
+                  cleanText,
                   activeMessageId
                 );
-                if (confirmedMsg) {
-                  deleteCreateAttemptIfOwned(activeMessageId);
-                  return this.normalizeU2uMessage(
-                    confirmedMsg,
-                    resolvedThreadId,
-                    cleanText,
-                    activeMessageId
-                  );
-                }
-                throw new OlxApiError(
-                  `Conversation ${resolvedThreadId} exists for offer ${numericOfferId}, but message ${activeMessageId} could not be confirmed; keeping operation uncertain.`,
-                  502,
-                  `${chatBaseUrl}/api/conversations/${encodeURIComponent(resolvedThreadId)}/messages`
-                );
               }
-              this.setPendingCreateAttempt(
-                finalizationKey,
-                activeMessageId,
-                'in_progress',
-                cleanText,
-                existingAttempt.expiresAt
+              throw new OlxApiError(
+                `Conversation ${resolvedThreadId} exists for offer ${numericOfferId}, but message ${activeMessageId} could not be confirmed; keeping operation uncertain.`,
+                502,
+                `${chatBaseUrl}/api/conversations/${encodeURIComponent(resolvedThreadId)}/messages`
               );
             }
-          } else {
+            adoptedUncertainReconcile = false;
+            this.setPendingCreateAttempt(
+              finalizationKey,
+              activeMessageId,
+              'in_progress',
+              cleanText,
+              existingAttempt?.expiresAt ?? Date.now() + PENDING_FINALIZATION_TTL_MS
+            );
+          } else if (!existingAttempt) {
             this.setPendingCreateAttempt(
               finalizationKey,
               activeMessageId,
@@ -679,6 +689,17 @@ export class MessagingService {
               },
             },
           });
+          const responseError =
+            rawResponse && typeof rawResponse === 'object' && 'error' in rawResponse
+              ? (rawResponse as { error?: unknown }).error
+              : undefined;
+          if (responseError) {
+            throw new OlxApiError(
+              'Chat API returned an error body with a 2xx status.',
+              201,
+              `${chatBaseUrl}/api/conversations`
+            );
+          }
         } catch (error) {
           if (
             error instanceof OlxApiError &&

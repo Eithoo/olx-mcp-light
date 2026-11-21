@@ -2243,6 +2243,9 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           });
           expect((validRes as { isError?: boolean }).isError).not.toBe(true);
           expect(sendSpy).toHaveBeenCalledTimes(1);
+          expect(sendSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ idempotencyKey: 'valid-mcp-key-1' })
+          );
           expect(mockRequester).toHaveBeenCalledTimes(1);
         } finally {
           sendSpy.mockRestore();
@@ -2332,10 +2335,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(resumedMsgId).toBe(firstFallbackMsgId);
       });
 
-      it('recovers keyed uncertain create attempts only after confirming message_id, keeps unconfirmed attempts uncertain with 502, reuses original message_id when not created, and isolates unkeyed sends', async () => {
-        // Test A (confirmed after 500): Call #1 gets 500 after server actually created the conversation + message;
-        // Call #2 runs GET /api/conversations (finds 'conv-uncertain-1') AND GET /api/conversations/conv-uncertain-1/messages
-        // (finds Call #1's message_id), returning confirmed NormalizedMessage with 0 extra POSTs.
+      it('recovers keyed uncertain create attempts via GET /api/conversations and GET .../messages with 0 extra POSTs', async () => {
         mockRequester.mockResolvedValueOnce({
           statusCode: 500,
           headers: { 'content-type': 'application/json' },
@@ -2351,7 +2351,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           })
         ).rejects.toMatchObject({ statusCode: 500 });
 
-        const call1MsgId1 = (
+        const call1MsgId = (
           JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
             message: { message_id: string };
           }
@@ -2370,7 +2370,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
               data: [
                 {
                   id: 'srv-msg-uncertain-1',
-                  message_id: call1MsgId1,
+                  message_id: call1MsgId,
                   text: 'Uncertain hit',
                   created_at: '2026-01-01T00:00:00Z',
                 },
@@ -2401,10 +2401,9 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(
           (mockRequester.mock.calls[2]![0].headers as Record<string, string>)['X-Api-Version']
         ).toBe('2');
+      });
 
-        // Test B (unconfirmed existing conversation after 500): Call #1 gets 500;
-        // Call #2 finds 'conv-existing-1' via GET /api/conversations, fetches its messages,
-        // sees only an older message without Call #1's message_id -> rejects with 502 and keeps attempt 'uncertain'.
+      it('keeps unconfirmed uncertain create attempts uncertain with 502 and confirms on a later retry without re-POSTing', async () => {
         mockRequester.mockResolvedValueOnce({
           statusCode: 500,
           headers: { 'content-type': 'application/json' },
@@ -2421,7 +2420,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         ).rejects.toMatchObject({ statusCode: 500 });
 
         const unconfirmedMsgId = (
-          JSON.parse(mockRequester.mock.calls[3]![0].body as string) as {
+          JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
             message: { message_id: string };
           }
         ).message.message_id;
@@ -2458,11 +2457,10 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           message: expect.stringContaining('could not be confirmed; keeping operation uncertain'),
         });
 
-        expect(mockRequester).toHaveBeenCalledTimes(6);
-        expect(mockRequester.mock.calls[4]![0].method).toBe('GET');
-        expect(mockRequester.mock.calls[5]![0].method).toBe('GET');
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        expect(mockRequester.mock.calls[1]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[2]![0].method).toBe('GET');
 
-        // Retry still reconciles via GETs (status stayed 'uncertain', no blind POST)
         mockRequester
           .mockResolvedValueOnce({
             statusCode: 200,
@@ -2491,10 +2489,12 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         });
         expect(confirmedLater.threadId).toBe('conv-existing-1');
         expect(confirmedLater.id).toBe('srv-msg-confirmed-later');
-        expect(mockRequester).toHaveBeenCalledTimes(8);
+        expect(mockRequester).toHaveBeenCalledTimes(5);
+        expect(mockRequester.mock.calls[3]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[4]![0].method).toBe('GET');
+      });
 
-        // Test C1: Call #1 gets 500 and server did NOT create a conversation;
-        // Call #2 runs GET -> [] then retries POST /api/conversations using the EXACT SAME message_id from Call #1.
+      it('retries POST with original message_id after keyed 500 when no conversation exists', async () => {
         mockRequester
           .mockResolvedValueOnce({
             statusCode: 500,
@@ -2516,8 +2516,8 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           })
         ).rejects.toMatchObject({ statusCode: 500 });
 
-        const call1MsgId2 = (
-          JSON.parse(mockRequester.mock.calls[8]![0].body as string) as {
+        const call1MsgId = (
+          JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
             message: { message_id: string };
           }
         ).message.message_id;
@@ -2527,7 +2527,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             data: {
-              id: call1MsgId2,
+              id: call1MsgId,
               conversation_id: 'conv-uncertain-2',
               text: 'Uncertain miss',
             },
@@ -2542,21 +2542,22 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         });
 
         expect(retried.threadId).toBe('conv-uncertain-2');
-        expect(retried.id).toBe(call1MsgId2);
-        expect(mockRequester).toHaveBeenCalledTimes(11);
-        expect(mockRequester.mock.calls[9]![0].method).toBe('GET');
-        expect(mockRequester.mock.calls[10]![0].method).toBe('POST');
-        expect(mockRequester.mock.calls[10]![0].url).toBe(
+        expect(retried.id).toBe(call1MsgId);
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        expect(mockRequester.mock.calls[1]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[2]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[2]![0].url).toBe(
           'https://api.chat.olx.pl/api/conversations'
         );
-        const call2MsgId2 = (
-          JSON.parse(mockRequester.mock.calls[10]![0].body as string) as {
+        const call2MsgId = (
+          JSON.parse(mockRequester.mock.calls[2]![0].body as string) as {
             message: { message_id: string };
           }
         ).message.message_id;
-        expect(call2MsgId2).toBe(call1MsgId2);
+        expect(call2MsgId).toBe(call1MsgId);
+      });
 
-        // Scenario 3: Unkeyed send after 500 generates a brand new message_id and issues a fresh POST directly.
+      it('sends unkeyed call after 500 directly with a fresh message_id without reconciliation GET', async () => {
         mockRequester
           .mockResolvedValueOnce({
             statusCode: 500,
@@ -2584,7 +2585,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         ).rejects.toMatchObject({ statusCode: 500 });
 
         const unkeyedMsgId1 = (
-          JSON.parse(mockRequester.mock.calls[11]![0].body as string) as {
+          JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
             message: { message_id: string };
           }
         ).message.message_id;
@@ -2596,17 +2597,187 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         });
 
         expect(unkeyedRes.threadId).toBe('conv-unkeyed-fresh-2');
-        expect(mockRequester).toHaveBeenCalledTimes(13);
-        expect(mockRequester.mock.calls[12]![0].method).toBe('POST');
-        expect(mockRequester.mock.calls[12]![0].url).toBe(
+        expect(mockRequester).toHaveBeenCalledTimes(2);
+        expect(mockRequester.mock.calls[1]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[1]![0].url).toBe(
           'https://api.chat.olx.pl/api/conversations'
         );
         const unkeyedMsgId2 = (
-          JSON.parse(mockRequester.mock.calls[12]![0].body as string) as {
+          JSON.parse(mockRequester.mock.calls[1]![0].body as string) as {
             message: { message_id: string };
           }
         ).message.message_id;
         expect(unkeyedMsgId2).not.toBe(unkeyedMsgId1);
+      });
+
+      it('preserves uncertain status and adoptedReconcileThreadId across 401 during GET .../messages even if pendingCreateAttempts expires', async () => {
+        vi.useFakeTimers();
+        try {
+          const baseTime = Date.now();
+          vi.setSystemTime(baseTime);
+
+          await authStorage.saveTokens({
+            domain: 'olx.pl',
+            accessToken: validToken,
+            refreshToken: 'test-refresh-token',
+            tokenType: 'Bearer',
+            expiresAt: baseTime + 3600_000,
+            obtainedAt: baseTime,
+          });
+
+          mockRequester.mockResolvedValueOnce({
+            statusCode: 500,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'initial 500' }),
+          });
+
+          await expect(
+            messagingService.sendMessage({
+              listingId: '1009487732',
+              text: 'Reconcile across 401',
+              domain: 'olx.pl',
+              idempotencyKey: 'reconcile-401-ttl-1',
+            })
+          ).rejects.toMatchObject({ statusCode: 500 });
+
+          const adoptedM1 = (
+            JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
+              message: { message_id: string };
+            }
+          ).message.message_id;
+
+          vi.setSystemTime(baseTime + 299_000);
+
+          mockRequester
+            .mockResolvedValueOnce({
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ data: [{ id: 'conv-reconcile-401' }] }),
+            })
+            .mockResolvedValueOnce({
+              statusCode: 401,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ error: 'expired access token' }),
+            })
+            .mockImplementationOnce(async (req) => {
+              expect(req.url).toContain('/oauth2/token');
+              vi.setSystemTime(baseTime + 301_000);
+              return {
+                statusCode: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  access_token: 'refreshed-access-token',
+                  refresh_token: 'refreshed-refresh-token',
+                  expires_in: 3600,
+                }),
+              };
+            })
+            .mockResolvedValueOnce({
+              statusCode: 200,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                data: [
+                  {
+                    id: 'srv-msg-reconcile-401',
+                    message_id: adoptedM1,
+                    text: 'Reconcile across 401',
+                  },
+                ],
+              }),
+            });
+
+          const result = await messagingService.sendMessage({
+            listingId: '1009487732',
+            text: 'Reconcile across 401',
+            domain: 'olx.pl',
+            idempotencyKey: 'reconcile-401-ttl-1',
+          });
+
+          expect(result.threadId).toBe('conv-reconcile-401');
+          expect(result.id).toBe('srv-msg-reconcile-401');
+          expect(mockRequester).toHaveBeenCalledTimes(5);
+          expect(mockRequester.mock.calls[1]![0].method).toBe('GET');
+          expect(mockRequester.mock.calls[1]![0].url).toBe(
+            'https://api.chat.olx.pl/api/conversations'
+          );
+          expect(mockRequester.mock.calls[2]![0].method).toBe('GET');
+          expect(mockRequester.mock.calls[2]![0].url).toBe(
+            'https://api.chat.olx.pl/api/conversations/conv-reconcile-401/messages'
+          );
+          expect(mockRequester.mock.calls[4]![0].method).toBe('GET');
+          expect(mockRequester.mock.calls[4]![0].url).toBe(
+            'https://api.chat.olx.pl/api/conversations/conv-reconcile-401/messages'
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it('marks 201 response containing an error field as uncertain and reconciles cleanly via GETs on retry', async () => {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ error: { detail: 'temporary failure' } }),
+        });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487733',
+            text: 'Error body 201',
+            domain: 'olx.pl',
+            idempotencyKey: 'error-body-201-1',
+          })
+        ).rejects.toMatchObject({
+          name: 'OlxApiError',
+          statusCode: 201,
+          message: expect.stringContaining('error body with a 2xx status'),
+        });
+
+        const originalMsgId = (
+          JSON.parse(mockRequester.mock.calls[0]![0].body as string) as {
+            message: { message_id: string };
+          }
+        ).message.message_id;
+
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'conv-error-body-201' }] }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 'srv-msg-error-body-201',
+                  message_id: originalMsgId,
+                  text: 'Error body 201',
+                },
+              ],
+            }),
+          });
+
+        const recovered = await messagingService.sendMessage({
+          listingId: '1009487733',
+          text: 'Error body 201',
+          domain: 'olx.pl',
+          idempotencyKey: 'error-body-201-1',
+        });
+
+        expect(recovered.threadId).toBe('conv-error-body-201');
+        expect(recovered.id).toBe('srv-msg-error-body-201');
+        expect(recovered.text).toBe('Error body 201');
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        expect(mockRequester.mock.calls[1]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[1]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations'
+        );
+        expect(mockRequester.mock.calls[2]![0].method).toBe('GET');
+        expect(mockRequester.mock.calls[2]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations/conv-error-body-201/messages'
+        );
       });
 
       it('retains adopted message_id across 401 retry even if pendingCreateAttempts expires before retry', async () => {
