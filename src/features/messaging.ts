@@ -64,6 +64,16 @@ interface U2uConversationsLookupResponse {
 }
 
 /**
+ * U2U Chat API conversation messages lookup response shape.
+ */
+type U2uConversationMessagesResponse =
+  | U2uChatMessagePayload[]
+  | {
+      data?: U2uChatMessagePayload[] | { messages?: U2uChatMessagePayload[] };
+      messages?: U2uChatMessagePayload[];
+    };
+
+/**
  * Union type for `POST /api/conversations` responses.
  */
 type U2uChatSendResponse = { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
@@ -414,6 +424,7 @@ export class MessagingService {
       let initialFinalizationKey: string | undefined;
 
       const messageId: string = crypto.randomUUID();
+      let adoptedCreateMessageId: string = messageId;
       let activeFallbackMessageId: string = crypto.randomUUID();
       let activeFallbackExpiresAt: number | undefined;
 
@@ -566,7 +577,10 @@ export class MessagingService {
           }
         }
 
-        let activeMessageId = cachedCreateResponse?.messageId ?? messageId;
+        let activeMessageId = cachedCreateResponse?.messageId ?? adoptedCreateMessageId;
+        if (cachedCreateResponse !== undefined) {
+          adoptedCreateMessageId = activeMessageId;
+        }
 
         if (cachedCreateResponse !== undefined) {
           return finalizeCreateResponse(
@@ -598,6 +612,7 @@ export class MessagingService {
               );
             }
             activeMessageId = existingAttempt.messageId;
+            adoptedCreateMessageId = activeMessageId;
             if (existingAttempt.status === 'uncertain') {
               const resolvedThreadId = await this.lookupExistingConversationId(
                 chatBaseUrl,
@@ -606,12 +621,26 @@ export class MessagingService {
                 numericOfferId
               );
               if (resolvedThreadId) {
-                deleteCreateAttemptIfOwned(activeMessageId);
-                return this.normalizeU2uMessage(
-                  { data: { id: activeMessageId, text: cleanText } },
+                const confirmedMsg = await this.confirmCreatedMessageInConversation(
+                  chatBaseUrl,
+                  effectiveDomain,
+                  chatHeaders,
                   resolvedThreadId,
-                  cleanText,
                   activeMessageId
+                );
+                if (confirmedMsg) {
+                  deleteCreateAttemptIfOwned(activeMessageId);
+                  return this.normalizeU2uMessage(
+                    confirmedMsg,
+                    resolvedThreadId,
+                    cleanText,
+                    activeMessageId
+                  );
+                }
+                throw new OlxApiError(
+                  `Conversation ${resolvedThreadId} exists for offer ${numericOfferId}, but message ${activeMessageId} could not be confirmed; keeping operation uncertain.`,
+                  502,
+                  `${chatBaseUrl}/api/conversations/${encodeURIComponent(resolvedThreadId)}/messages`
                 );
               }
               this.setPendingCreateAttempt(
@@ -687,6 +716,7 @@ export class MessagingService {
           if (
             !(error instanceof OlxApiError) ||
             error.statusCode === 0 ||
+            (error.statusCode >= 200 && error.statusCode < 300) ||
             error.statusCode >= 500
           ) {
             if (isKeyed) {
@@ -972,6 +1002,57 @@ export class MessagingService {
         if (trimmed.length > 0) {
           return trimmed;
         }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Confirms whether a previously attempted message (`expectedMessageId`) exists
+   * in `threadId` via `GET /api/conversations/{threadId}/messages`.
+   */
+  private async confirmCreatedMessageInConversation(
+    chatBaseUrl: string,
+    domain: OlxDomain,
+    chatHeaders: Record<string, string>,
+    threadId: string,
+    expectedMessageId: string
+  ): Promise<U2uChatMessagePayload | undefined> {
+    const response = await this.httpClient.requestJson<U2uConversationMessagesResponse>({
+      url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`,
+      method: 'GET',
+      domain,
+      followRedirect: false,
+      headers: {
+        ...chatHeaders,
+        'X-Api-Version': '2',
+      },
+      searchParams: {
+        offset: 0,
+        limit: 20,
+      },
+    });
+
+    const rows: U2uChatMessagePayload[] = Array.isArray(response)
+      ? response
+      : Array.isArray(response?.data)
+        ? response.data
+        : Array.isArray(response?.messages)
+          ? response.messages
+          : response?.data &&
+              !Array.isArray(response.data) &&
+              Array.isArray(response.data.messages)
+            ? response.data.messages
+            : [];
+
+    for (const msg of rows) {
+      if (
+        msg &&
+        typeof msg === 'object' &&
+        (String(msg.message_id ?? '') === expectedMessageId ||
+          String(msg.id ?? '') === expectedMessageId)
+      ) {
+        return msg;
       }
     }
     return undefined;
