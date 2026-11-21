@@ -51,6 +51,8 @@ interface U2uChatMessagePayload {
   is_read?: boolean;
   attachments?: Array<{ name?: string; url?: string }>;
   messages?: U2uChatMessagePayload[];
+  context?: unknown;
+  respondent?: unknown;
 }
 
 /**
@@ -271,10 +273,17 @@ export class MessagingService {
     const parsed = parseListingIdOrUrl(cleanListingId);
     const looksLikeHttpUrl = /^https?:\/\//i.test(cleanListingId);
     let effectiveDomain = domain;
+    let resolveTarget = cleanListingId;
+    let pathnameNumericId: string | undefined;
 
     if (parsed.url || looksLikeHttpUrl) {
       const validated = validateOlxHttpsUrl(parsed.url ?? cleanListingId);
       effectiveDomain = validated.domain;
+      resolveTarget = validated.url;
+      const validatedUrl = new URL(validated.url);
+      pathnameNumericId = parseListingIdOrUrl(
+        `${validatedUrl.origin}${validatedUrl.pathname}`
+      ).numericId;
     }
 
     const validateNumericOffer = (
@@ -295,11 +304,9 @@ export class MessagingService {
       return { trimmedOfferId, numericOfferId };
     };
 
-    let cachedOfferId =
-      !parsed.url && parsed.numericId ? validateNumericOffer(parsed.numericId) : undefined;
-    if (parsed.url && parsed.numericId) {
-      cachedOfferId = validateNumericOffer(parsed.numericId);
-    }
+    const rawDirectId = parsed.url || looksLikeHttpUrl ? pathnameNumericId : parsed.numericId;
+    let cachedOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
+    let cachedExistingThreadId: string | undefined;
 
     const messageId = crypto.randomUUID();
     const fallbackMessageId = crypto.randomUUID();
@@ -308,11 +315,11 @@ export class MessagingService {
       if (!cachedOfferId) {
         const resolved = await this.adapterRegistry
           .getAdapter(effectiveDomain)
-          .resolveOfferId(cleanListingId, effectiveDomain);
+          .resolveOfferId(resolveTarget, effectiveDomain);
         cachedOfferId = validateNumericOffer(resolved);
       }
 
-      const { trimmedOfferId, numericOfferId } = cachedOfferId;
+      const { numericOfferId } = cachedOfferId;
       const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
       const chatHeaders: Record<string, string> = {
         Authorization: `Bearer ${accessToken}`,
@@ -322,16 +329,37 @@ export class MessagingService {
         'X-Client-Version': U2U_CHAT_CLIENT_VERSION,
       };
 
-      const messagePayload = {
-        text: cleanText,
-        message_id: messageId,
-        attachments: [],
+      const sendToExistingConversation = async (
+        threadId: string
+      ): Promise<NormalizedMessage> => {
+        const fallbackResponse = await this.httpClient.requestJson<
+          { data?: U2uChatMessagePayload } | U2uChatMessagePayload
+        >({
+          url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`,
+          method: 'POST',
+          domain: effectiveDomain,
+          headers: chatHeaders,
+          json: {
+            message: {
+              text: cleanText,
+              message_id: fallbackMessageId,
+              attachments: [],
+            },
+          },
+        });
+        return this.normalizeU2uMessage(
+          fallbackResponse,
+          threadId,
+          cleanText,
+          fallbackMessageId
+        );
       };
 
-      let rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
-      let fallbackThreadId = trimmedOfferId;
-      let usedMessageId = messageId;
+      if (cachedExistingThreadId !== undefined) {
+        return sendToExistingConversation(cachedExistingThreadId);
+      }
 
+      let rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload;
       try {
         rawResponse = await this.httpClient.requestJson<
           { data?: U2uChatMessagePayload } | U2uChatMessagePayload
@@ -342,7 +370,11 @@ export class MessagingService {
           headers: chatHeaders,
           json: {
             ad_id: numericOfferId,
-            message: messagePayload,
+            message: {
+              text: cleanText,
+              message_id: messageId,
+              attachments: [],
+            },
           },
         });
       } catch (error) {
@@ -350,54 +382,112 @@ export class MessagingService {
           error instanceof OlxApiError &&
           (error.statusCode === 400 || error.statusCode === 409 || error.statusCode === 422)
         ) {
-          const lookup = await this.httpClient.requestJson<U2uConversationsLookupResponse>({
-            url: `${chatBaseUrl}/api/conversations`,
-            method: 'GET',
-            domain: effectiveDomain,
-            headers: {
-              ...chatHeaders,
-              'X-Api-Version': '2',
-            },
-            searchParams: {
-              ad_id: numericOfferId,
-              offset: 0,
-              limit: 40,
-            },
-          });
-
-          const existingRawId = lookup?.data?.[0]?.id;
-          const existingThreadId =
-            existingRawId !== undefined && existingRawId !== null
-              ? String(existingRawId).trim()
-              : '';
+          const existingThreadId = await this.lookupExistingConversationId(
+            chatBaseUrl,
+            effectiveDomain,
+            chatHeaders,
+            numericOfferId
+          );
           if (!existingThreadId) {
             throw error;
           }
 
-          fallbackThreadId = existingThreadId;
-          usedMessageId = fallbackMessageId;
-          rawResponse = await this.httpClient.requestJson<
-            { data?: U2uChatMessagePayload } | U2uChatMessagePayload
-          >({
-            url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(existingThreadId)}/messages`,
-            method: 'POST',
-            domain: effectiveDomain,
-            headers: chatHeaders,
-            json: {
-              message: {
-                text: cleanText,
-                message_id: fallbackMessageId,
-                attachments: [],
-              },
-            },
-          });
-        } else {
-          throw error;
+          cachedExistingThreadId = existingThreadId;
+          return sendToExistingConversation(existingThreadId);
         }
+        throw error;
       }
 
-      return this.normalizeU2uMessage(rawResponse, fallbackThreadId, cleanText, usedMessageId);
+      const extractedThreadId = this.extractConversationThreadId(rawResponse);
+      const resolvedThreadId =
+        extractedThreadId ??
+        (await this.lookupExistingConversationId(
+          chatBaseUrl,
+          effectiveDomain,
+          chatHeaders,
+          numericOfferId
+        ));
+
+      if (!resolvedThreadId) {
+        throw new OlxApiError(
+          'Chat API response did not include a conversation thread ID.',
+          502,
+          `${chatBaseUrl}/api/conversations`
+        );
+      }
+
+      return this.normalizeU2uMessage(rawResponse, resolvedThreadId, cleanText, messageId);
     });
+  }
+
+  /**
+   * Looks up an existing U2U conversation ID for `numericOfferId` via `GET /api/conversations`.
+   */
+  private async lookupExistingConversationId(
+    chatBaseUrl: string,
+    domain: OlxDomain,
+    chatHeaders: Record<string, string>,
+    numericOfferId: number
+  ): Promise<string | undefined> {
+    const lookup = await this.httpClient.requestJson<U2uConversationsLookupResponse>({
+      url: `${chatBaseUrl}/api/conversations`,
+      method: 'GET',
+      domain,
+      headers: {
+        ...chatHeaders,
+        'X-Api-Version': '2',
+      },
+      searchParams: {
+        ad_id: numericOfferId,
+        offset: 0,
+        limit: 40,
+      },
+    });
+
+    const existingRawId = lookup?.data?.[0]?.id;
+    const existingThreadId =
+      existingRawId !== undefined && existingRawId !== null
+        ? String(existingRawId).trim()
+        : '';
+    return existingThreadId || undefined;
+  }
+
+  /**
+   * Extracts a real conversation thread ID from a `POST /api/conversations` response,
+   * never falling back to a message ID or offer ID.
+   */
+  private extractConversationThreadId(
+    rawResponse: { data?: U2uChatMessagePayload } | U2uChatMessagePayload
+  ): string | undefined {
+    const payload =
+      rawResponse && typeof rawResponse === 'object' && 'data' in rawResponse && rawResponse.data
+        ? rawResponse.data
+        : (rawResponse as U2uChatMessagePayload);
+
+    if (!payload || typeof payload !== 'object') {
+      return undefined;
+    }
+
+    const explicitThreadId = payload.conversation_id ?? payload.thread_id;
+    if (explicitThreadId !== undefined && explicitThreadId !== null) {
+      const trimmed = String(explicitThreadId).trim();
+      if (trimmed) {
+        return trimmed;
+      }
+    }
+
+    const isConversationObject =
+      Array.isArray(payload.messages) ||
+      payload.context !== undefined ||
+      payload.respondent !== undefined;
+    if (isConversationObject && payload.id !== undefined && payload.id !== null) {
+      const trimmed = String(payload.id).trim();
+      if (trimmed) {
+        return trimmed;
+      }
+    }
+
+    return undefined;
   }
 
   /**
@@ -414,18 +504,6 @@ export class MessagingService {
       rawResponse && typeof rawResponse === 'object' && 'data' in rawResponse && rawResponse.data
         ? rawResponse.data
         : (rawResponse as U2uChatMessagePayload);
-
-    const mapAttachments = (raw?: unknown): Array<{ name?: string; url: string }> => {
-      if (!Array.isArray(raw)) {
-        return [];
-      }
-      return raw
-        .filter(
-          (a): a is { name?: string; url: string } =>
-            Boolean(a && typeof a === 'object' && typeof (a as { url?: unknown }).url === 'string')
-        )
-        .map((a) => ({ name: a.name, url: a.url }));
-    };
 
     const isMessageRead = (readAt: unknown, isRead: unknown): boolean =>
       (typeof readAt === 'string' ? readAt.trim().length > 0 : Boolean(readAt)) || Boolean(isRead);
@@ -444,7 +522,7 @@ export class MessagingService {
         text: lastMsg?.text ?? fallbackText,
         createdAt: lastMsg?.created_at ?? new Date().toISOString(),
         isRead: isMessageRead(lastMsg?.read_at, lastMsg?.is_read),
-        attachments: mapAttachments(lastMsg?.attachments),
+        attachments: this.mapAttachments(lastMsg?.attachments),
       };
     }
 
@@ -458,8 +536,26 @@ export class MessagingService {
       text: payload?.text ?? fallbackText,
       createdAt: payload?.created_at ?? new Date().toISOString(),
       isRead: isMessageRead(payload?.read_at, payload?.is_read),
-      attachments: mapAttachments(payload?.attachments),
+      attachments: this.mapAttachments(payload?.attachments),
     };
+  }
+
+  /**
+   * Safely normalizes message attachments, omitting `name` when missing or non-string.
+   */
+  private mapAttachments(raw: unknown): Array<{ name?: string; url: string }> {
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return raw
+      .filter(
+        (a): a is { name?: unknown; url: string } =>
+          Boolean(a && typeof a === 'object' && typeof (a as { url?: unknown }).url === 'string')
+      )
+      .map((a) => ({
+        ...(typeof a.name === 'string' ? { name: a.name } : {}),
+        url: a.url,
+      }));
   }
 
   /**
@@ -503,10 +599,7 @@ export class MessagingService {
       text: msg.text ?? '',
       createdAt: msg.created_at ?? '',
       isRead: Boolean(msg.is_read),
-      attachments: (msg.attachments ?? []).map((attachment) => ({
-        name: attachment.name,
-        url: attachment.url,
-      })),
+      attachments: this.mapAttachments(msg.attachments),
     };
   }
 }

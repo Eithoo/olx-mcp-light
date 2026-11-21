@@ -820,6 +820,159 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(sent.isRead).toBe(true);
         expect(sent.attachments).toEqual([{ name: 'valid.png', url: 'https://cdn.olx.pl/valid.png' }]);
       });
+
+      it('extracts numeric offer ID from URL pathname ignoring query params like ?ref=iid-456', async () => {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'conv-pathname-123',
+              messages: [{ id: 'msg-1', text: 'Pathname check' }],
+            },
+          }),
+        });
+
+        await messagingService.sendMessage({
+          listingId: 'https://www.olx.pl/offers/123?ref=iid-456',
+          text: 'Pathname check',
+        });
+
+        const req = mockRequester.mock.calls[0]![0];
+        expect(JSON.parse(req.body as string).ad_id).toBe(123);
+      });
+
+      it('resumes fallback POST /api/conversations/{id}/messages directly on 401 retry without repeating create or lookup', async () => {
+        mockRequester
+          // 1. Initial POST /api/conversations -> 409
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'already exists' }),
+          })
+          // 2. GET /api/conversations?ad_id=... -> existing-conv-55
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'existing-conv-55' }] }),
+          })
+          // 3. Fallback POST /api/conversations/existing-conv-55/messages -> 401
+          .mockResolvedValueOnce({
+            statusCode: 401,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'unauthorized' }),
+          })
+          // 4. Token refresh at /oauth2/token
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              access_token: 'refreshed-token-55',
+              refresh_token: 'ref-55',
+              expires_in: 3600,
+            }),
+          })
+          // 5. Retried POST /api/conversations/existing-conv-55/messages -> 201
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: { id: 'msg-resumed-55', text: 'Resumed send' },
+            }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Resumed send',
+          domain: 'olx.pl',
+        });
+
+        expect(sent.threadId).toBe('existing-conv-55');
+        expect(sent.id).toBe('msg-resumed-55');
+        expect(mockRequester).toHaveBeenCalledTimes(5);
+        expect(mockRequester.mock.calls[4]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations/existing-conv-55/messages'
+        );
+        const firstFallbackBody = JSON.parse(mockRequester.mock.calls[2]![0].body as string) as {
+          message: { message_id: string };
+        };
+        const retriedFallbackBody = JSON.parse(mockRequester.mock.calls[4]![0].body as string) as {
+          message: { message_id: string };
+        };
+        expect(retriedFallbackBody.message.message_id).toBe(firstFallbackBody.message.message_id);
+      });
+
+      it('resolves threadId via GET /api/conversations when create response omits conversation_id, and throws 502 if still missing', async () => {
+        // Case A: create response has only message id, GET lookup resolves threadId
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 'msg-only-1', text: 'Hi' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [{ id: 'looked-up-conv-99' }] }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'Hi',
+          domain: 'olx.pl',
+        });
+        expect(sent.threadId).toBe('looked-up-conv-99');
+        expect(sent.id).toBe('msg-only-1');
+
+        // Case B: create response empty and GET lookup returns empty -> throws 502 OlxApiError
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: [] }),
+          });
+
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487607',
+            text: 'Hi',
+            domain: 'olx.pl',
+          })
+        ).rejects.toMatchObject({ statusCode: 502 });
+      });
+
+      it('omits attachment name when name is null or non-string', async () => {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'conv-att-1',
+              messages: [
+                {
+                  id: 'msg-att-1',
+                  text: 'With null name attachment',
+                  attachments: [{ name: null, url: 'https://cdn.olx.pl/file.pdf' }],
+                },
+              ],
+            },
+          }),
+        });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1009487607',
+          text: 'With null name attachment',
+          domain: 'olx.pl',
+        });
+
+        expect(sent.attachments).toEqual([{ url: 'https://cdn.olx.pl/file.pdf' }]);
+        expect('name' in sent.attachments[0]!).toBe(false);
+      });
     });
   });
 });
