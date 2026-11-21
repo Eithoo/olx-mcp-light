@@ -1559,54 +1559,210 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(mockRequester.mock.calls[2]![0].method).toBe('POST');
       });
 
-      it('aborts with OlxAuthError and skips POST /api/conversations or caching when credentials switch during resolveOfferId await', async () => {
-        let resolveHtml!: (value: {
+      it('rejects idempotencyKey when threadId is provided with INVALID_PARAMETERS', async () => {
+        await expect(
+          messagingService.sendMessage({
+            threadId: 't-1',
+            text: 'Hi',
+            idempotencyKey: 'k-1',
+          })
+        ).rejects.toMatchObject({
+          code: 'INVALID_PARAMETERS',
+          message: expect.stringContaining('idempotency_key is only supported for listing_id sends'),
+        });
+        expect(mockRequester).not.toHaveBeenCalled();
+      });
+
+      it('skips leading empty, whitespace, or null row IDs in lookupExistingConversationId across post-create and 409 fallback with followRedirect: false', async () => {
+        // Case A: post-create lookup skips null/empty/whitespace rows and trims first valid ID
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 'msg-post-lookup', text: 'Hi' } }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                null,
+                {},
+                { id: null },
+                { id: '' },
+                { id: '   ' },
+                { id: '  conv-post-valid  ' },
+                { id: 'conv-post-second' },
+              ],
+            }),
+          });
+
+        const postLookupRes = await messagingService.sendMessage({
+          listingId: '1009487630',
+          text: 'Hi',
+          domain: 'olx.pl',
+        });
+
+        expect(postLookupRes.threadId).toBe('conv-post-valid');
+        expect(mockRequester.mock.calls[1]![0].followRedirect).toBe(false);
+
+        // Case B: 409 fallback lookup skips empty/whitespace rows and handles numeric IDs
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 409,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'exists' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [{ id: '' }, { id: '   ' }, { id: 987654 }, { id: 'conv-ignored' }],
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: { id: 'msg-409-lookup', conversation_id: '987654', text: 'Follow up' },
+            }),
+          });
+
+        const fallbackRes = await messagingService.sendMessage({
+          listingId: '1009487631',
+          text: 'Follow up',
+          domain: 'olx.pl',
+        });
+
+        expect(fallbackRes.threadId).toBe('987654');
+        expect(mockRequester.mock.calls[3]![0].followRedirect).toBe(false);
+        expect(mockRequester.mock.calls[4]![0].url).toBe(
+          'https://api.chat.olx.pl/api/conversations/987654/messages'
+        );
+      });
+
+      it('coalesces concurrent legacy -IDxxx.html URL and numeric listingId sends sharing an idempotencyKey after URL resolution', async () => {
+        let resolvePost!: (value: {
           statusCode: number;
           headers: Record<string, string>;
           body: string;
         }) => void;
-        const deferredHtml = new Promise<{
+        const deferredPost = new Promise<{
           statusCode: number;
           headers: Record<string, string>;
           body: string;
         }>((resolve) => {
-          resolveHtml = resolve;
+          resolvePost = resolve;
         });
 
-        mockRequester.mockImplementationOnce(() => deferredHtml);
+        mockRequester.mockImplementation(async (req) => {
+          if (req.url === 'https://www.olx.pl/d/oferta/stary-CID99-IDcoalesce1.html') {
+            return {
+              statusCode: 200,
+              headers: { 'content-type': 'text/html' },
+              body: '<html><head><script type="application/ld+json">{"sku":"55667788"}</script></head></html>',
+            };
+          }
+          if (req.url === 'https://api.chat.olx.pl/api/conversations') {
+            return deferredPost;
+          }
+          throw new Error(`Unexpected URL: ${req.url}`);
+        });
 
-        const sendPromise = messagingService.sendMessage({
-          listingId: 'https://www.olx.pl/d/oferta/test-offer-CID99-IDabcde.html',
-          text: 'Hello during switch',
+        const pNumeric = messagingService.sendMessage({
+          listingId: '55667788',
+          text: 'Same offer concurrent',
           domain: 'olx.pl',
-          idempotencyKey: 'idem-switch-resolve',
+          idempotencyKey: 'coalesce-legacy-numeric',
         });
 
         await vi.waitFor(() => {
           expect(mockRequester).toHaveBeenCalledTimes(1);
         });
-        expect(mockRequester.mock.calls[0]![0].url).toBe(
-          'https://www.olx.pl/d/oferta/test-offer-CID99-IDabcde.html'
-        );
 
-        await authManager.completeLogin(
+        const pLegacy = messagingService.sendMessage({
+          listingId: 'https://www.olx.pl/d/oferta/stary-CID99-IDcoalesce1.html',
+          text: 'Same offer concurrent',
+          domain: 'olx.pl',
+          idempotencyKey: 'coalesce-legacy-numeric',
+        });
+
+        await vi.waitFor(() => {
+          expect(mockRequester).toHaveBeenCalledTimes(2);
+        });
+
+        resolvePost({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 'msg-coalesced-1',
+              conversation_id: 'conv-coalesced-1',
+              text: 'Same offer concurrent',
+            },
+          }),
+        });
+
+        const [resNumeric, resLegacy] = await Promise.all([pNumeric, pLegacy]);
+        expect(resNumeric).toEqual(resLegacy);
+        expect(resNumeric.id).toBe('msg-coalesced-1');
+        expect(resNumeric.threadId).toBe('conv-coalesced-1');
+
+        const postCalls = mockRequester.mock.calls.filter(
+          ([req]) => req.url === 'https://api.chat.olx.pl/api/conversations'
+        );
+        expect(postCalls).toHaveLength(1);
+      });
+
+      it('aborts with OlxAuthError before POST /api/conversations when credentials switch after preflightGen reservation while withCredentialLock is pending', async () => {
+        let releaseSave!: () => void;
+        const saveGate = new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+        let notifySaveEntered!: () => void;
+        const saveEntered = new Promise<void>((resolve) => {
+          notifySaveEntered = resolve;
+        });
+
+        const originalSaveTokens = authStorage.saveTokens.bind(authStorage);
+        const saveSpy = vi
+          .spyOn(authStorage, 'saveTokens')
+          .mockImplementationOnce(async (tokens) => {
+            notifySaveEntered();
+            await saveGate;
+            return originalSaveTokens(tokens);
+          });
+
+        // Start completeLogin so it holds withCredentialLock before bumping generation (preflightGen is still 0)
+        const replacementLoginPromise = authManager.completeLogin(
           { accessToken: 'replacement-account-token' },
           'olx.pl'
         );
-        expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
+        await saveEntered;
+        expect(authManager.getCredentialGeneration('olx.pl')).toBe(0);
 
-        resolveHtml({
-          statusCode: 200,
-          headers: { 'content-type': 'text/html' },
-          body: '<html><head><script type="application/ld+json">{"sku":"55667788"}</script></head></html>',
+        // sendMessage captures preflightGen=0 and awaits getValidAccessTokenWithGeneration / withCredentialLock
+        const sendPromise = messagingService.sendMessage({
+          listingId: '55667788',
+          text: 'Hello during switch',
+          domain: 'olx.pl',
+          idempotencyKey: 'idem-switch-reserve',
         });
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Release completeLogin -> bumps credentialGeneration to 1 -> withAuth callback observes callbackStartGen=1 !== reservedGeneration=0
+        releaseSave();
+        await replacementLoginPromise;
+        expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
 
         const err = await sendPromise.catch((e: unknown) => e);
         expect(err).toBeInstanceOf(OlxAuthError);
         expect((err as OlxAuthError).message).toContain(
-          'Credentials for olx.pl changed during the request'
+          'Credentials for olx.pl changed after this operation reserved its idempotency key'
         );
-        expect(mockRequester).toHaveBeenCalledTimes(1);
+        expect(mockRequester).not.toHaveBeenCalled();
 
         mockRequester.mockResolvedValueOnce({
           statusCode: 201,
@@ -1624,19 +1780,20 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           listingId: '55667788',
           text: 'Hello during switch',
           domain: 'olx.pl',
-          idempotencyKey: 'idem-switch-resolve',
+          idempotencyKey: 'idem-switch-reserve',
         });
 
         expect(replacementResult.id).toBe('msg-replacement-acct');
         expect(replacementResult.threadId).toBe('conv-replacement-acct');
-        expect(mockRequester).toHaveBeenCalledTimes(2);
-        expect(mockRequester.mock.calls[1]![0].method).toBe('POST');
-        expect(mockRequester.mock.calls[1]![0].url).toBe(
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+        expect(mockRequester.mock.calls[0]![0].method).toBe('POST');
+        expect(mockRequester.mock.calls[0]![0].url).toBe(
           'https://api.chat.olx.pl/api/conversations'
         );
         expect(
-          (mockRequester.mock.calls[1]![0].headers as Record<string, string>)?.Authorization
+          (mockRequester.mock.calls[0]![0].headers as Record<string, string>)?.Authorization
         ).toBe('Bearer replacement-account-token');
+        saveSpy.mockRestore();
       });
     });
   });

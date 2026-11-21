@@ -235,15 +235,14 @@ describe('AuthManager & AuthStorage', () => {
     });
 
     it('automatically refreshes token and retries once on HTTP 401', async () => {
-      const now = Date.now();
-      await authStorage.saveTokens({
-        domain: 'olx.pl',
-        accessToken: 'stale-token',
-        refreshToken: 'my-refresh-token',
-        tokenType: 'Bearer',
-        expiresAt: now + 300_000,
-        obtainedAt: now,
-      });
+      await authManager.completeLogin(
+        {
+          accessToken: 'stale-token',
+          refreshToken: 'my-refresh-token',
+        },
+        'olx.pl'
+      );
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
 
       mockRequester.mockResolvedValueOnce({
         statusCode: 200,
@@ -267,11 +266,88 @@ describe('AuthManager & AuthStorage', () => {
 
       expect(result).toEqual({ data: 'success-after-refresh' });
       expect(op).toHaveBeenCalledTimes(2);
-      expect(op).toHaveBeenNthCalledWith(1, 'stale-token', 0);
-      expect(op).toHaveBeenNthCalledWith(2, 'new-fresh-token-401-recovery', 0);
+      expect(op).toHaveBeenNthCalledWith(1, 'stale-token', 1);
+      expect(op).toHaveBeenNthCalledWith(2, 'new-fresh-token-401-recovery', 1);
 
       const stored = await authStorage.getTokens('olx.pl');
       expect(stored?.accessToken).toBe('new-fresh-token-401-recovery');
+    });
+
+    it('aborts 401 refresh with OlxAuthError before /oauth2/token POST when replacement completeLogin holds withCredentialLock', async () => {
+      await authManager.completeLogin(
+        {
+          accessToken: 'initial-token',
+          refreshToken: 'initial-refresh-token',
+        },
+        'olx.pl'
+      );
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(1);
+
+      let releaseOp!: () => void;
+      const opGate = new Promise<void>((resolve) => {
+        releaseOp = resolve;
+      });
+      let notifyOpStarted!: () => void;
+      const opStarted = new Promise<void>((resolve) => {
+        notifyOpStarted = resolve;
+      });
+
+      const op = vi.fn().mockImplementationOnce(async () => {
+        notifyOpStarted();
+        await opGate;
+        throw new OlxApiError('Unauthorized', 401, 'https://www.olx.pl/api/v1/users/me');
+      });
+
+      const withAuthPromise = authManager.withAuth('olx.pl', op);
+      await opStarted;
+
+      let releaseSave!: () => void;
+      const saveGate = new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      let notifySaveEntered!: () => void;
+      const saveEntered = new Promise<void>((resolve) => {
+        notifySaveEntered = resolve;
+      });
+
+      const originalSaveTokens = authStorage.saveTokens.bind(authStorage);
+      const saveSpy = vi
+        .spyOn(authStorage, 'saveTokens')
+        .mockImplementationOnce(async (tokens) => {
+          notifySaveEntered();
+          await saveGate;
+          return originalSaveTokens(tokens);
+        });
+
+      const replacementPromise = authManager.completeLogin(
+        {
+          accessToken: 'replacement-token',
+          refreshToken: 'replacement-refresh-token',
+        },
+        'olx.pl'
+      );
+      await saveEntered;
+
+      // Replacement login holds withCredentialLock before bumping generation; trigger 401 now
+      releaseOp();
+      // Allow withAuth's 401 handler to queue behind withCredentialLock before releasing saveTokens
+      await Promise.resolve();
+      await Promise.resolve();
+
+      releaseSave();
+      await replacementPromise;
+      expect(authManager.getCredentialGeneration('olx.pl')).toBe(2);
+
+      await expect(withAuthPromise).rejects.toThrow(
+        /Credentials for olx\.pl changed during the request/
+      );
+      expect(op).toHaveBeenCalledTimes(1);
+      expect(op).toHaveBeenNthCalledWith(1, 'initial-token', 1);
+      expect(mockRequester).not.toHaveBeenCalled();
+
+      const stored = await authStorage.getTokens('olx.pl');
+      expect(stored?.accessToken).toBe('replacement-token');
+      saveSpy.mockRestore();
     });
 
     it('propagates non-401 errors without attempting refresh', async () => {

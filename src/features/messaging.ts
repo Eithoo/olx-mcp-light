@@ -237,6 +237,13 @@ export class MessagingService {
       throw new OlxError('Provide either thread_id or listing_id, not both.', 'INVALID_PARAMETERS');
     }
 
+    if (cleanThreadId && cleanIdempotencyKey) {
+      throw new OlxError(
+        'idempotency_key is only supported for listing_id sends and cannot be used with thread_id.',
+        'INVALID_PARAMETERS'
+      );
+    }
+
     if (cleanThreadId) {
       return this.sendToExistingThread(cleanThreadId, cleanText, targetDomain);
     }
@@ -341,11 +348,19 @@ export class MessagingService {
 
     const rawDirectId = parsed.url || looksLikeHttpUrl ? pathnameNumericId : parsed.numericId;
     const initialOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
-    const canonicalTarget = initialOfferId?.trimmedOfferId ?? resolveTarget;
+    const resolvedOffer =
+      initialOfferId ??
+      validateNumericOffer(
+        await this.adapterRegistry
+          .getAdapter(effectiveDomain)
+          .resolveOfferId(resolveTarget, effectiveDomain)
+      );
     const cleanIdempotencyKey = idempotencyKey?.trim() || undefined;
 
-    const executeListingSend = async (operationId: string): Promise<NormalizedMessage> => {
-      let cachedOfferId = initialOfferId;
+    const executeListingSend = async (
+      operationId: string,
+      reservedGeneration?: number
+    ): Promise<NormalizedMessage> => {
       let cachedExistingThreadId: string | undefined;
       let cachedCreateResponse:
         | { value: U2uChatSendResponse; messageId: string; expiresAt: number }
@@ -363,22 +378,13 @@ export class MessagingService {
               ? this.authManager.getCredentialGeneration(effectiveDomain)
               : 0;
 
-        if (!cachedOfferId) {
-          const resolved = await this.adapterRegistry
-            .getAdapter(effectiveDomain)
-            .resolveOfferId(resolveTarget, effectiveDomain);
-          if (
-            typeof this.authManager.getCredentialGeneration === 'function' &&
-            this.authManager.getCredentialGeneration(effectiveDomain) !== callbackStartGen
-          ) {
-            throw new OlxAuthError(
-              `Credentials for ${effectiveDomain} changed during the request. Aborting operation to avoid acting under a replacement account.`
-            );
-          }
-          cachedOfferId = validateNumericOffer(resolved);
+        if (reservedGeneration !== undefined && callbackStartGen !== reservedGeneration) {
+          throw new OlxAuthError(
+            `Credentials for ${effectiveDomain} changed after this operation reserved its idempotency key. Please repeat the operation.`
+          );
         }
 
-        const { numericOfferId } = cachedOfferId;
+        const { numericOfferId } = resolvedOffer;
         const finalizationKey = `gen-${callbackStartGen}:${effectiveDomain}:${numericOfferId}:${operationId}`;
         initialFinalizationKey ??= finalizationKey;
         const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
@@ -557,7 +563,7 @@ export class MessagingService {
       typeof this.authManager.getCredentialGeneration === 'function'
         ? this.authManager.getCredentialGeneration(effectiveDomain)
         : 0;
-    const inFlightKey = `gen-${preflightGen}:${effectiveDomain}:${canonicalTarget}:${cleanIdempotencyKey}`;
+    const inFlightKey = `gen-${preflightGen}:${effectiveDomain}:${resolvedOffer.numericOfferId}:${cleanIdempotencyKey}`;
     const existingInFlight = this.inFlightOperations.get(inFlightKey);
     if (existingInFlight) {
       if (existingInFlight.text !== cleanText) {
@@ -570,7 +576,7 @@ export class MessagingService {
     }
 
     let trackedPromise!: Promise<NormalizedMessage>;
-    trackedPromise = executeListingSend(cleanIdempotencyKey).finally(() => {
+    trackedPromise = executeListingSend(cleanIdempotencyKey, preflightGen).finally(() => {
       const current = this.inFlightOperations.get(inFlightKey);
       if (current?.promise === trackedPromise) {
         this.inFlightOperations.delete(inFlightKey);
@@ -651,6 +657,7 @@ export class MessagingService {
       url: `${chatBaseUrl}/api/conversations`,
       method: 'GET',
       domain,
+      followRedirect: false,
       headers: {
         ...chatHeaders,
         'X-Api-Version': '2',
@@ -662,12 +669,16 @@ export class MessagingService {
       },
     });
 
-    const existingRawId = lookup?.data?.[0]?.id;
-    const existingThreadId =
-      existingRawId !== undefined && existingRawId !== null
-        ? String(existingRawId).trim()
-        : '';
-    return existingThreadId || undefined;
+    const rows = Array.isArray(lookup?.data) ? lookup.data : [];
+    for (const row of rows) {
+      if (row && (typeof row.id === 'string' || typeof row.id === 'number')) {
+        const trimmed = String(row.id).trim();
+        if (trimmed.length > 0) {
+          return trimmed;
+        }
+      }
+    }
+    return undefined;
   }
 
   /**
