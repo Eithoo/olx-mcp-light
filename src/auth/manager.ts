@@ -113,6 +113,7 @@ interface RefreshWithGenerationResult {
 interface InFlightRefreshEntry {
   promise?: Promise<RefreshWithGenerationResult>;
   snapshotTaken: boolean;
+  queuedGeneration: number;
   expectedGeneration?: number | undefined;
 }
 
@@ -143,12 +144,13 @@ export class AuthManager {
 
   /**
    * Increments the credential generation counter for `domain` when credentials are replaced or cleared,
-   * and evicts any already-snapshotted stale in-flight refresh promise for `domain`.
+   * and evicts any stale in-flight refresh entry (already snapshotted or queued in an earlier generation).
    */
   private bumpCredentialGeneration(domain: OlxDomain): void {
-    this.credentialGenerations.set(domain, this.getCredentialGeneration(domain) + 1);
+    const nextGen = this.getCredentialGeneration(domain) + 1;
+    this.credentialGenerations.set(domain, nextGen);
     const entry = this.inFlightRefreshes.get(domain);
-    if (entry?.snapshotTaken) {
+    if (entry && (entry.snapshotTaken || entry.queuedGeneration < nextGen)) {
       this.inFlightRefreshes.delete(domain);
     }
   }
@@ -614,23 +616,32 @@ export class AuthManager {
     domain: OlxDomain,
     expectedGeneration?: number
   ): Promise<RefreshWithGenerationResult> {
+    const currentGeneration = this.getCredentialGeneration(domain);
     const existingEntry = this.inFlightRefreshes.get(domain);
     if (existingEntry?.promise) {
       if (
         expectedGeneration !== undefined &&
-        ((existingEntry.expectedGeneration !== undefined &&
-          existingEntry.expectedGeneration !== expectedGeneration) ||
-          this.getCredentialGeneration(domain) !== expectedGeneration)
+        (existingEntry.queuedGeneration !== expectedGeneration ||
+          (existingEntry.expectedGeneration !== undefined &&
+            existingEntry.expectedGeneration !== expectedGeneration) ||
+          currentGeneration !== expectedGeneration)
       ) {
         throw new OlxAuthError(
           `Credentials for ${domain} changed during the request; please repeat the operation.`
         );
       }
-      return existingEntry.promise;
+      if (existingEntry.queuedGeneration !== currentGeneration) {
+        if (this.inFlightRefreshes.get(domain) === existingEntry) {
+          this.inFlightRefreshes.delete(domain);
+        }
+      } else {
+        return existingEntry.promise;
+      }
     }
 
     const entry: InFlightRefreshEntry = {
       snapshotTaken: false,
+      queuedGeneration: currentGeneration,
       expectedGeneration,
     };
 

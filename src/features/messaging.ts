@@ -115,6 +115,10 @@ export class MessagingService {
     string,
     { text: string; promise: Promise<NormalizedMessage> }
   >();
+  private readonly completedIdempotentSends = new Map<
+    string,
+    { text: string; result: NormalizedMessage; expiresAt: number }
+  >();
 
   constructor(
     httpClient: OlxHttpClient,
@@ -348,6 +352,10 @@ export class MessagingService {
 
     const rawDirectId = parsed.url || looksLikeHttpUrl ? pathnameNumericId : parsed.numericId;
     const initialOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
+    const initiatedGeneration =
+      typeof this.authManager.getCredentialGeneration === 'function'
+        ? this.authManager.getCredentialGeneration(effectiveDomain)
+        : 0;
     const resolvedOffer =
       initialOfferId ??
       validateNumericOffer(
@@ -355,11 +363,20 @@ export class MessagingService {
           .getAdapter(effectiveDomain)
           .resolveOfferId(resolveTarget, effectiveDomain)
       );
+    if (
+      !initialOfferId &&
+      typeof this.authManager.getCredentialGeneration === 'function' &&
+      this.authManager.getCredentialGeneration(effectiveDomain) !== initiatedGeneration
+    ) {
+      throw new OlxAuthError(
+        `Credentials for ${effectiveDomain} changed during the request. Aborting operation to avoid acting under a replacement account.`
+      );
+    }
     const cleanIdempotencyKey = idempotencyKey?.trim() || undefined;
 
     const executeListingSend = async (
       operationId: string,
-      reservedGeneration?: number
+      expectedGeneration: number
     ): Promise<NormalizedMessage> => {
       let cachedExistingThreadId: string | undefined;
       let cachedCreateResponse:
@@ -378,9 +395,9 @@ export class MessagingService {
               ? this.authManager.getCredentialGeneration(effectiveDomain)
               : 0;
 
-        if (reservedGeneration !== undefined && callbackStartGen !== reservedGeneration) {
+        if (callbackStartGen !== expectedGeneration) {
           throw new OlxAuthError(
-            `Credentials for ${effectiveDomain} changed after this operation reserved its idempotency key. Please repeat the operation.`
+            `Credentials for ${effectiveDomain} changed during the request. Aborting operation to avoid acting under a replacement account.`
           );
         }
 
@@ -556,15 +573,22 @@ export class MessagingService {
     };
 
     if (!cleanIdempotencyKey) {
-      return executeListingSend(crypto.randomUUID());
+      return executeListingSend(crypto.randomUUID(), initiatedGeneration);
     }
 
-    const preflightGen =
-      typeof this.authManager.getCredentialGeneration === 'function'
-        ? this.authManager.getCredentialGeneration(effectiveDomain)
-        : 0;
-    const inFlightKey = `gen-${preflightGen}:${effectiveDomain}:${resolvedOffer.numericOfferId}:${cleanIdempotencyKey}`;
-    const existingInFlight = this.inFlightOperations.get(inFlightKey);
+    const operationKey = `gen-${initiatedGeneration}:${effectiveDomain}:${resolvedOffer.numericOfferId}:${cleanIdempotencyKey}`;
+    const completed = this.getCompletedIdempotentSend(operationKey);
+    if (completed) {
+      if (completed.text !== cleanText) {
+        throw new OlxError(
+          'Idempotency key was already used with different message text for this listing.',
+          'INVALID_PARAMETERS'
+        );
+      }
+      return completed.result;
+    }
+
+    const existingInFlight = this.inFlightOperations.get(operationKey);
     if (existingInFlight) {
       if (existingInFlight.text !== cleanText) {
         throw new OlxError(
@@ -576,13 +600,18 @@ export class MessagingService {
     }
 
     let trackedPromise!: Promise<NormalizedMessage>;
-    trackedPromise = executeListingSend(cleanIdempotencyKey, preflightGen).finally(() => {
-      const current = this.inFlightOperations.get(inFlightKey);
-      if (current?.promise === trackedPromise) {
-        this.inFlightOperations.delete(inFlightKey);
-      }
-    });
-    this.inFlightOperations.set(inFlightKey, {
+    trackedPromise = executeListingSend(cleanIdempotencyKey, initiatedGeneration)
+      .then((result) => {
+        this.setCompletedIdempotentSend(operationKey, cleanText, result);
+        return result;
+      })
+      .finally(() => {
+        const current = this.inFlightOperations.get(operationKey);
+        if (current?.promise === trackedPromise) {
+          this.inFlightOperations.delete(operationKey);
+        }
+      });
+    this.inFlightOperations.set(operationKey, {
       text: cleanText,
       promise: trackedPromise,
     });
@@ -590,18 +619,71 @@ export class MessagingService {
   }
 
   /**
-   * Retrieves a non-expired pending finalization entry, pruning expired entries.
+   * Retrieves a non-expired bounded cache entry, deleting it if expired.
    */
-  private getPendingFinalization(key: string): PendingFinalizationEntry | undefined {
-    const entry = this.pendingFinalizations.get(key);
+  private getValidBoundedEntry<T extends { expiresAt: number }>(
+    map: Map<string, T>,
+    key: string
+  ): T | undefined {
+    const entry = map.get(key);
     if (!entry) {
       return undefined;
     }
     if (entry.expiresAt <= Date.now()) {
-      this.pendingFinalizations.delete(key);
+      map.delete(key);
       return undefined;
     }
     return entry;
+  }
+
+  /**
+   * Prunes expired entries from `map` and evicts the oldest remaining entry only if still at capacity.
+   */
+  private pruneAndEvictForSet<T extends { expiresAt: number }>(
+    map: Map<string, T>,
+    key: string,
+    now: number
+  ): void {
+    for (const [existingKey, existingEntry] of map.entries()) {
+      if (existingEntry.expiresAt <= now) {
+        map.delete(existingKey);
+      }
+    }
+    if (!map.has(key) && map.size >= PENDING_FINALIZATION_MAX_ENTRIES) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) {
+        map.delete(oldestKey);
+      }
+    }
+  }
+
+  /**
+   * Retrieves a non-expired completed idempotent send entry, pruning expired entries.
+   */
+  private getCompletedIdempotentSend(
+    key: string
+  ): { text: string; result: NormalizedMessage; expiresAt: number } | undefined {
+    return this.getValidBoundedEntry(this.completedIdempotentSends, key);
+  }
+
+  /**
+   * Stores a completed idempotent send entry with TTL pruning and bounded capacity.
+   */
+  private setCompletedIdempotentSend(key: string, text: string, result: NormalizedMessage): void {
+    const now = Date.now();
+    this.pruneAndEvictForSet(this.completedIdempotentSends, key, now);
+    this.completedIdempotentSends.set(key, {
+      text,
+      result,
+      expiresAt: now + PENDING_FINALIZATION_TTL_MS,
+    });
+  }
+
+  /**
+   * Retrieves a non-expired pending finalization entry, pruning expired entries.
+   */
+  private getPendingFinalization(key: string): PendingFinalizationEntry | undefined {
+    return this.getValidBoundedEntry(this.pendingFinalizations, key);
   }
 
   /**
@@ -622,20 +704,7 @@ export class MessagingService {
       return;
     }
 
-    for (const [existingKey, existingEntry] of this.pendingFinalizations.entries()) {
-      if (existingEntry.expiresAt <= now) {
-        this.pendingFinalizations.delete(existingKey);
-      }
-    }
-    if (
-      !this.pendingFinalizations.has(key) &&
-      this.pendingFinalizations.size >= PENDING_FINALIZATION_MAX_ENTRIES
-    ) {
-      const oldestKey = this.pendingFinalizations.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.pendingFinalizations.delete(oldestKey);
-      }
-    }
+    this.pruneAndEvictForSet(this.pendingFinalizations, key, now);
     this.pendingFinalizations.set(key, {
       response,
       messageId,

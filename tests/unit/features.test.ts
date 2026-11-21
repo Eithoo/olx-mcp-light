@@ -1760,7 +1760,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         const err = await sendPromise.catch((e: unknown) => e);
         expect(err).toBeInstanceOf(OlxAuthError);
         expect((err as OlxAuthError).message).toContain(
-          'Credentials for olx.pl changed after this operation reserved its idempotency key'
+          'Credentials for olx.pl changed during the request. Aborting operation to avoid acting under a replacement account.'
         );
         expect(mockRequester).not.toHaveBeenCalled();
 
@@ -1794,6 +1794,194 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           (mockRequester.mock.calls[0]![0].headers as Record<string, string>)?.Authorization
         ).toBe('Bearer replacement-account-token');
         saveSpy.mockRestore();
+      });
+
+      it('aborts with OlxAuthError for both unkeyed and keyed legacy -IDxxx.html URL sends when completeLogin replaces credentials while resolveOfferId is pending', async () => {
+        for (const idempotencyKey of [undefined, 'keyed-during-resolve'] as const) {
+          mockRequester.mockReset();
+          const legacyUrl = `https://www.olx.pl/d/oferta/stary-CID99-IDpending${idempotencyKey ? 'keyed' : 'unkeyed'}.html`;
+
+          let resolveHtml!: (value: {
+            statusCode: number;
+            headers: Record<string, string>;
+            body: string;
+          }) => void;
+          const deferredHtml = new Promise<{
+            statusCode: number;
+            headers: Record<string, string>;
+            body: string;
+          }>((resolve) => {
+            resolveHtml = resolve;
+          });
+
+          mockRequester.mockImplementation(async (req) => {
+            if (req.url === legacyUrl) {
+              return deferredHtml;
+            }
+            throw new Error(`Unexpected URL: ${req.url}`);
+          });
+
+          const sendPromise = messagingService.sendMessage({
+            listingId: legacyUrl,
+            text: 'Message during resolveOfferId',
+            domain: 'olx.pl',
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          });
+
+          await vi.waitFor(() => {
+            expect(mockRequester).toHaveBeenCalledTimes(1);
+          });
+
+          await authManager.completeLogin(
+            { accessToken: `replacement-during-resolve-${idempotencyKey ?? 'unkeyed'}` },
+            'olx.pl'
+          );
+
+          resolveHtml({
+            statusCode: 200,
+            headers: { 'content-type': 'text/html' },
+            body: '<html><head><script type="application/ld+json">{"sku":"88776655"}</script></head></html>',
+          });
+
+          const err = await sendPromise.catch((e: unknown) => e);
+          expect(err).toBeInstanceOf(OlxAuthError);
+          expect((err as OlxAuthError).message).toContain(
+            'Aborting operation to avoid acting under a replacement account'
+          );
+          const postCalls = mockRequester.mock.calls.filter(
+            ([req]) => req.url === 'https://api.chat.olx.pl/api/conversations'
+          );
+          expect(postCalls).toHaveLength(0);
+        }
+      });
+
+      it('deduplicates overlapping keyed numeric and legacy -IDxxx.html URL sends when numeric POST completes before URL resolution finishes, while keeping unkeyed sends separate', async () => {
+        const keyedUrl = 'https://www.olx.pl/d/oferta/stary-CID99-IDlatehtml1.html';
+        let resolveKeyedHtml!: (value: {
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }) => void;
+        const deferredKeyedHtml = new Promise<{
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }>((resolve) => {
+          resolveKeyedHtml = resolve;
+        });
+
+        const unkeyedUrl = 'https://www.olx.pl/d/oferta/stary-CID99-IDlatehtml2.html';
+        let resolveUnkeyedHtml!: (value: {
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }) => void;
+        const deferredUnkeyedHtml = new Promise<{
+          statusCode: number;
+          headers: Record<string, string>;
+          body: string;
+        }>((resolve) => {
+          resolveUnkeyedHtml = resolve;
+        });
+
+        let postSequence = 0;
+        mockRequester.mockImplementation(async (req) => {
+          if (req.url === keyedUrl) {
+            return deferredKeyedHtml;
+          }
+          if (req.url === unkeyedUrl) {
+            return deferredUnkeyedHtml;
+          }
+          if (req.url === 'https://api.chat.olx.pl/api/conversations') {
+            postSequence += 1;
+            const parsedBody = (
+              typeof req.body === 'string' ? JSON.parse(req.body) : (req.body ?? {})
+            ) as { message?: { text?: string } };
+            return {
+              statusCode: 201,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                data: {
+                  id: `msg-seq-${postSequence}`,
+                  conversation_id: `conv-seq-${postSequence}`,
+                  text: parsedBody.message?.text ?? '',
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected URL: ${req.url}`);
+        });
+
+        // 1. Keyed: legacy URL send starts, numeric send completes FIRST, then legacy HTML fetch resolves
+        const pKeyedLegacy = messagingService.sendMessage({
+          listingId: keyedUrl,
+          text: 'Overlapping keyed',
+          domain: 'olx.pl',
+          idempotencyKey: 'overlap-keyed-1',
+        });
+
+        await vi.waitFor(() => {
+          expect(
+            mockRequester.mock.calls.filter(([req]) => req.url === keyedUrl)
+          ).toHaveLength(1);
+        });
+
+        const resKeyedNumeric = await messagingService.sendMessage({
+          listingId: '77889900',
+          text: 'Overlapping keyed',
+          domain: 'olx.pl',
+          idempotencyKey: 'overlap-keyed-1',
+        });
+        expect(resKeyedNumeric.id).toBe('msg-seq-1');
+        expect(resKeyedNumeric.threadId).toBe('conv-seq-1');
+
+        resolveKeyedHtml({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: '<html><head><script type="application/ld+json">{"sku":"77889900"}</script></head></html>',
+        });
+
+        const resKeyedLegacy = await pKeyedLegacy;
+        expect(resKeyedLegacy).toEqual(resKeyedNumeric);
+        expect(
+          mockRequester.mock.calls.filter(
+            ([req]) => req.url === 'https://api.chat.olx.pl/api/conversations'
+          )
+        ).toHaveLength(1);
+
+        // 2. Unkeyed in the same timing: must still issue two separate POSTs
+        const pUnkeyedLegacy = messagingService.sendMessage({
+          listingId: unkeyedUrl,
+          text: 'Overlapping unkeyed',
+          domain: 'olx.pl',
+        });
+
+        await vi.waitFor(() => {
+          expect(
+            mockRequester.mock.calls.filter(([req]) => req.url === unkeyedUrl)
+          ).toHaveLength(1);
+        });
+
+        const resUnkeyedNumeric = await messagingService.sendMessage({
+          listingId: '77889901',
+          text: 'Overlapping unkeyed',
+          domain: 'olx.pl',
+        });
+
+        resolveUnkeyedHtml({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: '<html><head><script type="application/ld+json">{"sku":"77889901"}</script></head></html>',
+        });
+
+        const resUnkeyedLegacy = await pUnkeyedLegacy;
+        expect(resUnkeyedNumeric.id).toBe('msg-seq-2');
+        expect(resUnkeyedLegacy.id).toBe('msg-seq-3');
+        expect(
+          mockRequester.mock.calls.filter(
+            ([req]) => req.url === 'https://api.chat.olx.pl/api/conversations'
+          )
+        ).toHaveLength(3);
       });
     });
   });
