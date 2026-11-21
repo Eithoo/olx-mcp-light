@@ -520,7 +520,7 @@ npx -y olx-mcp-light --debug
 
 ## 🤝 Contributing & Security
 
-- **Contributing**: See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for local setup, coding guidelines (zero `var`, stdio hygiene), testing expectations, and the PR workflow.
+- **Contributing**: See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for local setup, coding guidelines (modern `const`/`let`, stdio hygiene), testing expectations, and the PR workflow.
 - **Security Policy**: See [docs/SECURITY.md](docs/SECURITY.md) for private vulnerability reporting and architectural privacy guarantees.
 
 ---

@@ -87,7 +87,7 @@ olx-mcp-light/
 │       ├── auth-manager.test.ts                <-- OAuth2 token storage, refresh mutex & 401 retry tests
 │       ├── auth-token-import.test.ts           <-- Direct token/cookie/refresh_token import & concurrency tests
 │       ├── cli.test.ts                         <-- CLI entrypoint flags (--help, --version, --check-health)
-│       ├── code-quality.test.ts                <-- Zero "var" policy, LruCache, Node 24 engine guards
+│       ├── code-quality.test.ts                <-- Modern const/let AST policy, LruCache, Node 24 engine guards
 │       ├── concurrency-idempotency.test.ts     <-- Concurrent requests, refresh deduplication & idempotency
 │       ├── defect-remediation.test.ts          <-- Regression tests for DEF-01 through DEF-14 fixes
 │       ├── empirical-m2-stress.test.ts         <-- Multi-query bounds, pacing delay & deduplication stress

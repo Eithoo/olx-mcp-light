@@ -47,8 +47,8 @@ npm test
 
 ## 📐 Coding Guidelines & Standards
 
-### 1. Zero "var" Policy
-`var` declarations are strictly forbidden anywhere in the codebase. All variable declarations must use `const` or `let`. This is enforced by automated AST checks in `tests/unit/code-quality.test.ts`.
+### 1. Modern Variable Declarations (`const` / `let`)
+Use `const` by default and `let` when reassignment or pre-block declaration is needed. Avoid runtime `var`; reserve `var` strictly for rare JavaScript/TypeScript edge cases where `const`/`let` cannot express the semantics (such as `declare global { var ... }` ambient type augmentations, or an intentional scope edge case documented with `// var-ok: <reason>`). This is enforced by automated AST checks in `tests/unit/code-quality.test.ts`.
 
 ### 2. Standard I/O (Stdio) Transport Hygiene
 In Model Context Protocol stdio servers, standard output (`stdout`) is strictly reserved for JSON-RPC protocol frames.
@@ -103,7 +103,7 @@ Every bug fix or feature enhancement **must** include automated tests.
    ```bash
    npm run typecheck && npm test && npm run build
    ```
-5. **Push, Review & Merge Gates**:
+5. **Push & Review Readiness**:
    - Push your branch to GitHub and open a Pull Request against `main`.
    - Provide a clear explanation of what changed, why it changed, and how it was tested.
-   - Wait for all GitHub Actions CI checks to pass and address all feedback/review threads from human or automated reviewers (e.g., CodeRabbit when enabled) before merging.
+   - Ensure all GitHub Actions CI checks pass and address all feedback/review threads from maintainers or automated reviewers (e.g., CodeRabbit when active on the PR) so the PR is ready for maintainer merge.
