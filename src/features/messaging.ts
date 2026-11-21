@@ -469,27 +469,69 @@ export class MessagingService {
           threadId: string,
           fallbackMsgId: string
         ): Promise<NormalizedMessage> => {
-          const fallbackResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
-            url: `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`,
-            method: 'POST',
-            domain: effectiveDomain,
-            headers: chatHeaders,
-            followRedirect: false,
-            json: {
-              message: {
-                text: cleanText,
-                message_id: fallbackMsgId,
-                attachments: [],
+          const fallbackUrl = `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`;
+          let fallbackResponse: U2uChatSendResponse;
+          try {
+            fallbackResponse = await this.httpClient.requestJson<U2uChatSendResponse>({
+              url: fallbackUrl,
+              method: 'POST',
+              domain: effectiveDomain,
+              headers: chatHeaders,
+              followRedirect: false,
+              json: {
+                message: {
+                  text: cleanText,
+                  message_id: fallbackMsgId,
+                  attachments: [],
+                },
               },
-            },
-          });
-          if (extractPayloadError(fallbackResponse)) {
-            throw new OlxApiError(
-              'Chat API returned an error body with a 2xx status on fallback send.',
-              201,
-              `${chatBaseUrl}/api/conversations/${encodeURIComponent(threadId)}/messages`
-            );
+            });
+            if (extractPayloadError(fallbackResponse)) {
+              throw new OlxApiError(
+                'Chat API returned an error body with a 2xx status on fallback send.',
+                201,
+                fallbackUrl
+              );
+            }
+          } catch (error) {
+            if (error instanceof OlxApiError && error.statusCode === 401) {
+              throw error;
+            }
+
+            if (isKeyed) {
+              if (
+                !(error instanceof OlxApiError) ||
+                error.statusCode === 0 ||
+                (error.statusCode >= 200 && error.statusCode < 300) ||
+                error.statusCode >= 500
+              ) {
+                const currentFallback = this.pendingFallbackSends.get(finalizationKey);
+                if (!currentFallback || currentFallback.fallbackMessageId === fallbackMsgId) {
+                  const renewedExpiresAt = Math.max(
+                    activeFallbackExpiresAt ?? currentFallback?.expiresAt ?? 0,
+                    Date.now() + PENDING_FINALIZATION_TTL_MS
+                  );
+                  activeFallbackExpiresAt = renewedExpiresAt;
+                  this.setPendingFallbackSend(
+                    finalizationKey,
+                    threadId,
+                    fallbackMsgId,
+                    cleanText,
+                    renewedExpiresAt
+                  );
+                }
+              } else if (error.statusCode >= 400 && error.statusCode < 500) {
+                if (
+                  this.pendingFallbackSends.get(finalizationKey)?.fallbackMessageId === fallbackMsgId
+                ) {
+                  this.pendingFallbackSends.delete(finalizationKey);
+                }
+              }
+            }
+
+            throw error;
           }
+
           if (
             isKeyed &&
             this.pendingFallbackSends.get(finalizationKey)?.fallbackMessageId === fallbackMsgId
@@ -1045,6 +1087,10 @@ export class MessagingService {
     }
 
     const rows = lookup.data;
+    if (rows.length === 0) {
+      return undefined;
+    }
+
     for (const row of rows) {
       if (row && (typeof row.id === 'string' || typeof row.id === 'number')) {
         const trimmed = String(row.id).trim();
@@ -1053,7 +1099,12 @@ export class MessagingService {
         }
       }
     }
-    return undefined;
+
+    throw new OlxApiError(
+      'Chat API conversation lookup returned rows without a valid conversation ID.',
+      502,
+      `${chatBaseUrl}/api/conversations`
+    );
   }
 
   /**
