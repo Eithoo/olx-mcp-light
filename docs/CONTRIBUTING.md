@@ -89,17 +89,21 @@ Every bug fix or feature enhancement **must** include automated tests.
 
 ## 🔀 Submitting Pull Requests
 
-1. **Create a Topic Branch**:
+1. **Sync with Remote & Create a Topic Branch**:
    ```bash
-   git checkout -b feat/my-new-feature
-   # or: git checkout -b fix/issue-description
+   git fetch --all --prune
+   git checkout -b feat/my-new-feature origin/main
+   # or: git checkout -b fix/issue-description origin/main
    ```
-2. **Make Atomic Commits**: Write clear, descriptive commit messages.
-3. **Verify Pre-PR Quality**:
+2. **Keep Documentation in Sync with Your PR**:
+   - Include any `README.md`, `docs/`, tool table, or test count updates caused by your change on the same topic branch so they ship inside the PR.
+   - Keep new documentation organized under `docs/` rather than adding extra markdown files to the repository root.
+3. **Make Atomic Commits**: Write clear, descriptive commit messages.
+4. **Verify Pre-PR Quality**:
    ```bash
    npm run typecheck && npm test && npm run build
    ```
-4. **Push and Open PR**:
+5. **Push, Review & Merge Gates**:
    - Push your branch to GitHub and open a Pull Request against `main`.
    - Provide a clear explanation of what changed, why it changed, and how it was tested.
-   - Ensure all GitHub Actions status checks pass cleanly.
+   - Wait for all GitHub Actions CI checks to pass and address all feedback/review threads from human or automated reviewers (e.g., CodeRabbit when enabled) before merging.
