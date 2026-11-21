@@ -111,9 +111,12 @@ export function registerMessagingTools(
         .string()
         .min(1)
         .max(128)
+        .refine((val) => val.trim().length > 0, {
+          message: 'idempotency_key cannot be empty or whitespace-only.',
+        })
         .optional()
         .describe(
-          'Optional idempotency key (listing_id sends only; rejected when thread_id is set) to deduplicate concurrent or repeated retries and resume post-create thread lookup or fallback message sends across caller retries'
+          'Optional idempotency key (listing_id sends only; rejected when thread_id is set or whitespace-only) to deduplicate concurrent retries and resume incomplete post-create lookups, uncertain creates, or fallback sends. Process-local and bounded (5-minute TTL, max 100 entries; entries may be evicted sooner when full, after which retrying with the same key can send another message).'
         ),
     },
     async ({ thread_id, listing_id, text, domain, idempotency_key }) =>

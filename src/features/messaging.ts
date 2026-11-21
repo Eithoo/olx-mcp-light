@@ -90,6 +90,16 @@ interface PendingFallbackSendEntry {
 }
 
 /**
+ * Cached keyed `POST /api/conversations` attempt awaiting completion or uncertain-outcome resolution.
+ */
+interface PendingCreateAttemptEntry {
+  messageId: string;
+  status: 'in_progress' | 'uncertain';
+  text: string;
+  expiresAt: number;
+}
+
+/**
  * Paginated thread list envelope returned by `MessagingService.listThreads`.
  */
 export interface ListThreadsResult {
@@ -123,6 +133,7 @@ export class MessagingService {
   private readonly adapterRegistry: AdapterRegistry;
   private readonly pendingFinalizations = new Map<string, PendingFinalizationEntry>();
   private readonly pendingFallbackSends = new Map<string, PendingFallbackSendEntry>();
+  private readonly pendingCreateAttempts = new Map<string, PendingCreateAttemptEntry>();
   private readonly inFlightOperations = new Map<
     string,
     { text: string; promise: Promise<NormalizedMessage> }
@@ -238,9 +249,14 @@ export class MessagingService {
 
     const cleanThreadId = rawThreadId?.trim() || undefined;
     const cleanListingId = rawListingId?.trim() || undefined;
-    const cleanIdempotencyKey = isLegacyArgs
-      ? undefined
-      : threadIdOrOptions.idempotencyKey?.trim() || undefined;
+    const rawIdempotencyKey = isLegacyArgs ? undefined : threadIdOrOptions.idempotencyKey;
+    if (rawIdempotencyKey !== undefined && !rawIdempotencyKey.trim()) {
+      throw new OlxError(
+        'idempotency_key cannot be empty or whitespace-only.',
+        'INVALID_PARAMETERS'
+      );
+    }
+    const cleanIdempotencyKey = rawIdempotencyKey?.trim() || undefined;
 
     if (!cleanThreadId && !cleanListingId) {
       throw new OlxError(
@@ -550,7 +566,7 @@ export class MessagingService {
           }
         }
 
-        const activeMessageId = cachedCreateResponse?.messageId ?? messageId;
+        let activeMessageId = cachedCreateResponse?.messageId ?? messageId;
 
         if (cachedCreateResponse !== undefined) {
           return finalizeCreateResponse(
@@ -558,6 +574,63 @@ export class MessagingService {
             activeMessageId,
             cachedCreateResponse.expiresAt
           );
+        }
+
+        const deleteCreateAttemptIfOwned = (ownerMsgId: string): void => {
+          if (
+            isKeyed &&
+            this.pendingCreateAttempts.get(finalizationKey)?.messageId === ownerMsgId
+          ) {
+            this.pendingCreateAttempts.delete(finalizationKey);
+          }
+        };
+
+        if (isKeyed) {
+          const existingAttempt = this.getValidBoundedEntry(
+            this.pendingCreateAttempts,
+            finalizationKey
+          );
+          if (existingAttempt) {
+            if (existingAttempt.text !== cleanText) {
+              throw new OlxError(
+                'Idempotency key was already used with different message text for this listing.',
+                'INVALID_PARAMETERS'
+              );
+            }
+            activeMessageId = existingAttempt.messageId;
+            if (existingAttempt.status === 'uncertain') {
+              const resolvedThreadId = await this.lookupExistingConversationId(
+                chatBaseUrl,
+                effectiveDomain,
+                chatHeaders,
+                numericOfferId
+              );
+              if (resolvedThreadId) {
+                deleteCreateAttemptIfOwned(activeMessageId);
+                return this.normalizeU2uMessage(
+                  { data: { id: activeMessageId, text: cleanText } },
+                  resolvedThreadId,
+                  cleanText,
+                  activeMessageId
+                );
+              }
+              this.setPendingCreateAttempt(
+                finalizationKey,
+                activeMessageId,
+                'in_progress',
+                cleanText,
+                existingAttempt.expiresAt
+              );
+            }
+          } else {
+            this.setPendingCreateAttempt(
+              finalizationKey,
+              activeMessageId,
+              'in_progress',
+              cleanText,
+              Date.now() + PENDING_FINALIZATION_TTL_MS
+            );
+          }
         }
 
         let rawResponse: U2uChatSendResponse;
@@ -582,6 +655,7 @@ export class MessagingService {
             error instanceof OlxApiError &&
             (error.statusCode === 400 || error.statusCode === 409 || error.statusCode === 422)
           ) {
+            deleteCreateAttemptIfOwned(activeMessageId);
             const existingThreadId = await this.lookupExistingConversationId(
               chatBaseUrl,
               effectiveDomain,
@@ -605,9 +679,36 @@ export class MessagingService {
             }
             return sendToExistingConversation(existingThreadId, activeFallbackMessageId);
           }
+
+          if (error instanceof OlxApiError && error.statusCode === 401) {
+            throw error;
+          }
+
+          if (
+            !(error instanceof OlxApiError) ||
+            error.statusCode === 0 ||
+            error.statusCode >= 500
+          ) {
+            if (isKeyed) {
+              const currentAttempt = this.pendingCreateAttempts.get(finalizationKey);
+              if (currentAttempt?.messageId === activeMessageId) {
+                this.setPendingCreateAttempt(
+                  finalizationKey,
+                  activeMessageId,
+                  'uncertain',
+                  cleanText,
+                  currentAttempt.expiresAt
+                );
+              }
+            }
+          } else if (error.statusCode >= 400 && error.statusCode < 500) {
+            deleteCreateAttemptIfOwned(activeMessageId);
+          }
+
           throw error;
         }
 
+        deleteCreateAttemptIfOwned(activeMessageId);
         cachedCreateResponse = {
           value: rawResponse,
           messageId: activeMessageId,
@@ -627,13 +728,25 @@ export class MessagingService {
 
     const operationKey = `gen-${initiatedGeneration}:${effectiveDomain}:${resolvedOffer.numericOfferId}:${cleanIdempotencyKey}`;
     const completed = this.getCompletedIdempotentSend(operationKey);
-    if (completed) {
-      if (completed.text !== cleanText) {
+    const pendingFallback = this.getValidBoundedEntry(this.pendingFallbackSends, operationKey);
+    const pendingFinalization = this.getPendingFinalization(operationKey);
+    const pendingCreateAttempt = this.getValidBoundedEntry(this.pendingCreateAttempts, operationKey);
+
+    for (const entry of [
+      completed,
+      pendingFallback,
+      pendingFinalization,
+      pendingCreateAttempt,
+    ]) {
+      if (entry && entry.text !== cleanText) {
         throw new OlxError(
           'Idempotency key was already used with different message text for this listing.',
           'INVALID_PARAMETERS'
         );
       }
+    }
+
+    if (completed) {
       return this.cloneNormalizedMessage(completed.result);
     }
 
@@ -761,6 +874,33 @@ export class MessagingService {
     this.pendingFallbackSends.set(key, {
       existingThreadId,
       fallbackMessageId,
+      text,
+      expiresAt,
+    });
+  }
+
+  /**
+   * Stores a pending create attempt entry with TTL pruning and bounded capacity.
+   */
+  private setPendingCreateAttempt(
+    key: string,
+    messageId: string,
+    status: 'in_progress' | 'uncertain',
+    text: string,
+    expiresAt = Date.now() + PENDING_FINALIZATION_TTL_MS
+  ): void {
+    const now = Date.now();
+    if (expiresAt <= now) {
+      if (this.pendingCreateAttempts.get(key)?.messageId === messageId) {
+        this.pendingCreateAttempts.delete(key);
+      }
+      return;
+    }
+
+    this.pruneAndEvictForSet(this.pendingCreateAttempts, key, now);
+    this.pendingCreateAttempts.set(key, {
+      messageId,
+      status,
       text,
       expiresAt,
     });
