@@ -80,9 +80,7 @@ export interface HealthMemoryUsage {
  */
 export interface HealthProbeResult {
   readonly success: boolean;
-  readonly status_code: number;
   readonly statusCode: number;
-  readonly latency_ms: number;
   readonly latencyMs: number;
   readonly domain: string;
   readonly error?: string;
@@ -93,9 +91,7 @@ export interface HealthProbeResult {
  */
 export interface DomainAuthHealth {
   readonly authenticated: boolean;
-  readonly expires_at?: string;
   readonly expiresAt?: string;
-  readonly has_refresh_token: boolean;
   readonly hasRefreshToken: boolean;
 }
 
@@ -106,17 +102,12 @@ export interface HealthCheckReport {
   readonly status: 'ok' | 'degraded';
   readonly version: string;
   readonly uptime: number;
-  readonly node_version: string;
   readonly nodeVersion: string;
   readonly memory: HealthMemoryUsage;
-  readonly tool_mode: OlxToolMode;
   readonly toolMode: OlxToolMode;
-  readonly proxy_configured: boolean;
-  readonly proxy_url?: string | null;
+  readonly proxyConfigured: boolean;
   readonly proxyUrl?: string | null;
-  readonly auth_status: Record<string, DomainAuthHealth>;
   readonly authStatus: Record<string, DomainAuthHealth>;
-  readonly probe_result?: HealthProbeResult;
   readonly probeResult?: HealthProbeResult;
 }
 
@@ -188,7 +179,6 @@ export async function performHealthCheck(
     if (!config.supportsAuth) {
       authStatus[domain] = {
         authenticated: false,
-        has_refresh_token: false,
         hasRefreshToken: false,
       };
       continue;
@@ -204,11 +194,9 @@ export async function performHealthCheck(
       authenticated,
       ...(token
         ? {
-            expires_at: new Date(token.expiresAt).toISOString(),
             expiresAt: new Date(token.expiresAt).toISOString(),
           }
         : {}),
-      has_refresh_token: hasRefreshToken,
       hasRefreshToken,
     };
   }
@@ -252,9 +240,7 @@ export async function performHealthCheck(
 
       probeResult = {
         success: isSuccess,
-        status_code: response.statusCode,
         statusCode: response.statusCode,
-        latency_ms: latencyMs,
         latencyMs,
         domain: targetDomain,
       };
@@ -271,9 +257,7 @@ export async function performHealthCheck(
 
       probeResult = {
         success: false,
-        status_code: statusCode,
         statusCode,
-        latency_ms: latencyMs,
         latencyMs,
         domain: targetDomain,
         error: error instanceof Error ? error.message : String(error),
@@ -288,16 +272,13 @@ export async function performHealthCheck(
     status: overallStatus,
     version: SERVER_VERSION,
     uptime: uptimeSeconds,
-    node_version: process.version,
     nodeVersion: process.version,
     memory,
-    tool_mode: toolMode,
     toolMode,
-    proxy_configured: proxyConfigured,
-    ...(proxyConfigured ? { proxy_url: maskedProxy, proxyUrl: maskedProxy } : {}),
-    auth_status: authStatus,
+    proxyConfigured,
+    ...(proxyConfigured ? { proxyUrl: maskedProxy } : {}),
     authStatus,
-    ...(probeResult !== undefined ? { probe_result: probeResult, probeResult } : {}),
+    ...(probeResult !== undefined ? { probeResult } : {}),
   };
 }
 

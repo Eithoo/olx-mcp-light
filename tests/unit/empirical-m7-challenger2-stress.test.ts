@@ -131,33 +131,33 @@ describe('Empirical Challenger 2: CLI Dispatcher & Stdio Hygiene (Milestone 7)',
       const parsed = JSON.parse(res.stdout);
       expect(parsed.status).toBe('ok');
       expect(parsed.version).toBe(SERVER_VERSION);
-      expect(parsed.tool_mode).toBe('full');
+      expect(parsed.toolMode).toBe('full');
       expect(typeof parsed.uptime).toBe('number');
       expect(parsed.memory.heapUsed).toBeGreaterThan(0);
     });
 
-    it('executes --tool-mode basic --check-health and reports tool_mode="basic"', async () => {
+    it('executes --tool-mode basic --check-health and reports toolMode="basic"', async () => {
       const res = await runCliSubprocess(['--tool-mode', 'basic', '--check-health']);
       expect(res.timedOut).toBe(false);
       expect(res.code).toBe(0);
       const parsed = JSON.parse(res.stdout);
-      expect(parsed.tool_mode).toBe('basic');
+      expect(parsed.toolMode).toBe('basic');
     });
 
-    it('executes --tool-mode full --check-health and reports tool_mode="full"', async () => {
+    it('executes --tool-mode full --check-health and reports toolMode="full"', async () => {
       const res = await runCliSubprocess(['--tool-mode', 'full', '--check-health']);
       expect(res.timedOut).toBe(false);
       expect(res.code).toBe(0);
       const parsed = JSON.parse(res.stdout);
-      expect(parsed.tool_mode).toBe('full');
+      expect(parsed.toolMode).toBe('full');
     });
 
-    it('executes --tool-mode=basic --check-health and reports tool_mode="basic"', async () => {
+    it('executes --tool-mode=basic --check-health and reports toolMode="basic"', async () => {
       const res = await runCliSubprocess(['--tool-mode=basic', '--check-health']);
       expect(res.timedOut).toBe(false);
       expect(res.code).toBe(0);
       const parsed = JSON.parse(res.stdout);
-      expect(parsed.tool_mode).toBe('basic');
+      expect(parsed.toolMode).toBe('basic');
     });
   });
 
