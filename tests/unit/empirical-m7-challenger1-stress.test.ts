@@ -158,23 +158,15 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
     it('introspects all 9 supported domains in clean state and respects supportsAuth', async () => {
       const report = await performHealthCheck({ httpClient, authStorage });
 
-      // Exactly all 9 domains must exist in auth_status and authStatus
-      expect(Object.keys(report.auth_status).sort()).toEqual([...SUPPORTED_DOMAINS].sort());
+      // Exactly all 9 domains must exist in authStatus
       expect(Object.keys(report.authStatus).sort()).toEqual([...SUPPORTED_DOMAINS].sort());
 
       for (const domain of SUPPORTED_DOMAINS) {
-        const itemSnake = report.auth_status[domain];
-        const itemCamel = report.authStatus[domain];
-        expect(itemSnake).toBeDefined();
-        expect(itemCamel).toBeDefined();
-
-        expect(itemSnake.authenticated).toBe(false);
-        expect(itemSnake.has_refresh_token).toBe(false);
-        expect(itemSnake.hasRefreshToken).toBe(false);
-        expect(itemSnake.expires_at).toBeUndefined();
-
-        expect(itemCamel.authenticated).toBe(false);
-        expect(itemCamel.hasRefreshToken).toBe(false);
+        const item = report.authStatus[domain];
+        expect(item).toBeDefined();
+        expect(item.authenticated).toBe(false);
+        expect(item.hasRefreshToken).toBe(false);
+        expect(item.expiresAt).toBeUndefined();
       }
     });
 
@@ -249,59 +241,49 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       const report = await performHealthCheck({ httpClient, authStorage });
 
       // Domain 1: olx.pl
-      expect(report.auth_status['olx.pl']).toEqual({
+      expect(report.authStatus['olx.pl']).toEqual({
         authenticated: true,
-        expires_at: new Date(future1h).toISOString(),
         expiresAt: new Date(future1h).toISOString(),
-        has_refresh_token: true,
         hasRefreshToken: true,
       });
 
       // Domain 2: olx.pt
-      expect(report.auth_status['olx.pt']).toEqual({
+      expect(report.authStatus['olx.pt']).toEqual({
         authenticated: true,
-        expires_at: new Date(future1h).toISOString(),
         expiresAt: new Date(future1h).toISOString(),
-        has_refresh_token: false,
         hasRefreshToken: false,
       });
 
       // Domain 3: olx.ro
-      expect(report.auth_status['olx.ro']).toEqual({
+      expect(report.authStatus['olx.ro']).toEqual({
         authenticated: true,
-        expires_at: new Date(past1h).toISOString(),
         expiresAt: new Date(past1h).toISOString(),
-        has_refresh_token: true,
         hasRefreshToken: true,
       });
 
       // Domain 4: olx.bg
-      expect(report.auth_status['olx.bg']).toEqual({
+      expect(report.authStatus['olx.bg']).toEqual({
         authenticated: false,
-        expires_at: new Date(past1h).toISOString(),
         expiresAt: new Date(past1h).toISOString(),
-        has_refresh_token: false,
         hasRefreshToken: false,
       });
 
       // Domain 5: olx.ua (empty accessToken)
-      expect(report.auth_status['olx.ua']?.authenticated).toBe(false);
+      expect(report.authStatus['olx.ua']?.authenticated).toBe(false);
 
       // Domains 6 & 7: olx.kz, olx.uz (no token saved)
-      expect(report.auth_status['olx.kz']?.authenticated).toBe(false);
-      expect(report.auth_status['olx.uz']?.authenticated).toBe(false);
+      expect(report.authStatus['olx.kz']?.authenticated).toBe(false);
+      expect(report.authStatus['olx.uz']?.authenticated).toBe(false);
 
       // Domains 8 & 9: olx.in & olx.co.id (supportsAuth: false)
       expect(DOMAIN_CONFIGS['olx.in'].supportsAuth).toBe(false);
       expect(DOMAIN_CONFIGS['olx.co.id'].supportsAuth).toBe(false);
-      expect(report.auth_status['olx.in']).toEqual({
+      expect(report.authStatus['olx.in']).toEqual({
         authenticated: false,
-        has_refresh_token: false,
         hasRefreshToken: false,
       });
-      expect(report.auth_status['olx.co.id']).toEqual({
+      expect(report.authStatus['olx.co.id']).toEqual({
         authenticated: false,
-        has_refresh_token: false,
         hasRefreshToken: false,
       });
     });
@@ -312,10 +294,10 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
 
       const report = await performHealthCheck({ httpClient, authStorage });
       expect(report.status).toBe('ok');
-      expect(Object.keys(report.auth_status).length).toBe(9);
+      expect(Object.keys(report.authStatus).length).toBe(9);
 
       for (const domain of SUPPORTED_DOMAINS) {
-        expect(report.auth_status[domain]?.authenticated).toBe(false);
+        expect(report.authStatus[domain]?.authenticated).toBe(false);
       }
     });
   });
@@ -358,9 +340,9 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
 
       const report = await performHealthCheck({ httpClient, authStorage });
 
-      expect(report.proxy_configured).toBe(true);
-      expect(report.proxy_url).toBeDefined();
-      expect(report.proxy_url).toContain('proxyuser:***@gateway.corp:3128');
+      expect(report.proxyConfigured).toBe(true);
+      expect(report.proxyUrl).toBeDefined();
+      expect(report.proxyUrl).toContain('proxyuser:***@gateway.corp:3128');
 
       // Crucial empirical check: full serialized JSON string inspection
       const serializedJson = JSON.stringify(report, null, 2);
@@ -372,8 +354,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       for (const blank of ['', '   ', '\t\n', '   \r\n  ']) {
         process.env.OLX_PROXY_URL = blank;
         const report = await performHealthCheck({ httpClient, authStorage });
-        expect(report.proxy_configured).toBe(false);
-        expect(report.proxy_url).toBeUndefined();
+        expect(report.proxyConfigured).toBe(false);
         expect(report.proxyUrl).toBeUndefined();
       }
     });
@@ -426,10 +407,10 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       expect(elapsed).toBeLessThan(PROBE_TIMEOUT_MS + 1500);
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result).toBeDefined();
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.status_code).toBe(0);
-      expect(report.probe_result?.error).toMatch(/timed out/i);
+      expect(report.probeResult).toBeDefined();
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.statusCode).toBe(0);
+      expect(report.probeResult?.error).toMatch(/timed out/i);
     }, 10000);
 
     it('handles WAF 403 Forbidden with Cloudflare challenge page without throwing', async () => {
@@ -447,9 +428,9 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.status_code).toBe(403);
-      expect(report.probe_result?.domain).toBe('olx.pl');
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.statusCode).toBe(403);
+      expect(report.probeResult?.domain).toBe('olx.pl');
     });
 
     it('handles rate-limiting 429 Too Many Requests cleanly', async () => {
@@ -467,8 +448,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.status_code).toBe(429);
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.statusCode).toBe(429);
     });
 
     it('handles server errors 500, 502, 503, 504 cleanly', async () => {
@@ -487,8 +468,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
         });
 
         expect(report.status).toBe('degraded');
-        expect(report.probe_result?.success).toBe(false);
-        expect(report.probe_result?.status_code).toBe(code);
+        expect(report.probeResult?.success).toBe(false);
+        expect(report.probeResult?.statusCode).toBe(code);
       }
     });
 
@@ -503,8 +484,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.error).toContain('ENOTFOUND');
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.error).toContain('ENOTFOUND');
     });
 
     it('probes Panamera domains (olx.in, olx.co.id) using correct /api/relevance/v4/search URL', async () => {
@@ -522,7 +503,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       });
 
       expect(report.status).toBe('ok');
-      expect(report.probe_result?.domain).toBe('olx.in');
+      expect(report.probeResult?.domain).toBe('olx.in');
       expect(mockRequester).toHaveBeenCalledWith(
         expect.objectContaining({
           url: expect.stringContaining('/api/relevance/v4/search?facet_limit=1&location=1000001'),
@@ -539,8 +520,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.error).toContain('Unsupported OLX domain');
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.error).toContain('Unsupported OLX domain');
     });
   });
 
@@ -639,9 +620,9 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       const parsedReport = JSON.parse(content[0]?.text ?? '{}') as HealthCheckReport;
       expect(parsedReport.status).toBe('ok');
       expect(parsedReport.version).toBe(SERVER_VERSION);
-      expect(parsedReport.tool_mode).toBe('full');
+      expect(parsedReport.toolMode).toBe('full');
       expect(parsedReport.memory.heapUsed).toBeGreaterThan(0);
-      expect(Object.keys(parsedReport.auth_status)).toHaveLength(9);
+      expect(Object.keys(parsedReport.authStatus)).toHaveLength(9);
 
       await client.close();
       await serverContext.server.close();
@@ -697,7 +678,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       const parsed = JSON.parse(outputStr) as HealthCheckReport;
       expect(parsed.status).toBe('ok');
       expect(parsed.version).toBe(SERVER_VERSION);
-      expect(parsed.tool_mode).toBe('full');
+      expect(parsed.toolMode).toBe('full');
 
       consoleLogSpy.mockRestore();
     });
@@ -714,10 +695,10 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       const parsed = JSON.parse(res.stdout) as HealthCheckReport;
       expect(parsed.status).toBe('ok');
       expect(parsed.version).toBe(SERVER_VERSION);
-      expect(parsed.tool_mode).toBe('full');
-      expect(parsed.node_version).toBe(process.version);
+      expect(parsed.toolMode).toBe('full');
+      expect(parsed.nodeVersion).toBe(process.version);
       expect(parsed.memory.heapUsed).toBeGreaterThan(0);
-      expect(Object.keys(parsed.auth_status)).toHaveLength(9);
+      expect(Object.keys(parsed.authStatus)).toHaveLength(9);
     });
 
     it('spawns compiled dist/index.js with --tool-mode basic --check-health as subprocess', () => {
@@ -733,7 +714,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       expect(res.status).toBe(0);
       const parsed = JSON.parse(res.stdout) as HealthCheckReport;
       expect(parsed.status).toBe('ok');
-      expect(parsed.tool_mode).toBe('basic');
+      expect(parsed.toolMode).toBe('basic');
     });
 
     it('spawns compiled dist/index.js with --check-health --probe-network against invalid domain and exits with 1', () => {
@@ -756,7 +737,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       expect(res.status).toBe(1);
       const parsed = JSON.parse(res.stdout) as HealthCheckReport;
       expect(parsed.status).toBe('degraded');
-      expect(parsed.probe_result?.success).toBe(false);
+      expect(parsed.probeResult?.success).toBe(false);
     });
   });
 });

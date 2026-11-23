@@ -310,21 +310,21 @@ describe('MCP Server Integration Tests', () => {
         status: string;
         version: string;
         uptime: number;
-        node_version: string;
+        nodeVersion: string;
         memory: { heapUsed: number; heapTotal: number; rss: number };
-        tool_mode: string;
-        proxy_configured: boolean;
-        auth_status: Record<string, { authenticated: boolean }>;
+        toolMode: string;
+        proxyConfigured: boolean;
+        authStatus: Record<string, { authenticated: boolean }>;
       };
 
       expect(data.status).toBe('ok');
       expect(data.version).toBe('1.0.0');
       expect(typeof data.uptime).toBe('number');
-      expect(data.node_version).toBe(process.version);
+      expect(data.nodeVersion).toBe(process.version);
       expect(data.memory.heapUsed).toBeGreaterThan(0);
-      expect(data.tool_mode).toBe('full');
-      expect(typeof data.proxy_configured).toBe('boolean');
-      expect(data.auth_status['olx.pl']).toBeDefined();
+      expect(data.toolMode).toBe('full');
+      expect(typeof data.proxyConfigured).toBe('boolean');
+      expect(data.authStatus['olx.pl']).toBeDefined();
     });
 
     it('executes check_health tool with probe_network: true', async () => {
@@ -343,14 +343,14 @@ describe('MCP Server Integration Tests', () => {
       const content = result.content as Array<{ type: string; text: string }>;
       const data = JSON.parse(content[0]!.text) as {
         status: string;
-        probe_result?: { success: boolean; status_code: number; latency_ms: number };
+        probeResult?: { success: boolean; statusCode: number; latencyMs: number };
       };
 
       expect(data.status).toBe('ok');
-      expect(data.probe_result).toBeDefined();
-      expect(data.probe_result?.success).toBe(true);
-      expect(data.probe_result?.status_code).toBe(200);
-      expect(typeof data.probe_result?.latency_ms).toBe('number');
+      expect(data.probeResult).toBeDefined();
+      expect(data.probeResult?.success).toBe(true);
+      expect(data.probeResult?.statusCode).toBe(200);
+      expect(typeof data.probeResult?.latencyMs).toBe('number');
     });
 
     it('returns error result when calling protected tool without authentication', async () => {

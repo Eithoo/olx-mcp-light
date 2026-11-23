@@ -100,7 +100,7 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
   });
 
   describe('performHealthCheck (without network probe)', () => {
-    it('returns healthy status and complete system metadata', async () => {
+    it('returns healthy status and complete system metadata in camelCase', async () => {
       const report = await performHealthCheck({
         probeNetwork: false,
         httpClient,
@@ -112,26 +112,24 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       expect(report.version).toBe(SERVER_VERSION);
       expect(typeof report.uptime).toBe('number');
       expect(report.uptime).toBeGreaterThanOrEqual(0);
-      expect(report.node_version).toBe(process.version);
       expect(report.nodeVersion).toBe(process.version);
 
       expect(report.memory.heapUsed).toBeGreaterThan(0);
       expect(report.memory.heapTotal).toBeGreaterThan(0);
       expect(report.memory.rss).toBeGreaterThan(0);
 
-      expect(report.tool_mode).toBe('full');
       expect(report.toolMode).toBe('full');
-      expect(report.proxy_configured).toBe(false);
-      expect(report.probe_result).toBeUndefined();
+      expect(report.proxyConfigured).toBe(false);
+      expect(report.probeResult).toBeUndefined();
     });
 
-    it('reports tool_mode: basic when specified', async () => {
+    it('reports toolMode: basic when specified', async () => {
       const report = await performHealthCheck({
         toolMode: 'basic',
         httpClient,
         authStorage,
       });
-      expect(report.tool_mode).toBe('basic');
+      expect(report.toolMode).toBe('basic');
     });
 
     it('detects proxy configuration and safely masks credentials', async () => {
@@ -146,10 +144,10 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
         authStorage,
       });
 
-      expect(report.proxy_configured).toBe(true);
-      expect(report.proxy_url).toBeDefined();
-      expect(report.proxy_url).toContain('olxuser:***@proxy.acme.com:8080');
-      expect(report.proxy_url).not.toContain('mypassword123');
+      expect(report.proxyConfigured).toBe(true);
+      expect(report.proxyUrl).toBeDefined();
+      expect(report.proxyUrl).toContain('olxuser:***@proxy.acme.com:8080');
+      expect(report.proxyUrl).not.toContain('mypassword123');
     });
   });
 
@@ -158,13 +156,13 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       const report = await performHealthCheck({ httpClient, authStorage });
 
       for (const domain of SUPPORTED_DOMAINS) {
-        expect(report.auth_status[domain]).toBeDefined();
-        expect(report.auth_status[domain]?.authenticated).toBe(false);
-        expect(report.auth_status[domain]?.has_refresh_token).toBe(false);
+        expect(report.authStatus[domain]).toBeDefined();
+        expect(report.authStatus[domain]?.authenticated).toBe(false);
+        expect(report.authStatus[domain]?.hasRefreshToken).toBe(false);
       }
     });
 
-    it('reports authenticated: true and expires_at when valid token is stored', async () => {
+    it('reports authenticated: true and expiresAt when valid token is stored', async () => {
       const futureExpiry = Date.now() + 3600_000;
       await authStorage.saveTokens({
         domain: 'olx.pl',
@@ -177,13 +175,12 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
 
       const report = await performHealthCheck({ httpClient, authStorage });
 
-      expect(report.auth_status['olx.pl']?.authenticated).toBe(true);
-      expect(report.auth_status['olx.pl']?.has_refresh_token).toBe(true);
-      expect(report.auth_status['olx.pl']?.hasRefreshToken).toBe(true);
-      expect(report.auth_status['olx.pl']?.expires_at).toBe(
+      expect(report.authStatus['olx.pl']?.authenticated).toBe(true);
+      expect(report.authStatus['olx.pl']?.hasRefreshToken).toBe(true);
+      expect(report.authStatus['olx.pl']?.expiresAt).toBe(
         new Date(futureExpiry).toISOString()
       );
-      expect(report.auth_status['olx.ro']?.authenticated).toBe(false);
+      expect(report.authStatus['olx.ro']?.authenticated).toBe(false);
     });
 
     it('reports authenticated: true when access token is expired but refresh token exists', async () => {
@@ -198,8 +195,8 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       const report = await performHealthCheck({ httpClient, authStorage });
-      expect(report.auth_status['olx.ro']?.authenticated).toBe(true);
-      expect(report.auth_status['olx.ro']?.has_refresh_token).toBe(true);
+      expect(report.authStatus['olx.ro']?.authenticated).toBe(true);
+      expect(report.authStatus['olx.ro']?.hasRefreshToken).toBe(true);
     });
 
     it('reports authenticated: false when access token is expired and no refresh token exists', async () => {
@@ -213,13 +210,13 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       const report = await performHealthCheck({ httpClient, authStorage });
-      expect(report.auth_status['olx.pt']?.authenticated).toBe(false);
-      expect(report.auth_status['olx.pt']?.has_refresh_token).toBe(false);
+      expect(report.authStatus['olx.pt']?.authenticated).toBe(false);
+      expect(report.authStatus['olx.pt']?.hasRefreshToken).toBe(false);
     });
   });
 
   describe('Live Upstream Network Probe (probeNetwork: true)', () => {
-    it('returns status: ok and probe_result on 200 OK', async () => {
+    it('returns status: ok and probeResult on 200 OK', async () => {
       mockRequester.mockResolvedValueOnce({
         statusCode: 200,
         headers: { 'content-type': 'application/json' },
@@ -234,13 +231,12 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       expect(report.status).toBe('ok');
-      expect(report.probe_result).toBeDefined();
-      expect(report.probe_result?.success).toBe(true);
-      expect(report.probe_result?.status_code).toBe(200);
-      expect(report.probe_result?.statusCode).toBe(200);
-      expect(report.probe_result?.domain).toBe('olx.pl');
-      expect(typeof report.probe_result?.latency_ms).toBe('number');
-      expect(report.probe_result?.latency_ms).toBeGreaterThanOrEqual(0);
+      expect(report.probeResult).toBeDefined();
+      expect(report.probeResult?.success).toBe(true);
+      expect(report.probeResult?.statusCode).toBe(200);
+      expect(report.probeResult?.domain).toBe('olx.pl');
+      expect(typeof report.probeResult?.latencyMs).toBe('number');
+      expect(report.probeResult?.latencyMs).toBeGreaterThanOrEqual(0);
     });
 
     it('marks status: degraded on upstream 403 Forbidden (WAF block)', async () => {
@@ -258,8 +254,8 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.status_code).toBe(403);
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.statusCode).toBe(403);
     });
 
     it('marks status: degraded on upstream 429 Too Many Requests (rate limit)', async () => {
@@ -277,8 +273,8 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.status_code).toBe(429);
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.statusCode).toBe(429);
     });
 
     it('marks status: degraded on upstream network error', async () => {
@@ -292,8 +288,8 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.error).toContain('ECONNREFUSED');
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.error).toContain('ECONNREFUSED');
     });
 
     it('handles Panamera domain probes cleanly (/api/relevance/v4/search)', async () => {
@@ -311,7 +307,7 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       expect(report.status).toBe('ok');
-      expect(report.probe_result?.domain).toBe('olx.in');
+      expect(report.probeResult?.domain).toBe('olx.in');
       expect(mockRequester).toHaveBeenCalledWith(
         expect.objectContaining({
           url: expect.stringContaining('/api/relevance/v4/search'),
@@ -333,7 +329,7 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
         authStorage,
       });
 
-      expect(report.probe_result?.domain).toBe('olx.pl');
+      expect(report.probeResult?.domain).toBe('olx.pl');
     });
 
     it('handles invalid domain gracefully and marks status: degraded', async () => {
@@ -345,8 +341,52 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       });
 
       expect(report.status).toBe('degraded');
-      expect(report.probe_result?.success).toBe(false);
-      expect(report.probe_result?.error).toContain('Unsupported OLX domain');
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.error).toContain('Unsupported OLX domain');
+    });
+
+    it('omits all legacy snake_case duplicate keys from serialized output', async () => {
+      process.env.OLX_PROXY_URL = 'http://user:secret@proxy.example.com:8080';
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'tok-pl',
+        refreshToken: 'ref-pl',
+        tokenType: 'Bearer',
+        expiresAt: Date.now() + 3600_000,
+        obtainedAt: Date.now(),
+      });
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data: [] }),
+      });
+
+      const report = await performHealthCheck({
+        probeNetwork: true,
+        domain: 'olx.pl',
+        httpClient: new OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0, maxRetries: 0 }),
+        authStorage,
+      });
+
+      const serialized = JSON.stringify(report);
+      for (const legacyKey of [
+        '"node_version"',
+        '"tool_mode"',
+        '"proxy_configured"',
+        '"proxy_url"',
+        '"auth_status"',
+        '"probe_result"',
+        '"has_refresh_token"',
+        '"expires_at"',
+        '"status_code"',
+        '"latency_ms"',
+      ]) {
+        expect(serialized).not.toContain(legacyKey);
+      }
+      expect(report.proxyConfigured).toBe(true);
+      expect(report.proxyUrl).toContain('***');
+      expect(report.probeResult?.statusCode).toBe(200);
+      expect(report.authStatus['olx.pl']?.hasRefreshToken).toBe(true);
     });
   });
 

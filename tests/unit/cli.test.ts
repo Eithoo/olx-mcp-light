@@ -271,8 +271,8 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       expect(parsed.version).toBe(SERVER_VERSION);
       expect(typeof parsed.uptime).toBe('number');
       expect(parsed.memory.heapUsed).toBeGreaterThan(0);
-      expect(parsed.tool_mode).toBe('full');
-      expect(parsed.auth_status['olx.pl']).toBeDefined();
+      expect(parsed.toolMode).toBe('full');
+      expect(parsed.authStatus['olx.pl']).toBeDefined();
     });
 
     it('executes "node dist/index.js --tool-mode basic --check-health" and reflects basic mode', async () => {
@@ -284,7 +284,7 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       ]);
       const parsed = JSON.parse(stdout);
       expect(parsed.status).toBe('ok');
-      expect(parsed.tool_mode).toBe('basic');
+      expect(parsed.toolMode).toBe('basic');
     });
 
     it('executes "node dist/index.js --unknown" and exits with code 1 and error on stderr', async () => {

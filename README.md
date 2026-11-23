@@ -148,7 +148,7 @@ src/
 
 | Tool Name | Parameters | Description |
 | :--- | :--- | :--- |
-| `check_health` | `probe_network` *(boolean, optional, default: `false`)*,<br>`domain` *(string, optional, default: `"olx.pl"`)* | Inspects the operational health of `olx-mcp-light`. Reports server version (`1.0.0`), process uptime (seconds), Node.js runtime version, memory usage (`heapUsed`, `heapTotal`, `rss` in MB), active tool mode (`full` or `basic`), HTTP proxy configuration (passwords masked with `***`), per-domain OAuth token availability across all 9 markets (`authenticated`, `expires_at`, `has_refresh_token`), and an optional live upstream network reachability probe (bounded by a strict 3-second timeout). |
+| `check_health` | `probe_network` *(boolean, optional, default: `false`)*,<br>`domain` *(string, optional, default: `"olx.pl"`)* | Inspects the operational health of `olx-mcp-light` in standardized `camelCase`. Reports server version (`1.0.0`), process uptime (seconds), `nodeVersion`, `memory` usage (`heapUsed`, `heapTotal`, `rss` in MB), active `toolMode` (`full` or `basic`), `proxyConfigured`/`proxyUrl` (passwords masked with `***`), per-domain `authStatus` across all 9 markets (`authenticated`, `expiresAt`, `hasRefreshToken`), and an optional live upstream `probeResult` (`statusCode`, `latencyMs`, bounded by a strict 3-second timeout). |
 
 ---
 
