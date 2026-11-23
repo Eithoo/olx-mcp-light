@@ -50,6 +50,16 @@ interface U2uChatMessagePayload {
   created_at?: string;
   read_at?: string | null;
   is_read?: boolean;
+  type?: string;
+  direction?: string;
+  is_from_me?: boolean;
+  from_me?: boolean;
+  is_my?: boolean;
+  sender_id?: string | number;
+  author_id?: string | number;
+  user_id?: string | number;
+  sender?: { id?: string | number };
+  author?: { id?: string | number };
   attachments?: Array<{ name?: string; url?: string }>;
   messages?: U2uChatMessagePayload[];
   context?: unknown;
@@ -136,6 +146,60 @@ const PENDING_FINALIZATION_TTL_MS = 5 * 60_000;
 const PENDING_FINALIZATION_MAX_ENTRIES = 100;
 
 /**
+ * Pattern matching canonical U2U Chat API conversation UUIDs.
+ */
+const UUID_THREAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Maximum number of cached domain-generation user ID entries.
+ */
+const CURRENT_USER_ID_CACHE_MAX = 50;
+
+/**
+ * Returns `true` when `threadId` is formatted as a U2U conversation UUID rather than a Partner numeric ID.
+ */
+function isUuidThreadId(threadId: string): boolean {
+  return UUID_THREAD_ID_PATTERN.test(threadId);
+}
+
+/**
+ * Trims and converts a non-nullish primitive identifier into a non-empty string, returning `undefined` for nullish or blank values.
+ */
+function pickNonEmptyString(value: unknown): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const trimmed = String(value).trim();
+  return trimmed || undefined;
+}
+
+/**
+ * Attempts to extract a positive numeric OLX user ID directly from JWT access token claims without a network call.
+ */
+function extractNumericUserIdFromJwt(accessToken: string): string | undefined {
+  const parts = accessToken.split('.');
+  if (parts.length !== 3 || !parts[1]) {
+    return undefined;
+  }
+  try {
+    const decoded = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const claims = JSON.parse(decoded) as Record<string, unknown>;
+    if (!claims || typeof claims !== 'object') {
+      return undefined;
+    }
+    for (const key of ['user_id', 'olx_user_id', 'custom:user_id', 'uid', 'sub']) {
+      const candidate = pickNonEmptyString(claims[key]);
+      if (candidate && /^\d+$/.test(candidate) && candidate !== '0') {
+        return candidate;
+      }
+    }
+  } catch {
+    // Non-JWT opaque token or malformed payload
+  }
+  return undefined;
+}
+
+/**
  * Extracts a truthy/present `error` field from an object API response payload.
  */
 function extractPayloadError(payload: unknown): unknown {
@@ -162,6 +226,7 @@ export class MessagingService {
     string,
     { text: string; result: NormalizedMessage; expiresAt: number }
   >();
+  private readonly currentUserIdCache = new Map<string, string | null>();
 
   constructor(
     httpClient: OlxHttpClient,
@@ -174,6 +239,94 @@ export class MessagingService {
   }
 
   /**
+   * Constructs standard request headers required by OLX U2U Chat API endpoints (`https://api.chat.{domain}`).
+   */
+  private buildU2uChatHeaders(accessToken: string, domain: OlxDomain): Record<string, string> {
+    return {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      'X-Site-Code': domain.replace('.', ''),
+      'X-Client': 'DESKTOP',
+      'X-Client-Version': U2U_CHAT_CLIENT_VERSION,
+    };
+  }
+
+  /**
+   * Resolves the authenticated numeric user ID for `domain` (from JWT claims or cached `GET /api/partner/users/me`).
+   * Never throws; returns `undefined` if unavailable so messaging reads degrade gracefully.
+   */
+  private async resolveCurrentUserId(
+    domain: OlxDomain,
+    accessToken: string,
+    generation: number
+  ): Promise<string | undefined> {
+    const cacheKey = `${domain}:gen-${generation}`;
+    if (this.currentUserIdCache.has(cacheKey)) {
+      return this.currentUserIdCache.get(cacheKey) ?? undefined;
+    }
+
+    const writeCache = (value: string | null): void => {
+      if (
+        typeof this.authManager.getCredentialGeneration === 'function' &&
+        this.authManager.getCredentialGeneration(domain) !== generation
+      ) {
+        return;
+      }
+      const domainPrefix = `${domain}:`;
+      for (const existingKey of this.currentUserIdCache.keys()) {
+        if (existingKey.startsWith(domainPrefix) && existingKey !== cacheKey) {
+          this.currentUserIdCache.delete(existingKey);
+        }
+      }
+      if (!this.currentUserIdCache.has(cacheKey) && this.currentUserIdCache.size >= CURRENT_USER_ID_CACHE_MAX) {
+        const oldestKey = this.currentUserIdCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.currentUserIdCache.delete(oldestKey);
+        }
+      }
+      this.currentUserIdCache.set(cacheKey, value);
+    };
+
+    const jwtUserId = extractNumericUserIdFromJwt(accessToken);
+    if (jwtUserId) {
+      writeCache(jwtUserId);
+      return jwtUserId;
+    }
+
+    const config = getDomainConfig(domain);
+    try {
+      const response = await this.httpClient.requestJson<{
+        data?: { id?: string | number };
+        id?: string | number;
+      }>({
+        url: `${config.baseUrl}/api/partner/users/me`,
+        method: 'GET',
+        domain,
+        maxRetries: 0,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Version: PARTNER_API_VERSION,
+        },
+      });
+      const rawId =
+        response && typeof response === 'object' && 'data' in response && response.data
+          ? response.data.id
+          : (response as { id?: string | number } | undefined)?.id;
+      const resolved = pickNonEmptyString(rawId);
+      if (resolved) {
+        writeCache(resolved);
+        return resolved;
+      }
+      return undefined;
+    } catch (error) {
+      if (error instanceof OlxApiError && (error.statusCode === 403 || error.statusCode === 404)) {
+        writeCache(null);
+      }
+      return undefined;
+    }
+  }
+
+  /**
    * Lists active direct message conversation threads for the authenticated user.
    */
   public async listThreads(
@@ -183,8 +336,8 @@ export class MessagingService {
   ): Promise<ListThreadsResult> {
     const config = getDomainConfig(domain);
 
-    const response = await this.authManager.withAuth(domain, (accessToken) =>
-      this.httpClient.requestJson<PartnerThreadsResponse>({
+    return this.authManager.withAuth(domain, async (accessToken, generation) => {
+      const response = await this.httpClient.requestJson<PartnerThreadsResponse>({
         url: `${config.baseUrl}/api/partner/threads`,
         method: 'GET',
         domain,
@@ -196,21 +349,36 @@ export class MessagingService {
           limit: Math.min(Math.max(limit, 1), 50),
           offset: Math.max(offset, 0),
         },
-      })
-    );
+      });
 
-    const rawThreads = Array.isArray(response.data) ? response.data : [];
-    const threads = rawThreads.map((thread) => this.normalizeThread(thread));
+      const rawThreads = Array.isArray(response.data) ? response.data : [];
+      const needsSelfIdCheck = rawThreads.some(
+        (thread) =>
+          pickNonEmptyString(thread.interlocutor_id) !== undefined &&
+          pickNonEmptyString(thread.interlocutor?.id) === undefined &&
+          !pickNonEmptyString(thread.interlocutor?.name)
+      );
+      const currentUserId = needsSelfIdCheck
+        ? await this.resolveCurrentUserId(
+            domain,
+            accessToken,
+            typeof generation === 'number' ? generation : 0
+          )
+        : undefined;
 
-    return {
-      domain,
-      totalCount: response.metadata?.total_elements ?? threads.length,
-      threads,
-    };
+      const threads = rawThreads.map((thread) => this.normalizeThread(thread, currentUserId));
+
+      return {
+        domain,
+        totalCount: response.metadata?.total_elements ?? threads.length,
+        threads,
+      };
+    });
   }
 
   /**
-   * Reads chronological messages within a specific conversation thread (`threadId`).
+   * Reads chronological messages within a specific conversation thread (`threadId`),
+   * routing U2U conversation UUIDs to `api.chat.{domain}` and numeric IDs to `/api/partner/threads`.
    */
   public async readThread(
     threadId: string,
@@ -220,6 +388,77 @@ export class MessagingService {
   ): Promise<NormalizedThreadMessagesResult> {
     const config = getDomainConfig(domain);
     const cleanThreadId = threadId.trim();
+    if (!cleanThreadId) {
+      throw new OlxError('Thread ID cannot be empty.', 'INVALID_PARAMETERS');
+    }
+
+    const clampedLimit = Math.min(Math.max(limit, 1), 100);
+    const clampedOffset = Math.max(offset, 0);
+
+    if (isUuidThreadId(cleanThreadId)) {
+      const chatBaseUrl = `https://api.chat.${domain}`;
+      const messagesUrl = `${chatBaseUrl}/api/conversations/${encodeURIComponent(cleanThreadId)}/messages`;
+
+      return this.authManager.withAuth(domain, async (accessToken, generation) => {
+        const response = await this.httpClient.requestJson<U2uConversationMessagesResponse>({
+          url: messagesUrl,
+          method: 'GET',
+          domain,
+          followRedirect: false,
+          headers: {
+            ...this.buildU2uChatHeaders(accessToken, domain),
+            'X-Api-Version': '2',
+          },
+          searchParams: {
+            offset: clampedOffset,
+            limit: clampedLimit,
+          },
+        });
+
+        if (extractPayloadError(response)) {
+          throw new OlxApiError(
+            'Chat API message lookup returned an error payload.',
+            502,
+            messagesUrl
+          );
+        }
+
+        const rawRows = this.extractU2uMessageRows(response);
+        const needsSenderIdLookup = rawRows.some((msg) => {
+          const hasExplicitSender =
+            pickNonEmptyString(msg.type) !== undefined ||
+            typeof msg.is_from_me === 'boolean' ||
+            typeof msg.from_me === 'boolean' ||
+            typeof msg.is_my === 'boolean' ||
+            pickNonEmptyString(msg.direction) !== undefined;
+          const hasSenderId =
+            (pickNonEmptyString(msg.sender_id) ??
+              pickNonEmptyString(msg.author_id) ??
+              pickNonEmptyString(msg.user_id) ??
+              pickNonEmptyString(msg.sender?.id) ??
+              pickNonEmptyString(msg.author?.id)) !== undefined;
+          return !hasExplicitSender && hasSenderId;
+        });
+
+        const currentUserId = needsSenderIdLookup
+          ? await this.resolveCurrentUserId(
+              domain,
+              accessToken,
+              typeof generation === 'number' ? generation : 0
+            )
+          : undefined;
+
+        const messages = rawRows.map((msg) =>
+          this.normalizeU2uReadMessage(msg, cleanThreadId, currentUserId)
+        );
+
+        return {
+          domain,
+          threadId: cleanThreadId,
+          messages,
+        };
+      });
+    }
 
     const response = await this.authManager.withAuth(domain, (accessToken) =>
       this.httpClient.requestJson<PartnerMessagesResponse>({
@@ -231,8 +470,8 @@ export class MessagingService {
           Version: PARTNER_API_VERSION,
         },
         searchParams: {
-          limit: Math.min(Math.max(limit, 1), 100),
-          offset: Math.max(offset, 0),
+          limit: clampedLimit,
+          offset: clampedOffset,
         },
       })
     );
@@ -309,13 +548,47 @@ export class MessagingService {
   }
 
   /**
-   * Sends a direct message to an existing Partner API thread (`POST /api/partner/threads/{id}/messages`).
+   * Sends a direct message to an existing thread, routing U2U conversation UUIDs to
+   * `api.chat.{domain}` and Partner numeric IDs to `POST /api/partner/threads/{id}/messages`.
    */
   private async sendToExistingThread(
     cleanThreadId: string,
     cleanText: string,
     domain: OlxDomain
   ): Promise<NormalizedMessage> {
+    if (isUuidThreadId(cleanThreadId)) {
+      const chatBaseUrl = `https://api.chat.${domain}`;
+      const messageUrl = `${chatBaseUrl}/api/conversations/${encodeURIComponent(cleanThreadId)}/messages`;
+      const messageId = crypto.randomUUID();
+
+      const response = await this.authManager.withAuth(domain, (accessToken) =>
+        this.httpClient.requestJson<U2uChatSendResponse>({
+          url: messageUrl,
+          method: 'POST',
+          domain,
+          followRedirect: false,
+          headers: this.buildU2uChatHeaders(accessToken, domain),
+          json: {
+            message: {
+              text: cleanText,
+              message_id: messageId,
+              attachments: [],
+            },
+          },
+        })
+      );
+
+      if (extractPayloadError(response)) {
+        throw new OlxApiError(
+          'Chat API returned an error body with a 2xx status.',
+          201,
+          messageUrl
+        );
+      }
+
+      return this.normalizeU2uMessage(response, cleanThreadId, cleanText, messageId);
+    }
+
     const config = getDomainConfig(domain);
 
     const response = await this.authManager.withAuth(domain, (accessToken) =>
@@ -459,13 +732,7 @@ export class MessagingService {
         const finalizationKey = `gen-${callbackStartGen}:${effectiveDomain}:${numericOfferId}:${operationId}`;
         initialFinalizationKey ??= finalizationKey;
         const chatBaseUrl = `https://api.chat.${effectiveDomain}`;
-        const chatHeaders: Record<string, string> = {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-          'X-Site-Code': effectiveDomain.replace('.', ''),
-          'X-Client': 'DESKTOP',
-          'X-Client-Version': U2U_CHAT_CLIENT_VERSION,
-        };
+        const chatHeaders = this.buildU2uChatHeaders(accessToken, effectiveDomain);
 
         const sendToExistingConversation = async (
           threadId: string,
@@ -1149,6 +1416,25 @@ export class MessagingService {
   }
 
   /**
+   * Extracts message rows from flexible U2U Chat API list/envelope shapes.
+   */
+  private extractU2uMessageRows(response: U2uConversationMessagesResponse): U2uChatMessagePayload[] {
+    if (Array.isArray(response)) {
+      return response;
+    }
+    if (Array.isArray(response?.data)) {
+      return response.data;
+    }
+    if (Array.isArray(response?.messages)) {
+      return response.messages;
+    }
+    if (response?.data && !Array.isArray(response.data) && Array.isArray(response.data.messages)) {
+      return response.data.messages;
+    }
+    return [];
+  }
+
+  /**
    * Confirms whether a previously attempted message (`expectedMessageId`) exists
    * in `threadId` via `GET /api/conversations/{threadId}/messages`.
    */
@@ -1182,17 +1468,7 @@ export class MessagingService {
       );
     }
 
-    const rows: U2uChatMessagePayload[] = Array.isArray(response)
-      ? response
-      : Array.isArray(response?.data)
-        ? response.data
-        : Array.isArray(response?.messages)
-          ? response.messages
-          : response?.data &&
-              !Array.isArray(response.data) &&
-              Array.isArray(response.data.messages)
-            ? response.data.messages
-            : [];
+    const rows = this.extractU2uMessageRows(response);
 
     for (const msg of rows) {
       if (
@@ -1246,6 +1522,15 @@ export class MessagingService {
   }
 
   /**
+   * Determines whether a U2U message has been read from either `read_at` or `is_read`.
+   */
+  private isU2uMessageRead(readAt: unknown, isRead: unknown): boolean {
+    return (
+      (typeof readAt === 'string' ? readAt.trim().length > 0 : Boolean(readAt)) || Boolean(isRead)
+    );
+  }
+
+  /**
    * Normalizes either a U2U conversation envelope (`{ data: { id, messages: [...] } }`)
    * or a direct U2U message envelope (`{ data: { id, conversation_id, text, ... } }`).
    */
@@ -1260,32 +1545,22 @@ export class MessagingService {
         ? rawResponse.data
         : (rawResponse as U2uChatMessagePayload);
 
-    const pickNonEmptyId = (value: unknown): string | undefined => {
-      if (value === undefined || value === null) {
-        return undefined;
-      }
-      const trimmed = String(value).trim();
-      return trimmed || undefined;
-    };
-
-    const isMessageRead = (readAt: unknown, isRead: unknown): boolean =>
-      (typeof readAt === 'string' ? readAt.trim().length > 0 : Boolean(readAt)) || Boolean(isRead);
-
     const threadId = this.extractConversationThreadId(rawResponse) ?? fallbackThreadId;
 
     if (payload && Array.isArray(payload.messages)) {
       const lastMsg = payload.messages[payload.messages.length - 1];
+      const lastMsgId = pickNonEmptyString(lastMsg?.id);
       return {
         id:
-          pickNonEmptyId(lastMsg?.id) ??
-          pickNonEmptyId(lastMsg?.message_id) ??
+          (lastMsgId && lastMsgId !== threadId ? lastMsgId : undefined) ??
+          pickNonEmptyString(lastMsg?.message_id) ??
           fallbackMessageId ??
           `sent-${Date.now()}`,
         threadId,
         sender: 'me',
         text: lastMsg?.text ?? fallbackText,
         createdAt: lastMsg?.created_at ?? new Date().toISOString(),
-        isRead: isMessageRead(lastMsg?.read_at, lastMsg?.is_read),
+        isRead: this.isU2uMessageRead(lastMsg?.read_at, lastMsg?.is_read),
         attachments: this.mapAttachments(lastMsg?.attachments),
       };
     }
@@ -1295,10 +1570,12 @@ export class MessagingService {
         typeof payload === 'object' &&
         (payload.context !== undefined || payload.respondent !== undefined)
     );
+    const payloadId = pickNonEmptyString(payload?.id);
+    const distinctPayloadId = payloadId && payloadId !== threadId ? payloadId : undefined;
     const id =
       (isConversationObject
-        ? pickNonEmptyId(payload?.message_id)
-        : (pickNonEmptyId(payload?.id) ?? pickNonEmptyId(payload?.message_id))) ??
+        ? pickNonEmptyString(payload?.message_id)
+        : (distinctPayloadId ?? pickNonEmptyString(payload?.message_id))) ??
       fallbackMessageId ??
       `sent-${Date.now()}`;
 
@@ -1308,8 +1585,77 @@ export class MessagingService {
       sender: 'me',
       text: payload?.text ?? fallbackText,
       createdAt: payload?.created_at ?? new Date().toISOString(),
-      isRead: isMessageRead(payload?.read_at, payload?.is_read),
+      isRead: this.isU2uMessageRead(payload?.read_at, payload?.is_read),
       attachments: this.mapAttachments(payload?.attachments),
+    };
+  }
+
+  /**
+   * Normalizes a single historical message row fetched from `GET /api/conversations/{uuid}/messages`.
+   */
+  private normalizeU2uReadMessage(
+    msg: U2uChatMessagePayload,
+    defaultThreadId: string,
+    currentUserId?: string
+  ): NormalizedMessage {
+    let sender: 'me' | 'interlocutor' | 'system' = 'interlocutor';
+    const normalizedType = pickNonEmptyString(msg.type)?.toLowerCase();
+    const normalizedDirection = pickNonEmptyString(msg.direction)?.toLowerCase();
+
+    if (normalizedType === 'system') {
+      sender = 'system';
+    } else if (
+      normalizedType === 'my' ||
+      normalizedType === 'sent' ||
+      normalizedType === 'outgoing'
+    ) {
+      sender = 'me';
+    } else if (
+      normalizedType === 'received' ||
+      normalizedType === 'interlocutor' ||
+      normalizedType === 'incoming'
+    ) {
+      sender = 'interlocutor';
+    } else if (typeof msg.is_from_me === 'boolean') {
+      sender = msg.is_from_me ? 'me' : 'interlocutor';
+    } else if (typeof msg.from_me === 'boolean') {
+      sender = msg.from_me ? 'me' : 'interlocutor';
+    } else if (typeof msg.is_my === 'boolean') {
+      sender = msg.is_my ? 'me' : 'interlocutor';
+    } else if (normalizedDirection === 'outgoing' || normalizedDirection === 'out') {
+      sender = 'me';
+    } else if (normalizedDirection === 'incoming' || normalizedDirection === 'in') {
+      sender = 'interlocutor';
+    } else {
+      const authorId =
+        pickNonEmptyString(msg.sender_id) ??
+        pickNonEmptyString(msg.author_id) ??
+        pickNonEmptyString(msg.user_id) ??
+        pickNonEmptyString(msg.sender?.id) ??
+        pickNonEmptyString(msg.author?.id);
+      if (authorId && currentUserId) {
+        sender = authorId === currentUserId ? 'me' : 'interlocutor';
+      }
+    }
+
+    const threadId =
+      pickNonEmptyString(msg.conversation_id) ??
+      pickNonEmptyString(msg.thread_id) ??
+      defaultThreadId;
+    const rawId = pickNonEmptyString(msg.id);
+    const id =
+      (rawId && rawId !== threadId ? rawId : undefined) ??
+      pickNonEmptyString(msg.message_id) ??
+      '';
+
+    return {
+      id,
+      threadId,
+      sender,
+      text: msg.text ?? '',
+      createdAt: msg.created_at ?? '',
+      isRead: this.isU2uMessageRead(msg.read_at, msg.is_read),
+      attachments: this.mapAttachments(msg.attachments),
     };
   }
 
@@ -1332,19 +1678,24 @@ export class MessagingService {
   }
 
   /**
-   * Normalizes a raw `PartnerThread` into a `NormalizedThreadSummary`.
+   * Normalizes a raw `PartnerThread` into a `NormalizedThreadSummary`, omitting misleading
+   * `interlocutorId`/`interlocutorName` when `interlocutor_id` echoes `currentUserId`.
    */
-  private normalizeThread(thread: PartnerThread): NormalizedThreadSummary {
+  private normalizeThread(
+    thread: PartnerThread,
+    currentUserId?: string
+  ): NormalizedThreadSummary {
+    const candidateInterlocutorId =
+      pickNonEmptyString(thread.interlocutor_id) ?? pickNonEmptyString(thread.interlocutor?.id);
+    const isSelfInterlocutor = Boolean(
+      currentUserId && candidateInterlocutorId && candidateInterlocutorId === currentUserId
+    );
+
     return {
-      id: String(thread.id),
-      listingId: thread.advert_id !== undefined ? String(thread.advert_id) : undefined,
-      interlocutorId:
-        thread.interlocutor_id !== undefined
-          ? String(thread.interlocutor_id)
-          : thread.interlocutor?.id !== undefined
-            ? String(thread.interlocutor.id)
-            : undefined,
-      interlocutorName: thread.interlocutor?.name,
+      id: pickNonEmptyString(thread.id) ?? '',
+      listingId: pickNonEmptyString(thread.advert_id),
+      interlocutorId: isSelfInterlocutor ? undefined : candidateInterlocutorId,
+      interlocutorName: isSelfInterlocutor ? undefined : pickNonEmptyString(thread.interlocutor?.name),
       unreadCount: thread.unread_count ?? 0,
       totalCount: thread.total_count,
       createdAt: thread.created_at,

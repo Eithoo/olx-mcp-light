@@ -382,9 +382,287 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(searchParams.limit).toBe(20);
         expect(searchParams.offset).toBe(0);
       });
+
+      it('omits interlocutorId when flat interlocutor_id equals the authenticated user from /api/partner/users/me and caches user lookup', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: '25475179205',
+                  advert_id: '1113674870',
+                  interlocutor_id: '32552629',
+                  unread_count: 0,
+                  total_count: 1,
+                },
+                {
+                  id: '25475179206',
+                  advert_id: '1113674999',
+                  interlocutor_id: '27155909',
+                  unread_count: 1,
+                  total_count: 2,
+                },
+              ],
+              metadata: { total_elements: 2 },
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: 32552629, name: 'Buyer Self' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: '25475179205',
+                  advert_id: '1113674870',
+                  interlocutor_id: '32552629',
+                  unread_count: 0,
+                },
+              ],
+              metadata: { total_elements: 1 },
+            }),
+          });
+
+        const first = await messagingService.listThreads('olx.pl', 20, 0);
+        expect(first.threads[0]!.interlocutorId).toBeUndefined();
+        expect(first.threads[0]!.interlocutorName).toBeUndefined();
+        expect(first.threads[0]!.listingId).toBe('1113674870');
+        expect(first.threads[1]!.interlocutorId).toBe('27155909');
+
+        const second = await messagingService.listThreads('olx.pl', 20, 0);
+        expect(second.threads[0]!.interlocutorId).toBeUndefined();
+        expect(mockRequester).toHaveBeenCalledTimes(3);
+        expect(mockRequester.mock.calls[1]![0].url).toBe('https://www.olx.pl/api/partner/users/me');
+      });
+
+      it('resolves currentUserId synchronously from numeric JWT user_id claim without calling /api/partner/users/me', async () => {
+        const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+        const payload = Buffer.from(
+          JSON.stringify({ sub: 'cognito-uuid-123', user_id: 32552629 })
+        ).toString('base64url');
+        const jwtWithUserId = `${header}.${payload}.sig`;
+        await authStorage.saveTokens({
+          domain: 'olx.pl',
+          accessToken: jwtWithUserId,
+          refreshToken: 'test-refresh-token',
+          tokenType: 'Bearer',
+          expiresAt: Date.now() + 3600_000,
+          obtainedAt: Date.now(),
+        });
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: '25475179205',
+                advert_id: '1113674870',
+                interlocutor_id: 32552629,
+                unread_count: 0,
+              },
+            ],
+            metadata: { total_elements: 1 },
+          }),
+        });
+
+        const result = await messagingService.listThreads('olx.pl');
+        expect(result.threads[0]!.interlocutorId).toBeUndefined();
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+      });
+
+      it('degrades gracefully when /api/partner/users/me returns 403 or 500, and avoids stringifying null IDs', async () => {
+        // 500 transient error: not cached as unavailable, so next listThreads retries /users/me
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 't-nulls',
+                  advert_id: null,
+                  interlocutor_id: '32552629',
+                  unread_count: 0,
+                },
+              ],
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 500,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'Upstream error' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 't-nulls',
+                  advert_id: null,
+                  interlocutor_id: null,
+                  interlocutor: { id: null, name: null },
+                  unread_count: 0,
+                },
+                {
+                  id: 't-403-check',
+                  advert_id: '999',
+                  interlocutor_id: '32552629',
+                  unread_count: 0,
+                },
+              ],
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 403,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: 'Forbidden' }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 't-403-check',
+                  advert_id: '999',
+                  interlocutor_id: '32552629',
+                  unread_count: 0,
+                },
+              ],
+            }),
+          });
+
+        const first = await messagingService.listThreads('olx.pl');
+        expect(first.threads[0]!.listingId).toBeUndefined();
+        expect(first.threads[0]!.interlocutorId).toBe('32552629');
+
+        const second = await messagingService.listThreads('olx.pl');
+        expect(second.threads[0]!.listingId).toBeUndefined();
+        expect(second.threads[0]!.interlocutorId).toBeUndefined();
+        expect(second.threads[0]!.interlocutorName).toBeUndefined();
+        expect(second.threads[1]!.interlocutorId).toBe('32552629');
+
+        // 403 from second call is cached for this credential generation, so third call only hits /threads
+        const third = await messagingService.listThreads('olx.pl');
+        expect(third.threads[0]!.interlocutorId).toBe('32552629');
+        expect(mockRequester).toHaveBeenCalledTimes(5);
+      });
     });
 
     describe('readThread', () => {
+      it('rejects empty or whitespace-only threadId before making network calls', async () => {
+        await expect(messagingService.readThread('   ', 'olx.pl')).rejects.toMatchObject({
+          name: 'OlxError',
+          code: 'INVALID_PARAMETERS',
+        });
+        expect(mockRequester).not.toHaveBeenCalled();
+      });
+
+      it('routes U2U conversation UUIDs to api.chat.{domain}/api/conversations/{uuid}/messages and resolves sender flags/IDs', async () => {
+        const uuidThread = 'b7431d89-9f59-481a-be55-67e16be268f5';
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 'u2u-m1',
+                  conversation_id: uuidThread,
+                  sender_id: 32552629,
+                  text: 'Dzień dobry, czy aktualne?',
+                  created_at: '2026-11-23T10:00:00Z',
+                  read_at: '2026-11-23T10:05:00Z',
+                },
+                {
+                  id: 'u2u-m2',
+                  conversation_id: uuidThread,
+                  sender_id: 27155909,
+                  text: 'Tak, zapraszam.',
+                  created_at: '2026-11-23T10:06:00Z',
+                  is_read: false,
+                },
+                {
+                  id: uuidThread,
+                  message_id: 'u2u-m3',
+                  is_from_me: true,
+                  text: 'Super, biorę!',
+                  created_at: '2026-11-23T10:07:00Z',
+                },
+                {
+                  id: 'u2u-m4',
+                  type: 'system',
+                  text: 'Przesyłka opłacona.',
+                  created_at: '2026-11-23T10:08:00Z',
+                },
+              ],
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: '32552629' } }),
+          });
+
+        const result = await messagingService.readThread(uuidThread, 'olx.pl', 25, 0);
+
+        expect(result.domain).toBe('olx.pl');
+        expect(result.threadId).toBe(uuidThread);
+        expect(result.messages).toHaveLength(4);
+        expect(result.messages[0]).toMatchObject({
+          id: 'u2u-m1',
+          threadId: uuidThread,
+          sender: 'me',
+          isRead: true,
+        });
+        expect(result.messages[1]).toMatchObject({
+          id: 'u2u-m2',
+          sender: 'interlocutor',
+          isRead: false,
+        });
+        expect(result.messages[2]).toMatchObject({
+          id: 'u2u-m3',
+          sender: 'me',
+        });
+        expect(result.messages[2]!.id).not.toBe(uuidThread);
+        expect(result.messages[3]!.sender).toBe('system');
+
+        const firstCall = mockRequester.mock.calls[0]![0];
+        expect(firstCall.url).toBe(
+          `https://api.chat.olx.pl/api/conversations/${uuidThread}/messages`
+        );
+        expect(firstCall.method).toBe('GET');
+        expect(firstCall.followRedirect).toBe(false);
+        expect(firstCall.headers).toMatchObject({
+          Authorization: `Bearer ${validToken}`,
+          'X-Api-Version': '2',
+          'X-Site-Code': 'olxpl',
+          'X-Client': 'DESKTOP',
+        });
+        expect(firstCall.searchParams).toEqual({ offset: 0, limit: 25 });
+      });
+
+      it('throws OlxApiError(502) when U2U GET /api/conversations/{uuid}/messages returns a 2xx error payload', async () => {
+        const uuidThread = 'b7431d89-9f59-481a-be55-67e16be268f5';
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ error: { message: 'Conversation unavailable' } }),
+        });
+
+        await expect(messagingService.readThread(uuidThread, 'olx.pl')).rejects.toMatchObject({
+          name: 'OlxApiError',
+          statusCode: 502,
+        });
+      });
       it('calls /api/partner/threads/{id}/messages verifying Version: 2.0 and Authorization headers', async () => {
         mockRequester.mockResolvedValueOnce({
           statusCode: 200,
@@ -3680,6 +3958,95 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         } finally {
           vi.useRealTimers();
         }
+      });
+
+      it('does not reuse conversation UUID as message id when POST /api/conversations returns { data: { id: "<conv-uuid>" } }', async () => {
+        const convUuid = 'b7431d89-9f59-481a-be55-67e16be268f5';
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 201,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: convUuid,
+                text: 'Czy aktualne?',
+                created_at: '2026-11-23T12:00:00Z',
+              },
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [{ id: convUuid }],
+            }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          listingId: '1113674870',
+          text: 'Czy aktualne?',
+          domain: 'olx.pl',
+        });
+
+        const sentBody = JSON.parse(String(mockRequester.mock.calls[0]![0].body)) as {
+          message: { message_id: string };
+        };
+        expect(sent.threadId).toBe(convUuid);
+        expect(sent.id).toBe(sentBody.message.message_id);
+        expect(sent.id).not.toBe(convUuid);
+      });
+
+      it('routes UUID thread_id in sendMessage to U2U POST /api/conversations/{uuid}/messages and rejects 2xx error payloads', async () => {
+        const convUuid = 'b7431d89-9f59-481a-be55-67e16be268f5';
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: {
+                id: convUuid,
+                text: 'Follow-up via UUID',
+              },
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              error: { code: 'THREAD_CLOSED', message: 'Cannot send message' },
+            }),
+          });
+
+        const sent = await messagingService.sendMessage({
+          threadId: convUuid,
+          text: 'Follow-up via UUID',
+          domain: 'olx.pl',
+        });
+
+        const callArgs = mockRequester.mock.calls[0]![0];
+        expect(callArgs.url).toBe(
+          `https://api.chat.olx.pl/api/conversations/${convUuid}/messages`
+        );
+        expect(callArgs.method).toBe('POST');
+        expect(callArgs.followRedirect).toBe(false);
+        const body = JSON.parse(String(callArgs.body)) as {
+          message: { text: string; message_id: string; attachments: unknown[] };
+        };
+        expect(body.message.text).toBe('Follow-up via UUID');
+        expect(sent.threadId).toBe(convUuid);
+        expect(sent.id).toBe(body.message.message_id);
+        expect(sent.id).not.toBe(convUuid);
+
+        await expect(
+          messagingService.sendMessage({
+            threadId: convUuid,
+            text: 'Second follow-up',
+            domain: 'olx.pl',
+          })
+        ).rejects.toMatchObject({
+          name: 'OlxApiError',
+          statusCode: 201,
+        });
       });
     });
   });
