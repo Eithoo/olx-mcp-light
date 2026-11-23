@@ -65,10 +65,9 @@ Point your MCP client to `"command": "node"`, `"args": ["<PATH_TO_PROJECT>/dist/
 
 ### Method 3: Docker (`node:24-alpine`)
 
-From the cloned repository root (Method 2), create `~/.olx` on the host beforehand so it stays writable by the non-root `node` container user (rather than being auto-created as `root` on Linux):
+From your cloned repository root (see Method 2 if you have not cloned the repo yet), create `~/.olx` beforehand with `mkdir -p ~/.olx` so Docker does not create it as `root` on Linux. Note that the container's `node` user is UID `1000` — on Linux, check `id -u`, and if it is not `1000`, ensure `~/.olx` is owned by/writable for UID `1000` (without making `auth.json` readable by other users) or pass `--user "$(id -u):$(id -g)"`:
 
 ```bash
-git clone https://github.com/Eithoo/olx-mcp-light.git && cd olx-mcp-light
 mkdir -p ~/.olx
 docker build -t olx-mcp-light .
 docker run -i --rm -v ~/.olx:/home/node/.olx olx-mcp-light
