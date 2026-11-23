@@ -22,7 +22,7 @@ export function registerMessagingTools(
 ): void {
   server.tool(
     'list_messages',
-    'List direct message conversation threads and unread counts for the authenticated OLX user.',
+    'List direct message conversation threads and unread counts for the authenticated OLX user. Note: on buyer-initiated threads where OLX Partner API does not expose seller metadata, interlocutorId/interlocutorName may be omitted (use listingId with get_listing_details to inspect seller info).',
     {
       domain: z
         .string()
@@ -57,7 +57,9 @@ export function registerMessagingTools(
       thread_id: z
         .string()
         .min(1)
-        .describe('Conversation thread ID (obtained from list_messages)'),
+        .describe(
+          'Conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (returned by send_message with listing_id)'
+        ),
       domain: z
         .string()
         .default(DEFAULT_DOMAIN)
@@ -92,7 +94,9 @@ export function registerMessagingTools(
         .string()
         .min(1)
         .optional()
-        .describe('Existing conversation thread ID (provide either thread_id or listing_id)'),
+        .describe(
+          'Existing conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (provide either thread_id or listing_id)'
+        ),
       listing_id: z
         .string()
         .min(1)
