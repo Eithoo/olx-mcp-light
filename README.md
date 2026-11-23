@@ -65,7 +65,11 @@ Point your MCP client to `"command": "node"`, `"args": ["<PATH_TO_PROJECT>/dist/
 
 ### Method 3: Docker (`node:24-alpine`)
 
+From the cloned repository root (Method 2), create `~/.olx` on the host beforehand so it stays writable by the non-root `node` container user (rather than being auto-created as `root` on Linux):
+
 ```bash
+git clone https://github.com/Eithoo/olx-mcp-light.git && cd olx-mcp-light
+mkdir -p ~/.olx
 docker build -t olx-mcp-light .
 docker run -i --rm -v ~/.olx:/home/node/.olx olx-mcp-light
 ```
@@ -107,8 +111,8 @@ Because OLX's `/d/callback/` SPA immediately auto-redirects to `/`, `login_start
 
 1. **Option 1 — Direct Token / Cookie Import *(Recommended)*:** Log in normally on OLX, copy `access_token` (and `refresh_token` if present) from **DevTools → Application → Cookies** (or pass a Cookie string, JSON bundle, or `Bearer <jwt>`), and call `login_complete`.
 2. **Option 2 — PKCE Callback URL:** Capture `/d/callback/?code=...&state=...` and pass it as `redirect_url_or_code`:
-   - **Firefox:** Right after the redirect to `/`, click the address bar and press `Ctrl+Z` to restore the fleeting `/d/callback/?code=...` URL.
-   - **Chrome / Chromium:** `Ctrl+Z` does not restore the URL after redirect — copy it mid-redirect, capture it in **DevTools → Network** (with **Preserve log** enabled), or use **Option 1**.
+   - **Firefox:** Right after the redirect to `/`, click the address bar and press `Ctrl+Z` (Windows/Linux) or `Command+Z` (macOS) to restore the fleeting `/d/callback/?code=...` URL.
+   - **Chrome / Chromium:** Undo (`Ctrl+Z` / `Command+Z`) does not restore the URL after redirect — copy it mid-redirect, capture it in **DevTools → Network** (with **Preserve log** enabled), or use **Option 1**.
 
 ---
 

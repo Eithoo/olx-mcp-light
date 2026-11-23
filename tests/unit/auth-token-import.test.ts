@@ -261,6 +261,7 @@ describe('Direct Token / Session Import Flow', () => {
       expect(start.instructions).toContain('refresh_token');
       expect(start.instructions).toContain('Firefox');
       expect(start.instructions).toContain('Ctrl+Z');
+      expect(start.instructions).toContain('Command+Z');
       expect(start.instructions).toContain('Chrome');
       expect(start.instructions).toContain('Preserve log');
     });

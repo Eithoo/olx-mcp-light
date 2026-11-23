@@ -262,8 +262,8 @@ export class AuthManager {
         ``,
         `Option 2 (PKCE callback URL):`,
         `If you capture ${config.redirectUri}?code=...&state=... before or right after the redirect, call login_complete with that URL or code:`,
-        `- Firefox: right after the redirect to /, click the address bar and press Ctrl+Z to reliably restore the fleeting ${config.redirectUri}?code=...&state=... URL.`,
-        `- Chrome / Chromium: Ctrl+Z does not restore the URL after redirect — copy it quickly from the address bar mid-redirect, capture it in DevTools -> Network (with Preserve log enabled), or fall back to Option 1 (DevTools -> Application -> Cookies).`,
+        `- Firefox: right after the redirect to /, click the address bar and press Ctrl+Z (Windows/Linux) or Command+Z (macOS) to reliably restore the fleeting ${config.redirectUri}?code=...&state=... URL.`,
+        `- Chrome / Chromium: undo (Ctrl+Z / Command+Z) does not restore the URL after redirect — copy it quickly from the address bar mid-redirect, capture it in DevTools -> Network (with Preserve log enabled), or fall back to Option 1 (DevTools -> Application -> Cookies).`,
       ].join('\n'),
     };
   }
