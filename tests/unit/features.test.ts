@@ -555,6 +555,42 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
         expect(third.threads[0]!.interlocutorId).toBe('32552629');
         expect(mockRequester).toHaveBeenCalledTimes(5);
       });
+
+      it('omits self interlocutorId and interlocutorName even when nested interlocutor metadata is present', async () => {
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 't-nested-self',
+                  advert_id: '1113674870',
+                  interlocutor_id: '32552629',
+                  interlocutor: { id: '32552629', name: 'Self Name' },
+                  unread_count: 0,
+                },
+                {
+                  id: 't-nested-other',
+                  advert_id: '1113674871',
+                  interlocutor: { id: '27155909', name: 'Michał' },
+                  unread_count: 1,
+                },
+              ],
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ data: { id: 32552629 } }),
+          });
+
+        const result = await messagingService.listThreads('olx.pl');
+        expect(result.threads[0]!.interlocutorId).toBeUndefined();
+        expect(result.threads[0]!.interlocutorName).toBeUndefined();
+        expect(result.threads[1]!.interlocutorId).toBe('27155909');
+        expect(result.threads[1]!.interlocutorName).toBe('Michał');
+      });
     });
 
     describe('readThread', () => {
@@ -662,6 +698,42 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           name: 'OlxApiError',
           statusCode: 502,
         });
+      });
+
+      it('resolves currentUserId for U2U messages with unrecognized type="text" when falling back to sender_id', async () => {
+        const uuidThread = 'b7431d89-9f59-481a-be55-67e16be268f5';
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 'u2u-text-1',
+                  type: 'text',
+                  sender_id: 32552629,
+                  text: 'Unrecognized type self msg',
+                  created_at: '2026-11-23T11:00:00Z',
+                },
+                {
+                  id: 'u2u-text-2',
+                  type: 'text',
+                  sender_id: 27155909,
+                  text: 'Unrecognized type seller msg',
+                  created_at: '2026-11-23T11:01:00Z',
+                },
+              ],
+            }),
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: 32552629 }),
+          });
+
+        const result = await messagingService.readThread(uuidThread, 'olx.pl');
+        expect(result.messages[0]!.sender).toBe('me');
+        expect(result.messages[1]!.sender).toBe('interlocutor');
       });
       it('calls /api/partner/threads/{id}/messages verifying Version: 2.0 and Authorization headers', async () => {
         mockRequester.mockResolvedValueOnce({

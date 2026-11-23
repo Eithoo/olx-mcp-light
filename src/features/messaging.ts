@@ -200,6 +200,59 @@ function extractNumericUserIdFromJwt(accessToken: string): string | undefined {
 }
 
 /**
+ * Classifies explicit U2U message sender metadata (`type`, boolean flags, or `direction`),
+ * returning `undefined` when caller/sender ID comparison is needed (e.g. `type: 'text'`).
+ */
+function classifyExplicitU2uSender(
+  msg: U2uChatMessagePayload
+): 'me' | 'interlocutor' | 'system' | undefined {
+  const normalizedType = pickNonEmptyString(msg.type)?.toLowerCase();
+  if (normalizedType === 'system') {
+    return 'system';
+  }
+  if (normalizedType === 'my' || normalizedType === 'sent' || normalizedType === 'outgoing') {
+    return 'me';
+  }
+  if (
+    normalizedType === 'received' ||
+    normalizedType === 'interlocutor' ||
+    normalizedType === 'incoming'
+  ) {
+    return 'interlocutor';
+  }
+  if (typeof msg.is_from_me === 'boolean') {
+    return msg.is_from_me ? 'me' : 'interlocutor';
+  }
+  if (typeof msg.from_me === 'boolean') {
+    return msg.from_me ? 'me' : 'interlocutor';
+  }
+  if (typeof msg.is_my === 'boolean') {
+    return msg.is_my ? 'me' : 'interlocutor';
+  }
+  const normalizedDirection = pickNonEmptyString(msg.direction)?.toLowerCase();
+  if (normalizedDirection === 'outgoing' || normalizedDirection === 'out') {
+    return 'me';
+  }
+  if (normalizedDirection === 'incoming' || normalizedDirection === 'in') {
+    return 'interlocutor';
+  }
+  return undefined;
+}
+
+/**
+ * Extracts a sender/author identifier from a U2U message payload when available.
+ */
+function extractU2uSenderId(msg: U2uChatMessagePayload): string | undefined {
+  return (
+    pickNonEmptyString(msg.sender_id) ??
+    pickNonEmptyString(msg.author_id) ??
+    pickNonEmptyString(msg.user_id) ??
+    pickNonEmptyString(msg.sender?.id) ??
+    pickNonEmptyString(msg.author?.id)
+  );
+}
+
+/**
  * Extracts a truthy/present `error` field from an object API response payload.
  */
 function extractPayloadError(payload: unknown): unknown {
@@ -354,9 +407,8 @@ export class MessagingService {
       const rawThreads = Array.isArray(response.data) ? response.data : [];
       const needsSelfIdCheck = rawThreads.some(
         (thread) =>
-          pickNonEmptyString(thread.interlocutor_id) !== undefined &&
-          pickNonEmptyString(thread.interlocutor?.id) === undefined &&
-          !pickNonEmptyString(thread.interlocutor?.name)
+          (pickNonEmptyString(thread.interlocutor_id) ??
+            pickNonEmptyString(thread.interlocutor?.id)) !== undefined
       );
       const currentUserId = needsSelfIdCheck
         ? await this.resolveCurrentUserId(
@@ -424,21 +476,10 @@ export class MessagingService {
         }
 
         const rawRows = this.extractU2uMessageRows(response);
-        const needsSenderIdLookup = rawRows.some((msg) => {
-          const hasExplicitSender =
-            pickNonEmptyString(msg.type) !== undefined ||
-            typeof msg.is_from_me === 'boolean' ||
-            typeof msg.from_me === 'boolean' ||
-            typeof msg.is_my === 'boolean' ||
-            pickNonEmptyString(msg.direction) !== undefined;
-          const hasSenderId =
-            (pickNonEmptyString(msg.sender_id) ??
-              pickNonEmptyString(msg.author_id) ??
-              pickNonEmptyString(msg.user_id) ??
-              pickNonEmptyString(msg.sender?.id) ??
-              pickNonEmptyString(msg.author?.id)) !== undefined;
-          return !hasExplicitSender && hasSenderId;
-        });
+        const needsSenderIdLookup = rawRows.some(
+          (msg) =>
+            classifyExplicitU2uSender(msg) === undefined && extractU2uSenderId(msg) !== undefined
+        );
 
         const currentUserId = needsSenderIdLookup
           ? await this.resolveCurrentUserId(
@@ -1598,41 +1639,10 @@ export class MessagingService {
     defaultThreadId: string,
     currentUserId?: string
   ): NormalizedMessage {
-    let sender: 'me' | 'interlocutor' | 'system' = 'interlocutor';
-    const normalizedType = pickNonEmptyString(msg.type)?.toLowerCase();
-    const normalizedDirection = pickNonEmptyString(msg.direction)?.toLowerCase();
-
-    if (normalizedType === 'system') {
-      sender = 'system';
-    } else if (
-      normalizedType === 'my' ||
-      normalizedType === 'sent' ||
-      normalizedType === 'outgoing'
-    ) {
-      sender = 'me';
-    } else if (
-      normalizedType === 'received' ||
-      normalizedType === 'interlocutor' ||
-      normalizedType === 'incoming'
-    ) {
-      sender = 'interlocutor';
-    } else if (typeof msg.is_from_me === 'boolean') {
-      sender = msg.is_from_me ? 'me' : 'interlocutor';
-    } else if (typeof msg.from_me === 'boolean') {
-      sender = msg.from_me ? 'me' : 'interlocutor';
-    } else if (typeof msg.is_my === 'boolean') {
-      sender = msg.is_my ? 'me' : 'interlocutor';
-    } else if (normalizedDirection === 'outgoing' || normalizedDirection === 'out') {
-      sender = 'me';
-    } else if (normalizedDirection === 'incoming' || normalizedDirection === 'in') {
-      sender = 'interlocutor';
-    } else {
-      const authorId =
-        pickNonEmptyString(msg.sender_id) ??
-        pickNonEmptyString(msg.author_id) ??
-        pickNonEmptyString(msg.user_id) ??
-        pickNonEmptyString(msg.sender?.id) ??
-        pickNonEmptyString(msg.author?.id);
+    const explicitSender = classifyExplicitU2uSender(msg);
+    let sender: 'me' | 'interlocutor' | 'system' = explicitSender ?? 'interlocutor';
+    if (explicitSender === undefined) {
+      const authorId = extractU2uSenderId(msg);
       if (authorId && currentUserId) {
         sender = authorId === currentUserId ? 'me' : 'interlocutor';
       }
