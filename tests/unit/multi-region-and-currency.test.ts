@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdapterRegistry } from '../../src/adapters/base.js';
 import {
+  getDomainConfig,
   isMultiDomainSelector,
   resolveSingleDomain,
   resolveTargetDomains,
@@ -166,6 +167,7 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
       expect(resolveSingleDomain('Romania')).toBe('olx.ro');
       expect(resolveSingleDomain('BG')).toBe('olx.bg');
       expect(resolveSingleDomain('Bulgaria')).toBe('olx.bg');
+      expect(getDomainConfig('olx.bg').currency).toBe('EUR');
       expect(resolveSingleDomain('UA')).toBe('olx.ua');
       expect(resolveSingleDomain('Ukraine')).toBe('olx.ua');
       expect(resolveSingleDomain('KZ')).toBe('olx.kz');

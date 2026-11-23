@@ -251,7 +251,7 @@ describe('Direct Token / Session Import Flow', () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     });
 
-    it('startLogin instructions explain /d/callback/ auto-redirect and both import and PKCE options', async () => {
+    it('startLogin instructions explain /d/callback/ auto-redirect, browser capture hints, and both import and PKCE options', async () => {
       const start = await authManager.startLogin('olx.pl');
 
       expect(start.instructions).toContain('/d/callback/');
@@ -259,6 +259,11 @@ describe('Direct Token / Session Import Flow', () => {
       expect(start.instructions).toContain('Option 2');
       expect(start.instructions).toContain('access_token');
       expect(start.instructions).toContain('refresh_token');
+      expect(start.instructions).toContain('Firefox');
+      expect(start.instructions).toContain('Ctrl+Z');
+      expect(start.instructions).toContain('Command+Z');
+      expect(start.instructions).toContain('Chrome');
+      expect(start.instructions).toContain('Preserve log');
     });
 
     it('imports a direct JWT without requiring a pending PKCE session', async () => {

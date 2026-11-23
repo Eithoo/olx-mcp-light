@@ -50,7 +50,7 @@ export type OlxCurrency = (typeof SUPPORTED_CURRENCIES)[number];
  * - Poland (`olx.pl`): `1 PLN = 1 PLN`
  * - Portugal (`olx.pt`): `1 PLN ≈ 0.233 EUR` (`1 EUR ≈ 4.29 PLN`)
  * - Romania (`olx.ro`): `1 PLN ≈ 1.16 RON` (`1 RON ≈ 0.86 PLN`)
- * - Bulgaria (`olx.bg`): `1 PLN ≈ 0.455 BGN` (`1 BGN ≈ 2.20 PLN`)
+ * - Legacy Bulgaria (`BGN`, pre-2026): `1 PLN ≈ 0.455 BGN` (`1 BGN ≈ 2.20 PLN`); `olx.bg` now uses `EUR`
  * - Ukraine (`olx.ua`): `1 PLN ≈ 10.35 UAH` (`1 UAH ≈ 0.097 PLN`)
  * - Kazakhstan (`olx.kz`): `1 PLN ≈ 122.5 KZT`
  * - Uzbekistan (`olx.uz`): `1 PLN ≈ 3200 UZS`

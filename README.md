@@ -19,6 +19,19 @@ Existing open-source OLX MCP servers rely on heavyweight headless browser automa
 
 ### Benchmark & Feature Comparison
 
+| Metric / Capability | Playwright / Puppeteer MCPs | `olx-mcp-light` |
+| :--- | :--- | :--- |
+| **Runtime Footprint** | ~250–650 MB RSS, ~1+ GB Chromium | **Zero browser (~15–45 MB Heap, <100 ms cold stdio attach)** |
+| **Warm Query Latency** | 1.2–12 s (DOM hydration) | **~100–500 ms (native REST JSON)** |
+| **Docker Image (`node:24-alpine`)** | ~1.0–1.2 GB+ | **~53 MB pull / ~135 MB on disk** |
+| **Supported Countries** | 5–6 domains | **9 domains** (`olx.pl`, `pt`, `ro`, `bg`, `ua`, `kz`, `uz`, `in`, `co.id`) |
+| **Authentication** | Anonymous only | **OAuth 2.0 PKCE + token/cookie import & auto-refresh** |
+| **Authenticated Features** | None | **Watchlist CRUD + Partner v2.0 & U2U direct messaging** |
+| **Search & AI Ergonomics** | Basic single-market search | **15 tools (or 2 in `basic` mode), cross-currency filter, vision images** |
+
+<details>
+<summary>Detailed 22-point benchmark & feature comparison (<code>l-margiela/olx-mcp</code> vs <code>Harsh-2002/OLX-MCP</code> vs <code>olx-mcp-light</code>)</summary>
+
 | Feature / Metric | `l-margiela/olx-mcp` | `Harsh-2002/OLX-MCP` | `olx-mcp-light` (This Project) |
 | :--- | :--- | :--- | :--- |
 | **Engine Architecture** | TypeScript + Playwright (Chromium) | TypeScript + Playwright (Chromium) | **TypeScript + got-scraping (Zero-Browser HTTP/2)** |
@@ -31,11 +44,11 @@ Existing open-source OLX MCP servers rely on heavyweight headless browser automa
 | **Backend Architecture** | DOM Scraping (CSS Selectors / XPath) | DOM Scraping (CSS Selectors / XPath) | **Dual REST Adapters (Atlas v1 + Panamera)** |
 | **Immunity to UI Redesigns** | ❌ Fragile (Breaks on React DOM updates) | ❌ Fragile (Breaks on React DOM updates) | ✅ **Immune (Stable internal REST API contracts)** |
 | **Anti-Bot / WAF Strategy** | Browser stealth scripts (CDP flags) | Browser stealth scripts (CDP flags) | **Chrome JA3/TLS & ALPN fingerprint impersonation** |
-| **Authentication Flow** | ❌ None (Anonymous access only) | ❌ None (Anonymous access only) | ✅ **OAuth 2.0 PKCE + Auto Token Refresh** |
+| **Authentication Flow** | ❌ None (Anonymous access only) | ❌ None (Anonymous access only) | ✅ **OAuth 2.0 PKCE + Token/Cookie Import + Auto Refresh** |
 | **Tool Surface Area** | 2 tools (`searchListings`, `getListingDetails`) | 4 tools (`searchListings`, `getListingDetails`, `getListingImages`, `searchLocations`) | **15 tools** *(or 2 tools via `OLX_TOOL_MODE=basic`)* |
 | **Base Context Overhead (Schema)** | ~394 tokens (eager) / ~12 tokens (lazy) | ~816 tokens (eager) / ~24 tokens (lazy) | **~614 tokens (`basic`) / ~3,720 tokens (`full` eager) / 86 tokens (lazy mode)** |
 | **User Watchlist / Favorites** | ❌ No | ❌ No | ✅ **Full CRUD (`/api/v1/users/me/observed-offers`)** |
-| **Buyer / Seller Chat** | ❌ No | ❌ No | ✅ **Full Messaging (`/api/partner/threads` v2.0)** |
+| **Buyer / Seller Chat** | ❌ No | ❌ No | ✅ **Full Messaging (Partner API v2.0 + U2U Chat API)** |
 | **Multi-Country Search** | ❌ Single domain only | ❌ Single domain only | ✅ **Concurrent fan-out (`domains: "all"` / `"europe"`)** |
 | **Currency Normalization** | ❌ Raw display strings (`"1 200 zł"`) | ❌ Raw display strings (`"₹25,000"`) | ✅ **Numeric models + dynamic cross-conversion** |
 | **Multimodal / Vision Support** | ❌ External image URLs only | ❌ External image URLs only | ✅ **Direct Base64 MCP Image content blocks** |
@@ -43,9 +56,14 @@ Existing open-source OLX MCP servers rely on heavyweight headless browser automa
 | **Location & Category Resolver** | ❌ Requires exact internal numeric IDs | ❌ Requires exact internal numeric IDs | ✅ **Natural language slugs + transliteration & LRU** |
 | **Homelab & VPS Fitness** | ❌ Poor (OOM crashes on 512MB VPS) | ❌ Poor (Heavy 1GB+ container footprint) | ✅ **Ideal (Runs on Raspberry Pi & 256MB VPS)** |
 
+</details>
+
 ---
 
 ## 🏗️ System Architecture
+
+<details>
+<summary>View source tree (<code>src/</code>)</summary>
 
 ```text
 src/
@@ -67,7 +85,7 @@ src/
 │   └── panamera.ts         # Indian & Indonesian adapter (/api/relevance/v4/search, /api/v2/items)
 ├── features/
 │   ├── favorites.ts        # Watchlist CRUD & saved searches (/api/v1/users/me/observed-offers)
-│   └── messaging.ts        # Buyer/seller chat threads & messages (/api/partner/threads v2.0)
+│   └── messaging.ts        # Buyer/seller chat threads & messages (/api/partner/threads v2.0 & U2U Chat API)
 ├── tools/
 │   ├── response.ts         # Shared MCP CallToolResult formatter & error boundary wrapper
 │   ├── auth.tools.ts       # login_start, login_complete, get_auth_status, logout
@@ -84,6 +102,8 @@ src/
 └── index.ts                # Public ESM library barrel export, CLI dispatcher & stdio entrypoint
 ```
 
+</details>
+
 ---
 
 ## 🌍 Multi-Country Support
@@ -92,19 +112,19 @@ src/
 1. **Atlas v1 Architecture**: Powers European and Central Asian marketplaces (`olx.pl`, `olx.pt`, `olx.ro`, `olx.bg`, `olx.ua`, `olx.kz`, `olx.uz`) with `/api/v1/offers/`, AWS Cognito OAuth 2.0 PKCE authentication, user watchlists, and `/api/partner/threads` v2.0 messaging.
 2. **Panamera Architecture**: Powers South Asian and Southeast Asian marketplaces (`olx.in`, `olx.co.id`) via `/api/relevance/v4/search` and `/api/v2/items`.
 
-| Domain | Country | Currency | Architecture | Auth (PKCE) | Watchlist | Messaging | Default Location / Config |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `olx.pl` | 🇵🇱 Poland | PLN | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes | Base: `https://www.olx.pl` *(Default)* |
-| `olx.pt` | 🇵🇹 Portugal | EUR | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes | Base: `https://www.olx.pt` |
-| `olx.ro` | 🇷🇴 Romania | RON | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes | Base: `https://www.olx.ro` |
-| `olx.bg` | 🇧🇬 Bulgaria | BGN | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes | Base: `https://www.olx.bg` |
-| `olx.ua` | 🇺🇦 Ukraine | UAH | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes | Base: `https://www.olx.ua` |
-| `olx.kz` | 🇰🇿 Kazakhstan | KZT | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes | Base: `https://www.olx.kz` |
-| `olx.uz` | 🇺🇿 Uzbekistan | UZS | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes | Base: `https://www.olx.uz` |
-| `olx.in` | 🇮🇳 India | INR | **Panamera** | ❌ Public API | ❌ N/A | ❌ N/A | Base: `https://www.olx.in` (Loc: `1000001`) |
-| `olx.co.id` | 🇮🇩 Indonesia | IDR | **Panamera** | ❌ Public API | ❌ N/A | ❌ N/A | Base: `https://www.olx.co.id` (Loc: `2000001`) |
+| Domain | Country | Currency | Architecture | Auth (PKCE) | Watchlist | Messaging |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `olx.pl` | 🇵🇱 Poland *(Default)* | PLN | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.pt` | 🇵🇹 Portugal | EUR | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.ro` | 🇷🇴 Romania | RON | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.bg` | 🇧🇬 Bulgaria | EUR | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.ua` | 🇺🇦 Ukraine | UAH | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.kz` | 🇰🇿 Kazakhstan | KZT | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.uz` | 🇺🇿 Uzbekistan | UZS | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.in` | 🇮🇳 India | INR | **Panamera** | ❌ Public API | ❌ N/A | ❌ N/A |
+| `olx.co.id` | 🇮🇩 Indonesia | IDR | **Panamera** | ❌ Public API | ❌ N/A | ❌ N/A |
 
-*All tools accept an optional `domain` parameter (defaulting to `"olx.pl"`). Additionally, `search_listings` supports `domains` (e.g. `domains: "all"`, `domains: "europe"`, or `domains: ["PL", "RO", "UA"]`) and `currency` (e.g. `max_price: 400, currency: "PLN"`, applied directly in Poland and converted with ceiling rounding in other markets). Passing a full listing URL from any supported country to `get_listing_details`, `add_favorite`, or `remove_favorite` automatically routes the request to that country's marketplace.*
+*All tools accept an optional `domain` parameter (defaulting to `"olx.pl"`, supporting domain names, ISO country codes like `"PL"`, `"RO"`, or country names like `"Poland"`, `"Romania"`). Additionally, `search_listings` supports `domains` (e.g. `domains: "all"`, `domains: "europe"`, or `domains: ["PL", "RO", "UA"]`) and `currency` (e.g. `max_price: 400, currency: "PLN"`, applied directly in Poland and converted with ceiling rounding in other markets). Passing a full listing URL from any supported country to `get_listing_details`, `add_favorite`, `remove_favorite`, or `send_message` automatically routes the request to that country's marketplace.*
 
 ---
 
@@ -114,10 +134,10 @@ src/
 
 | Tool Name | Parameters | Description |
 | :--- | :--- | :--- |
-| `login_start` | `domain` *(enum, optional, default: `"olx.pl"`)* | Initiates an OAuth 2.0 PKCE flow. Generates a 32-byte cryptographic `code_verifier` and `S256` challenge, saves the pending session (`15 min` TTL), and returns the browser authorization URL. |
-| `login_complete` | `redirect_url_or_code` *(string, required)*,<br>`domain` *(enum, optional, default: `"olx.pl"`)* | Validates the callback `state`, exchanges the authorization `code` + `code_verifier` at `/oauth2/token`, and atomically persists `access_token` and `refresh_token` to `~/.olx/auth.json`. |
-| `get_auth_status` | `domain` *(enum, optional, default: `"olx.pl"`)* | Checks whether the user is authenticated on the target domain and reports token expiration timestamp, remaining seconds, and refresh token availability. |
-| `logout` | `domain` *(enum, optional)* | Clears stored session tokens from `~/.olx/auth.json` for a specific domain or all domains if omitted. |
+| `login_start` | `domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Initiates an OAuth 2.0 PKCE flow. Generates a 32-byte cryptographic `code_verifier` and `S256` challenge, saves the pending session (`15 min` TTL), and returns `authorizationUrl` plus Option 1 / Option 2 login instructions. |
+| `login_complete` | `redirect_url_or_code` *(string, optional)*,<br>`access_token` *(string, optional)*,<br>`refresh_token` *(string, optional)*,<br>`domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Completes authentication via a PKCE callback URL/code exchange at `/oauth2/token` OR imports direct credentials (`access_token`/`refresh_token`, Cookie string, JSON token bundle, or `Bearer <jwt>`) and atomically persists them to `~/.olx/auth.json`. |
+| `get_auth_status` | `domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Checks whether the user is authenticated on the target domain and reports token expiration timestamp, remaining seconds, refresh token availability, and pending PKCE login state. |
+| `logout` | `domain` *(string, optional, supports country codes/names)* | Clears stored session tokens from `~/.olx/auth.json` for a specific domain or all domains if omitted. |
 
 ### 2. Search & Listing Tools (`src/tools/search.tools.ts`)
 
@@ -132,17 +152,17 @@ src/
 
 | Tool Name | Parameters | Description |
 | :--- | :--- | :--- |
-| `list_favorites` | `domain` *(enum, default: `"olx.pl"`)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Lists the authenticated user's observed/favorited offers (`GET /api/v1/users/me/observed-offers`). |
-| `add_favorite` | `listing_id` *(string, required: numeric ID or full URL)*,<br>`domain` *(enum, default: `"olx.pl"`)* | Adds an offer to the authenticated user's watchlist (`POST /api/v1/users/me/observed-offers`). |
-| `remove_favorite` | `listing_id` *(string, required: numeric ID or full URL)*,<br>`domain` *(enum, default: `"olx.pl"`)* | Removes an offer from the authenticated user's watchlist (`DELETE /api/v1/users/me/observed-offers/{id}`). |
+| `list_favorites` | `domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Lists the authenticated user's observed/favorited offers (`GET /api/v1/users/me/observed-offers`). |
+| `add_favorite` | `listing_id` *(string, required: numeric ID or full URL)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)* | Adds an offer to the authenticated user's watchlist (`POST /api/v1/users/me/observed-offers`). |
+| `remove_favorite` | `listing_id` *(string, required: numeric ID or full URL)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)* | Removes an offer from the authenticated user's watchlist (`DELETE /api/v1/users/me/observed-offers/{id}`). |
 
 ### 4. Messaging & Chat Tools (`src/tools/messaging.tools.ts`)
 
 | Tool Name | Parameters | Description |
 | :--- | :--- | :--- |
-| `list_messages` | `domain` *(enum, default: `"olx.pl"`)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Lists active conversation threads, unread counts, and last message previews (`GET /api/partner/threads`). On buyer-initiated threads where Partner API omits seller info, `interlocutorId`/`interlocutorName` are omitted (use `listingId` with `get_listing_details` to inspect seller info). |
-| `read_thread` | `thread_id` *(string, required)*,<br>`domain` *(enum, default: `"olx.pl"`)*,<br>`limit` *(int: 1–100, default: 50)*,<br>`offset` *(int, default: 0)* | Reads chronological messages and attachments within a conversation thread — accepts either a Partner API numeric `thread_id` or a U2U conversation UUID (`GET /api/partner/threads/{id}/messages` or `GET https://api.chat.{domain}/api/conversations/{uuid}/messages`). |
-| `send_message` | `thread_id` *(string, optional)*,<br>`listing_id` *(string, optional: offer ID or listing URL)*,<br>`text` *(string: 1–4000 chars, required)*,<br>`domain` *(enum, default: `"olx.pl"`)*,<br>`idempotency_key` *(string: 1–128 chars, optional, `listing_id` only)* | Sends a direct message in an existing thread (accepting either a Partner numeric `thread_id` or U2U conversation UUID) or initiates/continues a conversation on an offer via the U2U Chat API (`POST https://api.chat.{domain}/api/conversations`). |
+| `list_messages` | `domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Lists active conversation threads, unread counts, and last message previews (`GET /api/partner/threads`). On buyer-initiated threads where Partner API omits seller info, `interlocutorId`/`interlocutorName` are omitted (use `listingId` with `get_listing_details` to inspect seller info). |
+| `read_thread` | `thread_id` *(string, required)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`limit` *(int: 1–100, default: 50)*,<br>`offset` *(int, default: 0)* | Reads chronological messages and attachments within a conversation thread — accepts either a Partner API numeric `thread_id` or a U2U conversation UUID (`GET /api/partner/threads/{id}/messages` or `GET https://api.chat.{domain}/api/conversations/{uuid}/messages`). |
+| `send_message` | `thread_id` *(string, optional)*,<br>`listing_id` *(string, optional: offer ID or listing URL)*,<br>`text` *(string: 1–4000 chars, required)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`idempotency_key` *(string: 1–128 chars, optional, `listing_id` only)* | Sends a direct message in an existing thread (accepting either a Partner numeric `thread_id` or U2U conversation UUID) or initiates/continues a conversation on an offer via the U2U Chat API (`POST https://api.chat.{domain}/api/conversations`). |
 
 ### 5. Diagnostics & System Health Tools (`src/tools/health.tools.ts`)
 
@@ -201,6 +221,15 @@ node examples/deal-scanner.mjs \
 ---
 
 ## 🔐 Conversational OAuth 2.0 PKCE Flow
+
+### Practical Login Options (`/d/callback/` Auto-Redirect)
+
+Because OLX's `/d/callback/` SPA immediately auto-redirects to `/`, `login_start` provides two ways to complete login via `login_complete`:
+
+- **Option 1 (Recommended — Token/Cookie Import):** Log in normally on OLX, open **DevTools → Application → Cookies**, copy `access_token` (and `refresh_token` if present) — or pass a Cookie string, JSON token bundle, or `Bearer <jwt>` — and call `login_complete`.
+- **Option 2 (PKCE Callback URL):** Capture `/d/callback/?code=...&state=...` and pass it as `redirect_url_or_code`:
+  - **Firefox:** Right after the redirect to `/`, click the address bar and press `Ctrl+Z` (Windows/Linux) or `Command+Z` (macOS) to reliably restore the fleeting `/d/callback/?code=...` URL.
+  - **Chrome / Chromium:** Undo (`Ctrl+Z` / `Command+Z`) does not restore the URL after redirect — copy it quickly mid-redirect, capture it in **DevTools → Network** (with **Preserve log** enabled), or fall back to **Option 1**.
 
 ```mermaid
 sequenceDiagram
@@ -261,7 +290,8 @@ How tool definitions impact your context window depends heavily on your **MCP ho
 > ⚖️ **Full Mode vs. Basic Mode (`OLX_TOOL_MODE=basic`)**:  
 > In default `full` mode, `olx-mcp-light` uses ~3,720 base tokens in eager clients (or only 86 tokens in lazy clients) to expose all 15 tools. If you use Claude Desktop or Cursor, only need basic searching, and want the lowest possible per-turn system prompt cost, set `OLX_TOOL_MODE=basic` in your MCP `env` block to drop base overhead down to **~614 tokens**.
 
-#### Exact Breakdown by Tool (Eager Full Schema vs. Lazy Prompt Stub):
+<details>
+<summary>Exact Breakdown by Tool (15 tools: Eager Full Schema vs. Lazy Prompt Stub)</summary>
 
 | Tool Name | Eager Schema (Compact JSON) | Eager Tokens (`o200k_base`) | Lazy Stub Tokens (Antigravity UI) | What it Describes |
 | :--- | :---: | :---: | :---: | :--- |
@@ -269,18 +299,20 @@ How tool definitions impact your context window depends heavily on your **MCP ho
 | `search_listings_basic` | 1,650 chars | **410 tokens** | 8 tokens | Token-efficient basic search (query, queries, domain, min/max price, currency, keyword filters, category, offset, location, sort, limit) |
 | `get_listing_details` | 1,131 chars | **263 tokens** | 7 tokens | Numeric ID / URL routing, gallery limits & multimodal image options |
 | `check_health` | 650 chars | **170 tokens** | 6 tokens | System operational diagnostics (version, uptime, memory, proxy, auth state, network probe) |
-| `read_thread` | 847 chars | **218 tokens** | 5 tokens | Chat pagination & chronological message extraction |
+| `read_thread` | 847 chars | **218 tokens** | 5 tokens | Chat pagination & chronological message extraction (Partner numeric ID or U2U UUID) |
 | `get_seller_listings` | 832 chars | **213 tokens** | 7 tokens | User ID extraction & pagination |
-| `login_complete` | 770 chars | **199 tokens** | 6 tokens | OAuth callback URL / code validation & PKCE token exchange |
+| `login_complete` | 770 chars | **199 tokens** | 6 tokens | PKCE callback exchange OR direct `access_token` / `refresh_token` / cookie import |
 | `list_messages` | 725 chars | **189 tokens** | 5 tokens | Conversation thread list & unread counters |
 | `list_favorites` | 708 chars | **188 tokens** | 6 tokens | User watchlist listing & pagination |
-| `send_message` | 673 chars | **178 tokens** | 5 tokens | Direct chat message dispatch (1–4000 chars) |
+| `send_message` | 673 chars | **178 tokens** | 5 tokens | Direct chat send via existing `thread_id` (Partner or U2U UUID) or `listing_id` + `idempotency_key` |
 | `remove_favorite` | 634 chars | **163 tokens** | 6 tokens | Watchlist item removal |
 | `add_favorite` | 621 chars | **163 tokens** | 5 tokens | Watchlist item addition |
 | `login_start` | 545 chars | **145 tokens** | 5 tokens | S256 PKCE code_challenge & authorization URL creation |
 | `get_auth_status` | 524 chars | **134 tokens** | 6 tokens | Session validity & expiration status |
 | `logout` | 469 chars | **124 tokens** | 3 tokens | Session deletion across target or all domains |
-| **Total (15 Tools)** | **14,693 chars** | **~3,720 tokens** | **86 tokens** | Full Model Context Protocol schema payload |
+| **Total (15 Tools)** | **14,693 chars** | **~3,720 tokens** | **86 tokens** | Full Model Context Protocol schema payload *(legacy baseline pre-token-import/U2U extensions)* |
+
+</details>
 
 ---
 
@@ -427,9 +459,12 @@ Add the local build path to your client configuration:
 
 ### 🐳 Method 3: Docker Container
 
-If you prefer full container isolation on Alpine Linux (~53 MB pull):
+If you prefer full container isolation on Alpine Linux (~53 MB pull), run from your cloned repository root (clone it first via Method 2 if you have not already). Create `~/.olx` beforehand with `mkdir -p ~/.olx` so Docker does not create it as `root` on Linux. On Linux, if `id -u` is not `1000` (the container's `node` UID), pass `--user "$(id -u):$(id -g)"` so the container writes `auth.json` as your host user (do not make `~/.olx` owned by or writable for UID `1000`):
 
 ```bash
+# Create host token directory before first run
+mkdir -p ~/.olx
+
 # Build the container
 docker build -t olx-mcp-light .
 
@@ -498,7 +533,7 @@ npx -y olx-mcp-light --debug
 | :--- | :---: | :--- |
 | `--help` | `-h` | Display usage synopsis, available options, environment variables, and tool catalogs. |
 | `--version` | `-v` | Display server version (`1.0.0`) and exit. |
-| `--check-health` | | Run operational health check, print formatted JSON to `stdout`, and exit `0` (or `1` if degraded). |
+| `--check-health` | | Run operational health check, print formatted `camelCase` JSON to `stdout`, and exit `0` (or `1` if degraded). |
 | `--tool-mode <basic\|full>` | | Configure tool registration profile (`basic` exposes 2 tools; `full` exposes all 15 tools). |
 | `--debug` | | Enable verbose debug logging written strictly to `stderr`. |
 | `--domain <domain>` | | Specify target marketplace domain for network probe (default: `olx.pl`). |
@@ -515,12 +550,15 @@ npx -y olx-mcp-light --debug
 | `OLX_PROXY_URL` | *(unset)* | Optional HTTP/HTTPS/SOCKS proxy URL passed to `got-scraping` (required when querying geo-fenced `olx.in` / `olx.co.id` from outside Asia). |
 | `OLX_EXCHANGE_RATES_JSON` | *(unset)* | Optional JSON object overriding reference exchange rates per `1 PLN` (e.g. `'{"EUR":0.235,"RON":1.17}'`). |
 | `OLX_LOG_LEVEL` | `info` | Logging verbosity (`debug`, `info`, `warn`, `error`, `silent`). Written strictly to `stderr`. |
+| `OLX_HTTP_TIMEOUT_MS` | `15000` | Upstream HTTP request timeout in milliseconds. |
 
 ---
 
 ## 🤝 Contributing & Security
 
+- **Installation & Client Recipes**: See [docs/installation.md](docs/installation.md) for OS-specific client configs, Windows PowerShell tips, GitHub direct install, and troubleshooting.
 - **Contributing**: See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for local setup, coding guidelines (modern `const`/`let`, stdio hygiene), testing expectations, and the PR workflow.
+- **Test Infrastructure**: See [docs/test-infrastructure.md](docs/test-infrastructure.md) for test tiers, architecture, and quality gates.
 - **Security Policy**: See [docs/SECURITY.md](docs/SECURITY.md) for private vulnerability reporting and architectural privacy guarantees.
 
 ---
