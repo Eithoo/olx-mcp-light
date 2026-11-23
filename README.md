@@ -117,7 +117,7 @@ src/
 | `olx.pl` | 🇵🇱 Poland *(Default)* | PLN | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
 | `olx.pt` | 🇵🇹 Portugal | EUR | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
 | `olx.ro` | 🇷🇴 Romania | RON | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
-| `olx.bg` | 🇧🇬 Bulgaria | BGN | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
+| `olx.bg` | 🇧🇬 Bulgaria | EUR | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
 | `olx.ua` | 🇺🇦 Ukraine | UAH | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
 | `olx.kz` | 🇰🇿 Kazakhstan | KZT | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |
 | `olx.uz` | 🇺🇿 Uzbekistan | UZS | **Atlas v1** | ✅ Yes | ✅ Yes | ✅ Yes |

@@ -123,7 +123,7 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     authBaseUrl: 'https://login.olx.bg',
     cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
     redirectUri: 'https://www.olx.bg/d/callback/',
-    currency: 'BGN',
+    currency: 'EUR',
     acceptLanguage: 'bg-BG,bg;q=0.9,en-US;q=0.8,en;q=0.7',
     adapterType: 'atlas-v1',
     supportsAuth: true,
