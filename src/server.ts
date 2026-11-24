@@ -14,6 +14,7 @@ import { resolveToolMode, type OlxToolMode } from './config/tool-mode.js';
 import { FavoritesService } from './features/favorites.js';
 import { MessagingService } from './features/messaging.js';
 import { OlxHttpClient, type OlxHttpClientConfig } from './http/client.js';
+import { OlxError } from './http/errors.js';
 import { registerAuthTools } from './tools/auth.tools.js';
 import { registerFavoritesTools } from './tools/favorites.tools.js';
 import { registerHealthTools } from './tools/health.tools.js';
@@ -60,13 +61,20 @@ export interface OlxMcpServerContext {
  *
  * When composing onto a shared host `McpServer`, `toolPrefix` namespaces tool names only:
  * pass `toolMode: 'basic'` for public search-only mounts or provide distinct `authFilePath`
- * stores per trust group. Registration onto an external `options.server` is atomic — if any
- * tool registration fails (e.g. name collision), all tools added during that call are removed
- * and the HTTP client is destroyed before rethrowing.
+ * stores per trust group. Compose onto `options.server` before calling `server.connect()`.
+ * Registration onto an external `options.server` is atomic — if any tool registration fails
+ * (e.g. name collision), all tools added during that call are removed and the HTTP client is
+ * destroyed before rethrowing.
  */
 export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpServerContext {
   const toolMode = resolveToolMode(options.toolMode);
   const toolPrefix = normalizeToolPrefix(options.toolPrefix);
+  if (options.server?.isConnected()) {
+    throw new OlxError(
+      'Cannot compose OLX tools onto an McpServer that is already connected to a transport. Register OLX tools before calling server.connect().',
+      'INVALID_PARAMETERS'
+    );
+  }
   const httpClient = new OlxHttpClient(options.httpClientConfig);
   const authStorage = new AuthStorage(options.authFilePath);
   const authManager = new AuthManager(httpClient, authStorage);

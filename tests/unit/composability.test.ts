@@ -281,6 +281,42 @@ describe('Multi-Platform & Library Composability (PR 3)', () => {
       }
     });
 
+    it('rejects composing onto an already-connected external McpServer without mutating its tool registry', async () => {
+      const hostServer = new McpServer({ name: 'connected-host', version: '1.0.0' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await hostServer.connect(serverTransport);
+      const client = new Client({ name: 'connected-host-client', version: '1.0.0' });
+      await client.connect(clientTransport);
+
+      try {
+        expect(() =>
+          createOlxMcpServer({
+            server: hostServer,
+            toolPrefix: 'olx_',
+            httpClientConfig: { requester: mockRequester, baseRetryDelayMs: 0 },
+            authFilePath: tempAuthPath,
+          })
+        ).toThrow(OlxError);
+
+        // Verify no stale tool entry was left behind: registering olx_login_start on a fresh
+        // disconnected server or inspecting via close/reconnect succeeds without collision
+        await client.close().catch(() => undefined);
+        await hostServer.close().catch(() => undefined);
+
+        expect(() =>
+          createOlxMcpServer({
+            server: hostServer,
+            toolPrefix: 'olx_',
+            httpClientConfig: { requester: mockRequester, baseRetryDelayMs: 0 },
+            authFilePath: tempAuthPath,
+          })
+        ).not.toThrow();
+      } finally {
+        await client.close().catch(() => undefined);
+        await hostServer.close().catch(() => undefined);
+      }
+    });
+
     it('threads optional toolPrefix through all 5 register*Tools helpers while preserving positional compatibility', async () => {
       const server = new McpServer({ name: 'direct-register-test', version: '1.0.0' });
       const httpClient = new OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0 });
