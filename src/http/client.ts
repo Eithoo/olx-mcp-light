@@ -559,7 +559,6 @@ export async function validateResolvedHostIps(
     return;
   }
 
-  const lookupPromise = lookupAll(hostname, { all: true });
   let resolved: Array<{ address: string; family: number }>;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -571,6 +570,9 @@ export async function validateResolvedHostIps(
           code: 'ETIMEDOUT',
         });
       }
+      const lookupPromise = lookupAll(hostname, { all: true });
+      // Prevent late rejection from triggering an unhandledRejection if the timeout wins the race
+      lookupPromise.catch(() => undefined);
       resolved = await Promise.race([
         lookupPromise,
         new Promise<never>((_resolve, reject) => {
@@ -585,7 +587,7 @@ export async function validateResolvedHostIps(
         }),
       ]);
     } else {
-      resolved = await lookupPromise;
+      resolved = await lookupAll(hostname, { all: true });
     }
   } catch (error) {
     if (error instanceof OlxError) {
@@ -643,6 +645,12 @@ class OversizedTransientResponseError extends OlxApiError {
 const DEFAULT_IMAGE_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+interface GotNativeResponse {
+  statusCode?: number;
+  headers?: Record<string, string | string[] | undefined>;
+  on?(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
+}
+
 interface GotCancelableRequest<T> extends Promise<T> {
   cancel(reason?: string): void;
   on(
@@ -650,17 +658,11 @@ interface GotCancelableRequest<T> extends Promise<T> {
     listener: (clientRequest: {
       prependOnceListener?(
         event: 'response',
-        listener: (response: {
-          statusCode?: number;
-          headers?: Record<string, string | string[] | undefined>;
-        }) => void
+        listener: (response: GotNativeResponse) => void
       ): unknown;
       once(
         event: 'response',
-        listener: (response: {
-          statusCode?: number;
-          headers?: Record<string, string | string[] | undefined>;
-        }) => void
+        listener: (response: GotNativeResponse) => void
       ): unknown;
     }) => void
   ): this;
@@ -761,7 +763,7 @@ const defaultGotScrapingRequester: HttpRequester = async (
       ...existingHooks,
       beforeRedirect: [
         ...existingBeforeRedirect,
-        async (updatedOptions: { url?: URL }) => {
+        async (updatedOptions: { url?: URL; timeout?: { request?: number } }) => {
           const target = updatedOptions.url?.toString() ?? '';
           try {
             if (validateRedirectUrl) {
@@ -774,6 +776,26 @@ const defaultGotScrapingRequester: HttpRequester = async (
                 const remainingMs =
                   requestDeadlineAt !== undefined ? requestDeadlineAt - Date.now() : undefined;
                 await validateResolvedHostIps(targetUrl, defaultDnsLookupAll, remainingMs);
+                if (requestDeadlineAt !== undefined) {
+                  const remainingAfterDnsMs = requestDeadlineAt - Date.now();
+                  if (remainingAfterDnsMs <= 0) {
+                    throw Object.assign(
+                      new Error(
+                        `Request timeout exceeded before redirect to "${targetUrl.hostname}"`
+                      ),
+                      { name: 'TimeoutError', code: 'ETIMEDOUT' }
+                    );
+                  }
+                  const currentHopLimit =
+                    typeof updatedOptions.timeout?.request === 'number' &&
+                    Number.isFinite(updatedOptions.timeout.request)
+                      ? updatedOptions.timeout.request
+                      : remainingAfterDnsMs;
+                  updatedOptions.timeout = {
+                    ...updatedOptions.timeout,
+                    request: Math.min(currentHopLimit, remainingAfterDnsMs),
+                  };
+                }
               }
             }
           } catch (error) {
@@ -801,15 +823,46 @@ const defaultGotScrapingRequester: HttpRequester = async (
   let responseHeaders: Record<string, string | string[] | undefined> | undefined;
 
   if (maxBytes !== undefined && typeof request.on === 'function') {
+    const triggerSizeCancel = (bytes: number) => {
+      if (!sizeLimitExceeded && bytes > maxBytes) {
+        sizeLimitExceeded = true;
+        observedBytes = bytes;
+        request.cancel(`Response exceeded maximum allowed size of ${maxBytes} bytes`);
+      }
+    };
+
     request.on('request', (clientReq) => {
       responseStatusCode = undefined;
       responseHeaders = undefined;
-      const onNativeResponse = (res: {
-        statusCode?: number;
-        headers?: Record<string, string | string[] | undefined>;
-      }) => {
+      const onNativeResponse = (res: GotNativeResponse) => {
         responseStatusCode = res.statusCode;
         responseHeaders = res.headers;
+
+        if (res.statusCode !== 204 && res.statusCode !== 304) {
+          const rawLength = res.headers?.['content-length'] ?? res.headers?.['Content-Length'];
+          const lengthVal = Array.isArray(rawLength) ? rawLength[0] : rawLength;
+          if (typeof lengthVal === 'string' && /^\d+$/.test(lengthVal.trim())) {
+            const declaredLength = Number.parseInt(lengthVal.trim(), 10);
+            if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+              triggerSizeCancel(declaredLength);
+              return;
+            }
+          }
+        }
+
+        // Got drains followed 30x redirect bodies without emitting downloadProgress; cap them here
+        if (
+          res.statusCode !== undefined &&
+          res.statusCode >= 300 &&
+          res.statusCode < 400 &&
+          typeof res.on === 'function'
+        ) {
+          let redirectHopBytes = 0;
+          res.on('data', (chunk) => {
+            redirectHopBytes += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+            triggerSizeCancel(redirectHopBytes);
+          });
+        }
       };
       if (typeof clientReq?.prependOnceListener === 'function') {
         clientReq.prependOnceListener('response', onNativeResponse);
@@ -828,12 +881,7 @@ const defaultGotScrapingRequester: HttpRequester = async (
         responseStatusCode !== 204 &&
         responseStatusCode !== 304;
       const declaredTotal = canUseDeclaredTotal ? (progress.total ?? 0) : 0;
-      const currentBytes = Math.max(transferred, declaredTotal);
-      if (!sizeLimitExceeded && currentBytes > maxBytes) {
-        sizeLimitExceeded = true;
-        observedBytes = currentBytes;
-        request.cancel(`Response exceeded maximum allowed size of ${maxBytes} bytes`);
-      }
+      triggerSizeCancel(Math.max(transferred, declaredTotal));
     });
   }
 
@@ -1097,7 +1145,9 @@ export class OlxHttpClient {
             await this.sleep(delayMs);
             continue;
           }
-          throw new OlxApiError(error.message, 413, error.url, undefined, { cause: error });
+          throw new OlxApiError(error.message, error.statusCode, error.url, undefined, {
+            cause: error,
+          });
         }
 
         if (error instanceof OlxError) {

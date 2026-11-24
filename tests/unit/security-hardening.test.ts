@@ -669,7 +669,7 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         validateResolvedHostIps('https://cdn.example.com/photo.jpg', async () => [])
       ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
 
-      // Enforces DNS preflight deadline
+      // Enforces DNS preflight deadline and fails fast before invoking lookupAll when budget <= 0
       await expect(
         validateResolvedHostIps(
           'https://cdn.example.com/photo.jpg',
@@ -677,9 +677,15 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
           20
         )
       ).rejects.toMatchObject({ name: 'TimeoutError', code: 'ETIMEDOUT' });
+
+      const uncalledLookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+      await expect(
+        validateResolvedHostIps('https://cdn.example.com/photo.jpg', uncalledLookup, 0)
+      ).rejects.toMatchObject({ name: 'TimeoutError', code: 'ETIMEDOUT' });
+      expect(uncalledLookup).not.toHaveBeenCalled();
     });
 
-    it('enforces public-IP checks on literal IPs, handles 304/transient retries, and aborts streams mid-flight in defaultGotScrapingRequester', async () => {
+    it('enforces public-IP checks on literal IPs, handles 304/transient/redirect limits, and aborts streams mid-flight in defaultGotScrapingRequester', async () => {
       let abortedBeforeEnd = false;
       let serverCalledEnd = false;
       let trapHitCount = 0;
@@ -703,6 +709,15 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
           res.end();
           return;
         }
+        if (req.url === '/redirect-oversized') {
+          const port = (server.address() as { port: number }).port;
+          res.writeHead(302, {
+            Location: `http://127.0.0.1:${port}/not-modified-large`,
+            'Content-Type': 'text/plain',
+          });
+          res.end(Buffer.alloc(512, 0x52));
+          return;
+        }
         if (req.url === '/not-modified-large') {
           res.writeHead(304, { 'Content-Length': '5000' });
           res.end();
@@ -721,6 +736,15 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end('{"recovered":true}');
+          return;
+        }
+        if (req.url === '/transient-always-503') {
+          res.writeHead(503, {
+            'Content-Type': 'text/plain',
+            'Content-Length': '2048',
+            'Retry-After': '0',
+          });
+          res.end(Buffer.alloc(2048, 0x59));
           return;
         }
         // Stream chunk exceeding maxResponseBytes (256) WITHOUT calling res.end()
@@ -763,13 +787,18 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
           }, 2000);
         });
 
-        let sizeErr: unknown;
-        try {
-          await client.requestText({ url: `${credentialedBaseUrl}/stream-oversized` });
-        } catch (err) {
-          sizeErr = err;
-        }
-        await Promise.race([streamClosedPromise, watchdogPromise]);
+        const attemptOutcome = (async () => {
+          let capturedErr: unknown;
+          try {
+            await client.requestText({ url: `${credentialedBaseUrl}/stream-oversized` });
+          } catch (err) {
+            capturedErr = err;
+          }
+          await streamClosedPromise;
+          return capturedErr;
+        })();
+
+        const sizeErr = await Promise.race([attemptOutcome, watchdogPromise]);
 
         expect(sizeErr).toBeInstanceOf(OlxApiError);
         expect((sizeErr as OlxApiError).statusCode).toBe(413);
@@ -787,6 +816,13 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
           })
         ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
         expect(trapHitCount).toBe(0);
+
+        // Oversized followed 302 redirect body is aborted against maxBytes
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/redirect-oversized`,
+          })
+        ).rejects.toMatchObject({ statusCode: 413 });
 
         // enforcePublicIp rejects literal loopback destinations even without validateRedirectUrl
         await expect(
@@ -811,6 +847,14 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         expect(recoveredRes.statusCode).toBe(200);
         expect(JSON.parse(recoveredRes.body)).toEqual({ recovered: true });
         expect(transientAttempts).toBe(2);
+
+        // Terminal oversized 503 preserves upstream statusCode 503 when retries are exhausted
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/transient-always-503`,
+            maxRetries: 1,
+          })
+        ).rejects.toMatchObject({ statusCode: 503 });
       } finally {
         if (watchdogId !== undefined) {
           clearTimeout(watchdogId);
