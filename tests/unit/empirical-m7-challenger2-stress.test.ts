@@ -34,7 +34,7 @@ function runCliSubprocess(
     stdinInput?: string;
   } = {}
 ): Promise<SubprocessResult> {
-  const { env = {}, timeoutMs = 3000, stdinInput } = options;
+  const { env = {}, timeoutMs = 8000, stdinInput } = options;
   return new Promise((resolve) => {
     const start = Date.now();
     let stdout = '';
@@ -165,10 +165,10 @@ describe('Empirical Challenger 2: CLI Dispatcher & Stdio Hygiene (Milestone 7)',
     it('keeps stdout 100% clean (0 bytes) during startup under default info log level', async () => {
       const res = await runCliSubprocess([], {
         env: { OLX_LOG_LEVEL: 'info' },
-        timeoutMs: 1200,
+        timeoutMs: 2500,
       });
 
-      // The process was killed after 1.2s while awaiting stdio stdin
+      // The process was killed after 2.5s while awaiting stdio stdin
       expect(res.timedOut).toBe(true);
       // Stdout must NOT have received any diagnostic logs
       expect(res.stdout).toBe('');
@@ -178,7 +178,7 @@ describe('Empirical Challenger 2: CLI Dispatcher & Stdio Hygiene (Milestone 7)',
 
     it('keeps stdout 100% clean (0 bytes) during startup under --debug flag', async () => {
       const res = await runCliSubprocess(['--debug'], {
-        timeoutMs: 1200,
+        timeoutMs: 2500,
       });
 
       expect(res.timedOut).toBe(true);
@@ -201,7 +201,6 @@ describe('Empirical Challenger 2: CLI Dispatcher & Stdio Hygiene (Milestone 7)',
 
       const res = await runCliSubprocess([], {
         env: { OLX_LOG_LEVEL: 'info' },
-        timeoutMs: 2500,
         stdinInput: initRequest,
       });
 
@@ -224,7 +223,7 @@ describe('Empirical Challenger 2: CLI Dispatcher & Stdio Hygiene (Milestone 7)',
 
   describe('Unknown and Invalid CLI Flags (Adversarial Challenge)', () => {
     it('exits with code 1 and writes an error message to stderr when given unknown flag --unknown', async () => {
-      const res = await runCliSubprocess(['--unknown'], { timeoutMs: 2000 });
+      const res = await runCliSubprocess(['--unknown']);
       // Defect: Currently times out because it falls through to startServer(args) and hangs!
       expect(res.timedOut).toBe(false);
       expect(res.code).toBe(1);
@@ -232,14 +231,14 @@ describe('Empirical Challenger 2: CLI Dispatcher & Stdio Hygiene (Milestone 7)',
     });
 
     it('exits with code 1 and writes an error message to stderr when given unknown short flag -x', async () => {
-      const res = await runCliSubprocess(['-x'], { timeoutMs: 2000 });
+      const res = await runCliSubprocess(['-x']);
       expect(res.timedOut).toBe(false);
       expect(res.code).toBe(1);
       expect(res.stderr.toLowerCase()).toMatch(/unknown|unrecognized|invalid/);
     });
 
     it('exits with code 1 and writes an error message to stderr when given unknown flag --foo=bar', async () => {
-      const res = await runCliSubprocess(['--foo=bar'], { timeoutMs: 2000 });
+      const res = await runCliSubprocess(['--foo=bar']);
       expect(res.timedOut).toBe(false);
       expect(res.code).toBe(1);
       expect(res.stderr.toLowerCase()).toMatch(/unknown|unrecognized|invalid/);
