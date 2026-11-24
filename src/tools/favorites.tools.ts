@@ -11,17 +11,20 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import type { FavoritesService } from '../features/favorites.js';
-import { executeToolHandler } from './response.js';
+import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
 
 /**
  * Registers the 3 favorites/watchlist management tools on the MCP server instance.
  */
 export function registerFavoritesTools(
   server: McpServer,
-  favoritesService: FavoritesService
+  favoritesService: FavoritesService,
+  options: RegisterToolsOptions = {}
 ): void {
+  const prefix = normalizeToolPrefix(options.toolPrefix);
+
   server.registerTool(
-    'list_favorites',
+    `${prefix}list_favorites`,
     {
       title: 'List Favorites',
       description: "List the authenticated user's observed/favorited OLX listings.",
@@ -60,7 +63,7 @@ export function registerFavoritesTools(
   );
 
   server.registerTool(
-    'add_favorite',
+    `${prefix}add_favorite`,
     {
       title: 'Add Favorite',
       description: "Add an OLX listing to the authenticated user's favorites watchlist.",
@@ -90,7 +93,7 @@ export function registerFavoritesTools(
   );
 
   server.registerTool(
-    'remove_favorite',
+    `${prefix}remove_favorite`,
     {
       title: 'Remove Favorite',
       description: "Remove an OLX listing from the authenticated user's favorites watchlist.",

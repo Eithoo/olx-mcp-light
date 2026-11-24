@@ -230,6 +230,7 @@ export class AdapterRegistry {
         succeededDomains.push(domain);
         totalCount += result.totalCount;
         resultsByDomain[domain] = {
+          platform: 'olx',
           domain,
           countryName: config.countryName,
           currency: config.currency,
@@ -261,6 +262,7 @@ export class AdapterRegistry {
     );
 
     return {
+      platform: 'olx',
       domains: targetDomains,
       succeededDomains,
       failedDomains,

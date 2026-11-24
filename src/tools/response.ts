@@ -8,6 +8,36 @@
 import { OlxError } from '../http/errors.js';
 
 /**
+ * Shared options for MCP tool registration helpers.
+ */
+export interface RegisterToolsOptions {
+  /** Optional prefix prepended to every registered MCP tool name (e.g. `'olx_'`). */
+  toolPrefix?: string;
+}
+
+/**
+ * Validates and normalizes an optional MCP tool name prefix.
+ *
+ * @throws {OlxError} With code `INVALID_PARAMETERS` if `toolPrefix` contains invalid characters.
+ */
+export function normalizeToolPrefix(toolPrefix?: string): string {
+  if (toolPrefix === undefined) {
+    return '';
+  }
+  const trimmed = toolPrefix.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (!/^[a-zA-Z0-9_.-]+$/.test(trimmed)) {
+    throw new OlxError(
+      `Invalid toolPrefix "${toolPrefix}". Only alphanumeric characters, underscores, hyphens, and dots are allowed.`,
+      'INVALID_PARAMETERS'
+    );
+  }
+  return trimmed;
+}
+
+/**
  * Standard MCP tool text content block.
  */
 export interface ToolTextContent {

@@ -6,7 +6,7 @@
  * tools when `OLX_TOOL_MODE=basic`) on an official `@modelcontextprotocol/sdk` `McpServer` instance.
  */
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AdapterRegistry } from './adapters/base.js';
 import { AuthManager } from './auth/manager.js';
 import { AuthStorage } from './auth/storage.js';
@@ -14,10 +14,12 @@ import { resolveToolMode, type OlxToolMode } from './config/tool-mode.js';
 import { FavoritesService } from './features/favorites.js';
 import { MessagingService } from './features/messaging.js';
 import { OlxHttpClient, type OlxHttpClientConfig } from './http/client.js';
+import { OlxError } from './http/errors.js';
 import { registerAuthTools } from './tools/auth.tools.js';
 import { registerFavoritesTools } from './tools/favorites.tools.js';
 import { registerHealthTools } from './tools/health.tools.js';
 import { registerMessagingTools } from './tools/messaging.tools.js';
+import { normalizeToolPrefix } from './tools/response.js';
 import { registerSearchTools } from './tools/search.tools.js';
 import { SERVER_VERSION } from './version.js';
 
@@ -33,6 +35,10 @@ export interface OlxMcpServerOptions {
   authFilePath?: string;
   /** Optional tool surface mode (`'full'` or `'basic'`). Defaults to `process.env.OLX_TOOL_MODE` or `'full'`. */
   toolMode?: OlxToolMode;
+  /** Optional pre-existing `McpServer` instance to register OLX tools onto instead of creating a new server. */
+  server?: McpServer;
+  /** Optional prefix prepended to every registered OLX tool name (e.g. `'olx_'`). */
+  toolPrefix?: string;
 }
 
 /**
@@ -50,10 +56,25 @@ export interface OlxMcpServerContext {
 }
 
 /**
- * Constructs and configures a ready-to-connect `McpServer` instance.
+ * Constructs and configures a ready-to-connect `McpServer` instance, or composes OLX tools
+ * onto an existing `options.server` instance with an optional `toolPrefix`.
+ *
+ * When composing onto a shared host `McpServer`, `toolPrefix` namespaces tool names only:
+ * pass `toolMode: 'basic'` for public search-only mounts or provide distinct `authFilePath`
+ * stores per trust group. Compose onto `options.server` before calling `server.connect()`.
+ * Registration onto an external `options.server` is atomic — if any tool registration fails
+ * (e.g. name collision), all tools added during that call are removed and the HTTP client is
+ * destroyed before rethrowing.
  */
 export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpServerContext {
   const toolMode = resolveToolMode(options.toolMode);
+  const toolPrefix = normalizeToolPrefix(options.toolPrefix);
+  if (options.server?.isConnected()) {
+    throw new OlxError(
+      'Cannot compose OLX tools onto an McpServer that is already connected to a transport. Register OLX tools before calling server.connect().',
+      'INVALID_PARAMETERS'
+    );
+  }
   const httpClient = new OlxHttpClient(options.httpClientConfig);
   const authStorage = new AuthStorage(options.authFilePath);
   const authManager = new AuthManager(httpClient, authStorage);
@@ -61,19 +82,46 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
   const favoritesService = new FavoritesService(httpClient, authManager, adapterRegistry);
   const messagingService = new MessagingService(httpClient, authManager, adapterRegistry);
 
-  const server = new McpServer({
-    name: 'olx-mcp-light',
-    version: SERVER_VERSION,
-  });
+  const server =
+    options.server ??
+    new McpServer({
+      name: 'olx-mcp-light',
+      version: SERVER_VERSION,
+    });
 
-  if (toolMode === 'basic') {
-    registerSearchTools(server, adapterRegistry, { mode: 'basic' });
-  } else {
-    registerAuthTools(server, authManager);
-    registerSearchTools(server, adapterRegistry, { mode: 'full' });
-    registerFavoritesTools(server, favoritesService);
-    registerMessagingTools(server, messagingService);
-    registerHealthTools(server, { httpClient, authStorage, toolMode });
+  const registeredHandles: RegisteredTool[] = [];
+  const registrationTarget = options.server
+    ? new Proxy(server, {
+        get(target, prop, receiver) {
+          if (prop === 'registerTool') {
+            return ((...args: unknown[]) => {
+              const handle = (target.registerTool as (...a: unknown[]) => RegisteredTool)(...args);
+              registeredHandles.push(handle);
+              return handle;
+            }) as McpServer['registerTool'];
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      })
+    : server;
+
+  try {
+    if (toolMode === 'basic') {
+      registerSearchTools(registrationTarget, adapterRegistry, { mode: 'basic', toolPrefix });
+    } else {
+      registerAuthTools(registrationTarget, authManager, { toolPrefix });
+      registerSearchTools(registrationTarget, adapterRegistry, { mode: 'full', toolPrefix });
+      registerFavoritesTools(registrationTarget, favoritesService, { toolPrefix });
+      registerMessagingTools(registrationTarget, messagingService, { toolPrefix });
+      registerHealthTools(registrationTarget, { httpClient, authStorage, toolMode }, { toolPrefix });
+    }
+  } catch (error) {
+    for (let i = registeredHandles.length - 1; i >= 0; i--) {
+      registeredHandles[i]!.remove();
+    }
+    httpClient.destroy();
+    throw error;
   }
 
   return {

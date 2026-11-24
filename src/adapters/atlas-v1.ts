@@ -48,6 +48,7 @@ import {
 import {
   extractDomainFromUrl,
   matchesTitleTokens,
+  normalizeItemCondition,
   normalizeSlug,
   parseListingIdOrUrl,
   resolvePhotoUrl,
@@ -497,8 +498,13 @@ export function extractPrerenderedOfferDetails(
 
   const stateParam = parameters.find((param) => param.key === 'state');
   const condition =
-    (stateParam?.value ? stateParam.value : undefined) ??
-    (typeof ad.itemCondition === 'string' && ad.itemCondition ? ad.itemCondition : undefined);
+    normalizeItemCondition(
+      stateParam?.normalizedValue !== undefined ? String(stateParam.normalizedValue) : undefined,
+      stateParam?.value
+    ) ??
+    (typeof ad.itemCondition === 'string'
+      ? normalizeItemCondition(ad.itemCondition, ad.itemCondition)
+      : undefined);
 
   const isPromoted = Boolean(
     ad.isPromoted ||
@@ -544,6 +550,7 @@ export function extractPrerenderedOfferDetails(
     : undefined;
 
   return {
+    platform: 'olx',
     id: String(ad.id),
     title: typeof ad.title === 'string' ? ad.title : '',
     url: typeof ad.url === 'string' && ad.url ? ad.url : fallbackUrl,
@@ -782,6 +789,7 @@ export class AtlasV1Adapter implements OlxAdapter {
       listings.length;
 
     return {
+      platform: 'olx',
       domain,
       query: params.query,
       totalCount,
@@ -1230,6 +1238,7 @@ export class AtlasV1Adapter implements OlxAdapter {
       listings.length;
 
     return {
+      platform: 'olx',
       domain,
       totalCount,
       returnedCount: listings.length,
@@ -1476,9 +1485,12 @@ export class AtlasV1Adapter implements OlxAdapter {
       .filter((url): url is string => Boolean(url));
 
     const stateParam = params.find((param) => param.key === 'state');
-    const condition =
-      stateParam?.value?.label ??
-      (typeof stateParam?.value?.value === 'string' ? stateParam.value.value : undefined);
+    const rawStateValue =
+      typeof stateParam?.value?.value === 'string' ? stateParam.value.value : undefined;
+    const condition = normalizeItemCondition(
+      stateParam?.value?.key ?? rawStateValue,
+      stateParam?.value?.label ?? rawStateValue
+    );
 
     const isPromoted = Boolean(
       offer.promotion?.highlighted ||
@@ -1488,6 +1500,7 @@ export class AtlasV1Adapter implements OlxAdapter {
     );
 
     return {
+      platform: 'olx',
       id: String(offer.id),
       title: offer.title,
       url: offer.url,

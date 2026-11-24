@@ -350,6 +350,7 @@ describe('Milestones 3 & 4: Keyword Filtering & Currency Normalization', () => {
   describe('applyCurrencyNormalizationToListings helper', () => {
     function makeListing(id: string, amount: number | null, currency = 'PLN'): NormalizedListingSummary {
       return {
+        platform: 'olx',
         id,
         title: `Item ${id}`,
         url: `https://www.olx.pl/item-${id}`,
@@ -456,6 +457,7 @@ describe('Milestones 3 & 4: Keyword Filtering & Currency Normalization', () => {
   describe('toBasicSearchResult projection helper', () => {
     it('projects normalized currency conversion fields into BasicListingSummary', () => {
       const result: NormalizedSearchResult = {
+        platform: 'olx',
         domain: 'olx.pl',
         query: 'thinkpad',
         totalCount: 1,
@@ -464,6 +466,7 @@ describe('Milestones 3 & 4: Keyword Filtering & Currency Normalization', () => {
         limit: 10,
         listings: [
           {
+            platform: 'olx',
             id: '101',
             title: 'ThinkPad T480',
             url: 'https://www.olx.pl/item-101',

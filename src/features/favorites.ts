@@ -101,6 +101,7 @@ export class FavoritesService {
         : favorites.length;
 
     return {
+      platform: 'olx',
       domain,
       totalCount,
       favorites,

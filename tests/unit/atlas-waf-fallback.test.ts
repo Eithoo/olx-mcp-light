@@ -207,7 +207,8 @@ describe('AtlasV1Adapter 403 WAF Fallback & __PRERENDERED_STATE__ Extraction', (
         'https://ireland.apollo.olxcdn.com/v1/files/img2-1200x900.jpg',
       ]);
       expect(details.parameters).toHaveLength(2);
-      expect(details.condition).toBe('Używane');
+      expect(details.parameters.find((p) => p.key === 'state')?.value).toBe('Używane');
+      expect(details.condition).toBe('used');
 
       expect(mockRequester).toHaveBeenCalledTimes(2);
       expect(mockRequester.mock.calls[0]![0].url).toBe(
@@ -423,7 +424,7 @@ describe('AtlasV1Adapter 403 WAF Fallback & __PRERENDERED_STATE__ Extraction', (
           normalizedValue: 'used',
         },
       ]);
-      expect(details!.condition).toBe('Używane');
+      expect(details!.condition).toBe('used');
       expect(details!.isPromoted).toBe(false);
       expect(details!.isSponsoredSlot).toBe(false);
       expect(details!.isBusiness).toBe(false);

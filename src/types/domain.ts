@@ -9,16 +9,30 @@
 import type { OlxDomain } from '../config/domains.js';
 
 /**
+ * Canonical platform identifier for OLX marketplaces in multi-platform compositions.
+ */
+export type OlxPlatform = 'olx';
+
+/**
  * Supported listing sort orders across OLX marketplaces.
  */
 export const SORT_OPTIONS = ['newest', 'relevance', 'price_asc', 'price_desc'] as const;
 export type SortOption = (typeof SORT_OPTIONS)[number];
 
 /**
- * Standardized physical item condition values.
+ * Standardized physical item condition filter values accepted by OLX search endpoints.
  */
 export const ITEM_CONDITIONS = ['new', 'used', 'damaged'] as const;
-export type ItemCondition = (typeof ITEM_CONDITIONS)[number];
+
+/**
+ * Search filter condition values accepted by OLX search endpoints.
+ */
+export type SearchCondition = (typeof ITEM_CONDITIONS)[number];
+
+/**
+ * Normalized physical item condition values returned across marketplace listings.
+ */
+export type ItemCondition = SearchCondition | 'refurbished';
 
 /**
  * Seller account classification filters.
@@ -29,11 +43,11 @@ export type SellerType = (typeof SELLER_TYPES)[number];
 /**
  * Input parameters for `searchListings` across all marketplace adapters.
  */
-export interface SearchListingsParams {
+export interface SearchListingsParams<TDomain extends string = OlxDomain> {
   /** Free-text search keywords (e.g. `"thinkpad t480"`, `"hdd 4tb"`). */
   query?: string;
-  /** Target OLX marketplace domain (defaults to `'olx.pl'`). */
-  domain?: OlxDomain;
+  /** Target marketplace domain (defaults to `'olx.pl'`). */
+  domain?: TDomain;
   /** Minimum price filter (in the marketplace's local currency, or in `currency` when specified). */
   minPrice?: number;
   /** Maximum price filter (in the marketplace's local currency, or in `currency` when specified). */
@@ -66,7 +80,7 @@ export interface SearchListingsParams {
   /** When `true`, restricts results to offers with integrated OLX Delivery / courier shipping. */
   deliveryOnly?: boolean;
   /** Item condition filter (`'new'`, `'used'`, or `'damaged'`). */
-  condition?: ItemCondition;
+  condition?: SearchCondition;
   /** Seller type filter (`'private'` or `'business'`). */
   sellerType?: SellerType;
   /** When `true`, strips paid/promoted/sponsored slots so only organic listings are returned. */
@@ -78,7 +92,8 @@ export interface SearchListingsParams {
 /**
  * Input parameters for searching across multiple OLX countries/regions in a single request.
  */
-export interface MultiRegionSearchParams extends Omit<SearchListingsParams, 'domain'> {
+export interface MultiRegionSearchParams<TDomain extends string = OlxDomain>
+  extends Omit<SearchListingsParams<TDomain>, 'domain'> {
   /**
    * Target marketplaces to search:
    * - `'all'` or `'*'` (all 9 supported countries)
@@ -90,7 +105,7 @@ export interface MultiRegionSearchParams extends Omit<SearchListingsParams, 'dom
    */
   domains?: string | readonly string[];
   /** Fallback default domain used to infer default price currency if `currency` is omitted. */
-  defaultDomain?: OlxDomain;
+  defaultDomain?: TDomain;
 }
 
 /**
@@ -188,6 +203,9 @@ export interface NormalizedSeller {
   memberSince?: string;
   lastSeen?: string;
   avatarUrl?: string;
+  rating?: number;
+  reviewCount?: number;
+  profileUrl?: string;
 }
 
 /**
@@ -203,11 +221,12 @@ export interface NormalizedParameter {
 /**
  * Compact normalized listing summary returned in search results, seller listings, and favorites.
  */
-export interface NormalizedListingSummary {
+export interface NormalizedListingSummary<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
   id: string;
   title: string;
   url: string;
-  domain: OlxDomain;
+  domain: TDomain;
   price: NormalizedPrice;
   location: NormalizedLocation;
   createdAt: string;
@@ -218,7 +237,7 @@ export interface NormalizedListingSummary {
   isSponsoredSlot?: boolean;
   isBusiness: boolean;
   deliveryAvailable: boolean;
-  condition?: string;
+  condition?: ItemCondition;
   seller?: NormalizedSeller;
 }
 
@@ -230,13 +249,16 @@ export interface NormalizedContactOptions {
   phone: boolean;
   negotiation: boolean;
   courier: boolean;
+  buyNow?: boolean;
+  buyerProtection?: boolean;
 }
 
 /**
  * Full listing details returned by `getListingDetails` (and `searchListings` when `includeDetails: true`),
  * extending `NormalizedListingSummary` with plain-text description, full photo gallery, technical parameters, and contact flags.
  */
-export interface NormalizedListingDetails extends NormalizedListingSummary {
+export interface NormalizedListingDetails<TDomain extends string = OlxDomain>
+  extends NormalizedListingSummary<TDomain> {
   description: string;
   photos: string[];
   parameters: NormalizedParameter[];
@@ -249,8 +271,9 @@ export interface NormalizedListingDetails extends NormalizedListingSummary {
 /**
  * Paginated search result envelope returned by `searchListings` and `getSellerListings`.
  */
-export interface NormalizedSearchResult {
-  domain: OlxDomain;
+export interface NormalizedSearchResult<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
+  domain: TDomain;
   query?: string;
   totalCount: number;
   returnedCount: number;
@@ -261,13 +284,15 @@ export interface NormalizedSearchResult {
   resolvedRegionId?: number | string;
   /** Details of any cross-currency price filter conversion applied to this search. */
   priceFilter?: ConvertedPriceFilter;
-  listings: Array<NormalizedListingSummary | NormalizedListingDetails>;
+  listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }
 
 /**
  * Ultra-compact listing summary returned by `search_listings_basic` to minimize LLM context token usage.
  */
-export interface BasicListingSummary {
+export interface BasicListingSummary<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
+  domain: TDomain;
   id: string;
   title: string;
   price: string;
@@ -284,32 +309,34 @@ export interface BasicListingSummary {
 /**
  * Token-efficient search result envelope returned by `search_listings_basic`.
  */
-export interface BasicSearchResult {
-  domain: OlxDomain;
+export interface BasicSearchResult<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
+  domain: TDomain;
   query?: string;
   totalCount: number;
   returnedCount: number;
-  listings: BasicListingSummary[];
+  listings: BasicListingSummary<TDomain>[];
 }
 
 /**
  * Per-country search result summary within a `NormalizedMultiSearchResult`.
  */
-export interface DomainSearchSummary {
-  domain: OlxDomain;
+export interface DomainSearchSummary<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
+  domain: TDomain;
   countryName: string;
   currency: string;
   totalCount: number;
   returnedCount: number;
   priceFilter?: ConvertedPriceFilter;
-  listings: Array<NormalizedListingSummary | NormalizedListingDetails>;
+  listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }
 
 /**
  * Diagnostic error record for a marketplace that failed during a multi-region search.
  */
-export interface DomainSearchError {
-  domain: OlxDomain;
+export interface DomainSearchError<TDomain extends string = OlxDomain> {
+  domain: TDomain;
   countryName: string;
   code: string;
   message: string;
@@ -318,37 +345,39 @@ export interface DomainSearchError {
 /**
  * Aggregated multi-country search result envelope returned when searching across multiple OLX regions.
  */
-export interface NormalizedMultiSearchResult {
-  domains: OlxDomain[];
-  succeededDomains: OlxDomain[];
-  failedDomains: DomainSearchError[];
-  errorsByDomain: Partial<Record<OlxDomain, DomainSearchError>>;
+export interface NormalizedMultiSearchResult<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
+  domains: TDomain[];
+  succeededDomains: TDomain[];
+  failedDomains: DomainSearchError<TDomain>[];
+  errorsByDomain: Partial<Record<TDomain, DomainSearchError<TDomain>>>;
   query?: string;
   requestedCurrency?: string;
   requestedMinPrice?: number;
   requestedMaxPrice?: number;
   totalCount: number;
   returnedCount: number;
-  resultsByDomain: Partial<Record<OlxDomain, DomainSearchSummary>>;
-  listings: Array<NormalizedListingSummary | NormalizedListingDetails>;
+  resultsByDomain: Partial<Record<TDomain, DomainSearchSummary<TDomain>>>;
+  listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }
 
 /**
  * Single observed/favorited listing entry from the user's watchlist.
  */
-export interface NormalizedFavoriteItem {
+export interface NormalizedFavoriteItem<TDomain extends string = OlxDomain> {
   adId: string;
   observedAt?: string;
-  listing?: NormalizedListingSummary;
+  listing?: NormalizedListingSummary<TDomain>;
 }
 
 /**
  * Envelope returned by `listFavorites`.
  */
-export interface NormalizedFavoritesResult {
-  domain: OlxDomain;
+export interface NormalizedFavoritesResult<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
+  domain: TDomain;
   totalCount: number;
-  favorites: NormalizedFavoriteItem[];
+  favorites: NormalizedFavoriteItem<TDomain>[];
 }
 
 /**
@@ -397,8 +426,9 @@ export interface NormalizedMessage {
 /**
  * Chronological message list for a conversation thread returned by `readThread`.
  */
-export interface NormalizedThreadMessagesResult {
-  domain: OlxDomain;
+export interface NormalizedThreadMessagesResult<TDomain extends string = OlxDomain> {
+  platform: OlxPlatform;
+  domain: TDomain;
   threadId: string;
   messages: NormalizedMessage[];
 }

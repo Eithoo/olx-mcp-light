@@ -34,7 +34,12 @@ import {
   filterListingKeywords,
   sortListingItems,
 } from '../utils/formatters.js';
-import { executeToolHandler, withExtraContent } from './response.js';
+import {
+  executeToolHandler,
+  normalizeToolPrefix,
+  type RegisterToolsOptions,
+  withExtraContent,
+} from './response.js';
 
 /**
  * Default pacing delay in milliseconds between consecutive sub-requests during multi-query batching.
@@ -116,7 +121,7 @@ export function deduplicateListings<T extends { id: string | number; domain?: st
 /**
  * Options for configuring which search tools are registered on the MCP server.
  */
-export interface RegisterSearchToolsOptions {
+export interface RegisterSearchToolsOptions extends RegisterToolsOptions {
   /**
    * When `'basic'`, registers only `search_listings_basic` and `get_listing_details`
    * to keep the system prompt tool schema overhead at ~600 tokens.
@@ -129,13 +134,18 @@ export interface RegisterSearchToolsOptions {
  * Projects a full `NormalizedSearchResult` into a token-efficient `BasicSearchResult`
  * (~80% fewer output tokens per listing), preserving any normalized currency conversion fields.
  */
-export function toBasicSearchResult(result: NormalizedSearchResult): BasicSearchResult {
+export function toBasicSearchResult<TDomain extends string = OlxDomain>(
+  result: NormalizedSearchResult<TDomain>
+): BasicSearchResult<TDomain> {
   return {
+    platform: 'olx',
     domain: result.domain,
     ...(result.query !== undefined ? { query: result.query } : {}),
     totalCount: result.totalCount,
     returnedCount: result.returnedCount,
     listings: result.listings.map((item) => ({
+      platform: 'olx',
+      domain: item.domain ?? result.domain,
       id: item.id,
       title: item.title,
       price: item.price.display,
@@ -211,9 +221,10 @@ export function registerSearchTools(
   options: RegisterSearchToolsOptions = {}
 ): void {
   const mode = options.mode ?? 'full';
+  const prefix = normalizeToolPrefix(options.toolPrefix);
 
   server.registerTool(
-    'search_listings_basic',
+    `${prefix}search_listings_basic`,
     {
       title: 'Search Listings (Basic)',
       description:
@@ -386,6 +397,7 @@ export function registerSearchTools(
           limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
 
         const consolidatedResult: NormalizedSearchResult = {
+          platform: 'olx',
           domain: resolvedDomain,
           query: searchQueries.join(', '),
           totalCount: Math.max(
@@ -408,7 +420,7 @@ export function registerSearchTools(
 
   if (mode === 'full') {
     server.registerTool(
-      'search_listings',
+      `${prefix}search_listings`,
       {
         title: 'Search Listings (Advanced)',
         description:
@@ -734,6 +746,7 @@ export function registerSearchTools(
             )?.resultsByDomain?.[d]?.priceFilter;
 
             resultsByDomain[d] = {
+              platform: 'olx',
               domain: d,
               countryName: config.countryName,
               currency: config.currency,
@@ -754,6 +767,7 @@ export function registerSearchTools(
             });
 
           const consolidatedResult: NormalizedMultiSearchResult = {
+            platform: 'olx',
             domains: subResults[0]?.domains ?? [],
             succeededDomains: allSucceededDomains,
             failedDomains: dedupedFailedDomains,
@@ -874,6 +888,7 @@ export function registerSearchTools(
           limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
 
         const consolidatedResult: NormalizedSearchResult = {
+          platform: 'olx',
           domain: resolvedDomain,
           query: searchQueries.join(', '),
           totalCount: Math.max(
@@ -907,7 +922,7 @@ export function registerSearchTools(
   }
 
   server.registerTool(
-    'get_listing_details',
+    `${prefix}get_listing_details`,
     {
       title: 'Get Listing Details',
       description:
@@ -966,7 +981,7 @@ export function registerSearchTools(
 
   if (mode === 'full') {
     server.registerTool(
-      'get_seller_listings',
+      `${prefix}get_seller_listings`,
       {
         title: 'Get Seller Listings',
         description: 'Retrieve all active listings published by a specific seller on OLX.',

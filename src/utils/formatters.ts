@@ -5,7 +5,7 @@
 
 import { SUPPORTED_DOMAINS, type OlxDomain } from '../config/domains.js';
 import { OlxError } from '../http/errors.js';
-import type { SortOption } from '../types/domain.js';
+import type { ItemCondition, SortOption } from '../types/domain.js';
 import { safeConvertPrice } from './currency.js';
 
 /**
@@ -643,4 +643,227 @@ export function sortListingItems<T>(
 
   return items;
 }
+
+/**
+ * Lookup table mapping OLX canonical condition keys and localized condition labels
+ * across all 9 OLX marketplace languages (and Baltic/regional variants) to `ItemCondition`.
+ */
+const ITEM_CONDITION_MAP: Readonly<Record<string, ItemCondition>> = Object.freeze({
+  // Canonical keys & English variants
+  new: 'new',
+  brand_new: 'new',
+  'brand new': 'new',
+  new_with_tags: 'new',
+  new_without_tags: 'new',
+  unused: 'new',
+  used: 'used',
+  second_hand: 'used',
+  'second-hand': 'used',
+  'second hand': 'used',
+  'pre-owned': 'used',
+  pre_owned: 'used',
+  preowned: 'used',
+  like_new: 'used',
+  'like new': 'used',
+  damaged: 'damaged',
+  broken: 'damaged',
+  for_parts: 'damaged',
+  'for parts': 'damaged',
+  defective: 'damaged',
+  faulty: 'damaged',
+  refurbished: 'refurbished',
+  renewed: 'refurbished',
+  reconditioned: 'refurbished',
+  remanufactured: 'refurbished',
+
+  // Polish (olx.pl)
+  nowe: 'new',
+  nowy: 'new',
+  nowa: 'new',
+  używane: 'used',
+  uzywane: 'used',
+  używany: 'used',
+  uzywany: 'used',
+  używana: 'used',
+  uzywana: 'used',
+  uszkodzone: 'damaged',
+  uszkodzony: 'damaged',
+  uszkodzona: 'damaged',
+  'na części': 'damaged',
+  'na czesci': 'damaged',
+  odnowione: 'refurbished',
+  odnowiony: 'refurbished',
+  odnowiona: 'refurbished',
+  regenerowane: 'refurbished',
+
+  // Portuguese (olx.pt)
+  novo: 'new',
+  nova: 'new',
+  novos: 'new',
+  novas: 'new',
+  usado: 'used',
+  usada: 'used',
+  usados: 'used',
+  usadas: 'used',
+  danificado: 'damaged',
+  danificada: 'damaged',
+  avariado: 'damaged',
+  avariada: 'damaged',
+  'para peças': 'damaged',
+  'para pecas': 'damaged',
+  recondicionado: 'refurbished',
+  recondicionada: 'refurbished',
+  remodelado: 'refurbished',
+  restaurado: 'refurbished',
+
+  // Romanian (olx.ro)
+  nou: 'new',
+  noua: 'new',
+  noi: 'new',
+  utilizat: 'used',
+  utilizata: 'used',
+  folosit: 'used',
+  folosita: 'used',
+  deteriorat: 'damaged',
+  deteriorata: 'damaged',
+  defect: 'damaged',
+  defecta: 'damaged',
+  avariat: 'damaged',
+  'pentru piese': 'damaged',
+  reconditionat: 'refurbished',
+  reconditionata: 'refurbished',
+  resigilat: 'refurbished',
+
+  // Bulgarian (olx.bg)
+  ново: 'new',
+  нов: 'new',
+  нова: 'new',
+  нови: 'new',
+  използвано: 'used',
+  използван: 'used',
+  използвана: 'used',
+  употребявано: 'used',
+  употребяван: 'used',
+  употребявана: 'used',
+  повредено: 'damaged',
+  повреден: 'damaged',
+  повредена: 'damaged',
+  'за части': 'damaged',
+  ремонт: 'refurbished',
+  ремонтирано: 'refurbished',
+  реставрирано: 'refurbished',
+  обновено: 'refurbished',
+
+  // Ukrainian (olx.ua)
+  нове: 'new',
+  новий: 'new',
+  нові: 'new',
+  вживане: 'used',
+  вживаний: 'used',
+  вживана: 'used',
+  вживані: 'used',
+  'б/в': 'used',
+  'б/у': 'used',
+  'б.у.': 'used',
+  бу: 'used',
+  пошкоджене: 'damaged',
+  пошкоджений: 'damaged',
+  пошкоджена: 'damaged',
+  несправне: 'damaged',
+  'на запчастини': 'damaged',
+  відновлене: 'refurbished',
+  відновлений: 'refurbished',
+  відновлена: 'refurbished',
+
+  // Russian (olx.ua / olx.kz / olx.uz)
+  новое: 'new',
+  новый: 'new',
+  новая: 'new',
+  новые: 'new',
+  подержанное: 'used',
+  использованное: 'used',
+  поврежденное: 'damaged',
+  повреждённое: 'damaged',
+  сломанное: 'damaged',
+  неисправное: 'damaged',
+  'на запчасти': 'damaged',
+  восстановленное: 'refurbished',
+  восстановленный: 'refurbished',
+  отремонтированное: 'refurbished',
+
+  // Kazakh (olx.kz)
+  жаңа: 'new',
+  жана: 'new',
+  қолданылған: 'used',
+  колданылган: 'used',
+  зақымдалған: 'damaged',
+  бұзылған: 'damaged',
+  жөнделген: 'refurbished',
+
+  // Uzbek (olx.uz)
+  yangi: 'new',
+  ishlatilgan: 'used',
+  foydalanilgan: 'used',
+  shikastlangan: 'damaged',
+  buzilgan: 'damaged',
+  tiklangan: 'refurbished',
+  tamirlangan: 'refurbished',
+  "ta'mirlangan": 'refurbished',
+
+  // Indonesian (olx.co.id)
+  baru: 'new',
+  bekas: 'used',
+  seken: 'used',
+  rusak: 'damaged',
+  rekondisi: 'refurbished',
+
+  // Latvian, Lithuanian, Estonian
+  jauns: 'new',
+  jaunam: 'new',
+  lietots: 'used',
+  bojāts: 'damaged',
+  bojats: 'damaged',
+  atjaunots: 'refurbished',
+  naujas: 'new',
+  naudotas: 'used',
+  sugadintas: 'damaged',
+  atnaujintas: 'refurbished',
+  uus: 'new',
+  kasutatud: 'used',
+  katki: 'damaged',
+  taastatud: 'refurbished',
+});
+
+function lookupItemCondition(raw?: string): ItemCondition | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!normalized) {
+    return undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(ITEM_CONDITION_MAP, normalized)) {
+    return ITEM_CONDITION_MAP[normalized];
+  }
+  const folded = normalized
+    .replace(/ł/g, 'l')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (Object.prototype.hasOwnProperty.call(ITEM_CONDITION_MAP, folded)) {
+    return ITEM_CONDITION_MAP[folded];
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes a raw OLX item condition key or localized label into a canonical `ItemCondition`
+ * (`'new' | 'used' | 'damaged' | 'refurbished'`), returning `undefined` when absent or unrecognized.
+ */
+export function normalizeItemCondition(
+  rawKey?: string,
+  rawLabel?: string
+): ItemCondition | undefined {
+  return lookupItemCondition(rawKey) ?? lookupItemCondition(rawLabel);
+}
+
 

@@ -32,6 +32,7 @@ import {
 import {
   extractDomainFromUrl,
   matchesTitleTokens,
+  normalizeItemCondition,
   parseListingIdOrUrl,
   stripHtml,
 } from '../utils/formatters.js';
@@ -215,6 +216,7 @@ export class PanameraAdapter implements OlxAdapter {
     const totalCount = response.metadata?.total_ads ?? listings.length;
 
     return {
+      platform: 'olx',
       domain,
       query: params.query,
       totalCount,
@@ -282,6 +284,7 @@ export class PanameraAdapter implements OlxAdapter {
     const listings = items.map((item) => this.normalizeItemSummary(item, domain));
 
     return {
+      platform: 'olx',
       domain,
       totalCount: response.metadata?.total_ads ?? listings.length,
       returnedCount: listings.length,
@@ -335,7 +338,19 @@ export class PanameraAdapter implements OlxAdapter {
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-|-$/g, '') || 'item';
 
+    const conditionParam = (item.parameters ?? []).find((param) => {
+      const key = param.key?.trim().toLowerCase();
+      return key === 'condition' || key === 'state' || key === 'kondisi' || key === 'item_condition';
+    });
+    const condition = conditionParam
+      ? normalizeItemCondition(
+          conditionParam.value,
+          conditionParam.formatted_value ?? conditionParam.value_name ?? conditionParam.value
+        )
+      : undefined;
+
     return {
+      platform: 'olx',
       id: String(item.id),
       title: item.title,
       url: `${config.baseUrl}/item/${slug}-iid-${item.id}`,
@@ -355,6 +370,7 @@ export class PanameraAdapter implements OlxAdapter {
       isPromoted: Boolean(item.package_id),
       isBusiness: item.user_type === 'business' || item.user_type === 'dealer',
       deliveryAvailable: false,
+      ...(condition !== undefined ? { condition } : {}),
       seller: item.user_id
         ? {
             id: String(item.user_id),

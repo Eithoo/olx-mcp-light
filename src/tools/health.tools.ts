@@ -25,7 +25,7 @@ import { resolveToolMode, type OlxToolMode } from '../config/tool-mode.js';
 import { OlxHttpClient } from '../http/client.js';
 import { maskProxyUrl } from '../utils/formatters.js';
 import { SERVER_VERSION } from '../version.js';
-import { executeToolHandler } from './response.js';
+import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
 
 export { maskProxyUrl, SERVER_VERSION };
 
@@ -291,9 +291,15 @@ export async function performHealthCheck(
 /**
  * Registers the `check_health` MCP tool on the provided server instance.
  */
-export function registerHealthTools(server: McpServer, context: HealthToolsContext): void {
+export function registerHealthTools(
+  server: McpServer,
+  context: HealthToolsContext,
+  options: RegisterToolsOptions = {}
+): void {
+  const prefix = normalizeToolPrefix(options.toolPrefix);
+
   server.registerTool(
-    'check_health',
+    `${prefix}check_health`,
     {
       title: 'Check Health',
       description:
