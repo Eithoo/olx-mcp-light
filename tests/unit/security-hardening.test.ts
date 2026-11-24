@@ -393,12 +393,19 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
       expect(isDirectExecution()).toBe(false);
 
       // Basename matching: accepts exact olx-mcp-light shims (including .ps1) and rejects prefix-suffixed fakes
-      for (const validShim of [
+      const validShims = [
         '/usr/local/bin/olx-mcp-light',
         '/usr/local/lib/node_modules/olx-mcp-light/dist/olx-mcp-light.js',
-        'C:\\Users\\test\\AppData\\Roaming\\npm\\olx-mcp-light.cmd',
-        'C:\\Users\\test\\AppData\\Roaming\\npm\\OLX-MCP-LIGHT.PS1',
-      ]) {
+        path.join(os.tmpdir(), 'olx-mcp-light.cmd'),
+        path.join(os.tmpdir(), 'OLX-MCP-LIGHT.PS1'),
+      ];
+      if (process.platform === 'win32') {
+        validShims.push(
+          'C:\\Users\\test\\AppData\\Roaming\\npm\\olx-mcp-light.cmd',
+          'C:\\Users\\test\\AppData\\Roaming\\npm\\OLX-MCP-LIGHT.PS1'
+        );
+      }
+      for (const validShim of validShims) {
         process.argv[1] = validShim;
         expect(isDirectExecution()).toBe(true);
       }
