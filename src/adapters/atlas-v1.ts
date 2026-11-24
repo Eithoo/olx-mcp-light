@@ -40,7 +40,11 @@ import type {
   SearchListingsParams,
   SortOption,
 } from '../types/domain.js';
-import { convertPriceFilter, safeConvertPrice } from '../utils/currency.js';
+import {
+  convertPriceFilter,
+  filterListingsByConvertedPrice,
+  safeConvertPrice,
+} from '../utils/currency.js';
 import {
   extractDomainFromUrl,
   matchesTitleTokens,
@@ -52,7 +56,11 @@ import {
 } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
 import { LruCache } from '../utils/lru-cache.js';
-import type { OlxAdapter, SellerListingsParams } from './base.js';
+import {
+  normalizeSellerUserId,
+  type OlxAdapter,
+  type SellerListingsParams,
+} from './base.js';
 
 /**
  * Cooldown duration (5 minutes) for bypassing the WAF-blocked direct `/api/v1/offers/{id}`
@@ -640,7 +648,12 @@ export class AtlasV1Adapter implements OlxAdapter {
       resolvedCategoryId = await this.resolveCategory(params.categoryId, domain);
     }
 
-    const needsClientFiltering = Boolean(params.excludePromoted || params.titleOnly);
+    const needsPricePostFilter = Boolean(
+      priceFilter?.isConverted && (params.minPrice !== undefined || params.maxPrice !== undefined)
+    );
+    const needsClientFiltering = Boolean(
+      params.excludePromoted || params.titleOnly || needsPricePostFilter
+    );
     const fetchLimit = needsClientFiltering ? 50 : limit;
 
     const searchParams: Record<string, string | number | boolean | undefined> = {
@@ -692,6 +705,16 @@ export class AtlasV1Adapter implements OlxAdapter {
     if (params.titleOnly && params.query?.trim()) {
       const query = params.query.trim();
       pairedEntries = pairedEntries.filter(({ summary }) => matchesTitleTokens(summary.title, query));
+    }
+
+    if (needsPricePostFilter) {
+      const allowedSummaries = new Set(
+        filterListingsByConvertedPrice(
+          pairedEntries.map((entry) => entry.summary),
+          priceFilter
+        )
+      );
+      pairedEntries = pairedEntries.filter(({ summary }) => allowedSummaries.has(summary));
     }
 
     if (needsClientFiltering && pairedEntries.length > limit) {
@@ -1168,6 +1191,7 @@ export class AtlasV1Adapter implements OlxAdapter {
    */
   public async getSellerListings(params: SellerListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
+    const normalizedUserId = normalizeSellerUserId(params.userId, domain);
     const config = getDomainConfig(domain);
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
@@ -1177,7 +1201,7 @@ export class AtlasV1Adapter implements OlxAdapter {
       method: 'GET',
       domain,
       searchParams: {
-        user_id: String(params.userId).trim(),
+        user_id: normalizedUserId,
         limit,
         offset,
         sort_by: 'created_at:desc',

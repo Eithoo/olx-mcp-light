@@ -295,6 +295,56 @@ describe('Milestones 3 & 4: Keyword Filtering & Currency Normalization', () => {
 
       expect(res.map((i) => i.id)).toEqual(['1']);
     });
+
+    it('uses Unicode word-boundary matching to avoid false-positive substring hits while matching valid terms and symbols', () => {
+      const boxItems = [
+        { id: '1', title: 'Xbox Series X 1TB' },
+        { id: '2', title: 'Xbox One (box)' },
+        { id: '3', title: 'Kamera Sony 4K', description: 'Bez karty' },
+        { id: '4', title: 'Pamięć 8GB RAM DDR4' },
+        { id: '5', title: 'iPhone 13 nieuszkodzony' },
+        { id: '6', title: 'iPhone 13 uszkodzony' },
+        { id: '7', title: 'ThinkPad na   części' },
+        { id: '8', title: 'Książka Programowanie C++' },
+        { id: '9', title: 'Kurs ABC++ podstawy' },
+      ];
+
+      expect(
+        filterListingKeywords(boxItems, { excludeTerms: ['box'] }).map((i) => i.id)
+      ).toEqual(['1', '3', '4', '5', '6', '7', '8', '9']);
+
+      expect(
+        filterListingKeywords(boxItems, { requireAllTerms: ['ram'] }).map((i) => i.id)
+      ).toEqual(['4']);
+
+      expect(
+        filterListingKeywords(boxItems, { excludeTerms: ['uszkodzony'] }).map((i) => i.id)
+      ).toEqual(['1', '2', '3', '4', '5', '7', '8', '9']);
+
+      expect(
+        filterListingKeywords(boxItems, { requireAllTerms: ['na części'] }).map((i) => i.id)
+      ).toEqual(['7']);
+
+      expect(
+        filterListingKeywords(boxItems, { requireAllTerms: ['C++'] }).map((i) => i.id)
+      ).toEqual(['8']);
+
+      // Cyrillic and Devanagari word boundaries
+      const nonLatinItems = [
+        { id: 'c1', title: 'Ноутбук Lenovo Київ' },
+        { id: 'c2', title: 'Ноутбук Київщина' },
+        { id: 'd1', title: 'मारुति सुजुकी स्विफ्ट' },
+        { id: 'd2', title: 'सुजुकीकार बिक्री' },
+      ];
+
+      expect(
+        filterListingKeywords(nonLatinItems, { requireAllTerms: ['київ'] }).map((i) => i.id)
+      ).toEqual(['c1']);
+
+      expect(
+        filterListingKeywords(nonLatinItems, { requireAllTerms: ['सुजुकी'] }).map((i) => i.id)
+      ).toEqual(['d1']);
+    });
   });
 
   describe('applyCurrencyNormalizationToListings helper', () => {

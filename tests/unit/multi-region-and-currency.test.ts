@@ -13,7 +13,9 @@ import type { ToolImageContent, ToolTextContent } from '../../src/tools/response
 import type { NormalizedListingDetails } from '../../src/types/domain.js';
 import {
   convertPrice,
+  convertPriceExact,
   convertPriceFilter,
+  filterListingsByConvertedPrice,
   isSupportedCurrency,
   normalizeCurrencyCode,
   safeConvertPrice,
@@ -152,6 +154,30 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
       expect(safeConvertPrice(-5, 'EUR', 'PLN')).toBeNull();
       expect(safeConvertPrice(100, 'UNKNOWN_CURRENCY', 'PLN')).toBeNull();
       expect(safeConvertPrice(100, 'EUR', 'PLN')).toBe(430);
+    });
+
+    it('computes exact unrounded conversion via convertPriceExact and post-filters foreign-currency bounds via filterListingsByConvertedPrice', () => {
+      expect(convertPriceExact(400, 'PLN', 'EUR')).toBe(93.2);
+      expect(convertPriceExact(94, 'EUR', 'PLN')).toBeCloseTo(403.433476395, 6);
+      expect(convertPriceExact(400, 'PLN', 'PLN')).toBe(400);
+      expect(convertPriceExact(0, 'PLN', 'EUR')).toBe(0);
+
+      const filter = convertPriceFilter(undefined, 400, 'PLN', 'EUR');
+      expect(filter?.effectiveMaxPrice).toBe(94);
+
+      const candidates = [
+        { id: 'keep-93', price: { amount: 93, currency: 'EUR' } },
+        { id: 'drop-94', price: { amount: 94, currency: 'EUR' } },
+        { id: 'keep-free', price: { amount: null, currency: 'EUR' } },
+        { id: 'keep-unknown-ccy', price: { amount: 500, currency: 'XYZ' } },
+      ];
+
+      const filtered = filterListingsByConvertedPrice(candidates, filter);
+      expect(filtered.map((item) => item.id)).toEqual(['keep-93', 'keep-free', 'keep-unknown-ccy']);
+
+      // Same-currency filter is a no-op
+      const sameCurrencyFilter = convertPriceFilter(undefined, 400, 'PLN', 'PLN');
+      expect(filterListingsByConvertedPrice(candidates, sameCurrencyFilter)).toBe(candidates);
     });
   });
 
@@ -546,6 +572,99 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
       expect(imageBlock.type).toBe('image');
       expect(imageBlock.mimeType).toBe('image/jpeg');
       expect(imageBlock.data).toBe(fakeJpegBuffer.toString('base64'));
+    });
+
+    it('post-filters foreign-currency listings exceeding originalMaxPrice in AtlasV1Adapter and PanameraAdapter while keeping same-currency fetchLimit unchanged', async () => {
+      // 1. AtlasV1Adapter cross-currency: maxPrice 400 PLN on olx.pt (EUR) -> effectiveMaxPrice=94 EUR, fetchLimit=50
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              id: 101,
+              title: 'Within budget 93 EUR',
+              url: 'https://www.olx.pt/d/anuncio/ok-ID101.html',
+              params: [{ key: 'price', value: { value: 93, currency: 'EUR', label: '93 €' } }],
+            },
+            {
+              id: 102,
+              title: 'Exceeds 400 PLN exact bound at 94 EUR',
+              url: 'https://www.olx.pt/d/anuncio/over-ID102.html',
+              params: [{ key: 'price', value: { value: 94, currency: 'EUR', label: '94 €' } }],
+            },
+          ],
+          metadata: { total_elements: 2 },
+        }),
+      });
+
+      const atlasPtResult = await registry.getAdapter('olx.pt').searchListings({
+        domain: 'olx.pt',
+        query: 'ssd',
+        maxPrice: 400,
+        currency: 'PLN',
+        limit: 10,
+      });
+
+      expect(mockRequester.mock.calls[0]![0].searchParams).toMatchObject({
+        limit: 50,
+        'filter_float_price:to': 94,
+      });
+      expect(atlasPtResult.listings.map((l) => l.id)).toEqual(['101']);
+
+      // 2. Same-currency Atlas search keeps fetchLimit === limit (10)
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data: [], metadata: { total_elements: 0 } }),
+      });
+
+      await registry.getAdapter('olx.pl').searchListings({
+        domain: 'olx.pl',
+        query: 'ssd',
+        maxPrice: 400,
+        currency: 'PLN',
+        limit: 10,
+      });
+      expect(mockRequester.mock.calls[1]![0].searchParams).toMatchObject({
+        limit: 10,
+        'filter_float_price:to': 400,
+      });
+
+      // 3. PanameraAdapter cross-currency: maxPrice 100 PLN on olx.in (INR, 1 PLN = 21.3 INR => 2130 INR)
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              id: 'in-1',
+              title: 'Exactly 2130 INR',
+              price: { value: { raw: 2130, currency: { iso_4217: 'INR' }, display: '₹ 2130' } },
+            },
+            {
+              id: 'in-2',
+              title: 'Over exact bound 2131 INR',
+              price: { value: { raw: 2131, currency: { iso_4217: 'INR' }, display: '₹ 2131' } },
+            },
+          ],
+          metadata: { total_ads: 2 },
+        }),
+      });
+
+      const panameraResult = await registry.getAdapter('olx.in').searchListings({
+        domain: 'olx.in',
+        query: 'ssd',
+        maxPrice: 100,
+        currency: 'PLN',
+        limit: 10,
+      });
+
+      expect(mockRequester.mock.calls[2]![0].searchParams).toMatchObject({
+        size: 50,
+        price: '_to_2130',
+      });
+      expect(panameraResult.listings.map((l) => l.id)).toEqual(['in-1']);
     });
   });
 });

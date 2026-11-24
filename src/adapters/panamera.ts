@@ -24,14 +24,22 @@ import type {
   SearchListingsParams,
   SortOption,
 } from '../types/domain.js';
-import { convertPriceFilter, safeConvertPrice } from '../utils/currency.js';
+import {
+  convertPriceFilter,
+  filterListingsByConvertedPrice,
+  safeConvertPrice,
+} from '../utils/currency.js';
 import {
   extractDomainFromUrl,
   matchesTitleTokens,
   parseListingIdOrUrl,
   stripHtml,
 } from '../utils/formatters.js';
-import type { OlxAdapter, SellerListingsParams } from './base.js';
+import {
+  normalizeSellerUserId,
+  type OlxAdapter,
+  type SellerListingsParams,
+} from './base.js';
 
 /**
  * Maps normalized sort options to Panamera `sorting` query parameter values.
@@ -64,8 +72,6 @@ export class PanameraAdapter implements OlxAdapter {
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
     const page = Math.floor(offset / limit);
-    const needsClientFiltering = Boolean(params.excludePromoted || params.titleOnly);
-    const fetchSize = needsClientFiltering ? 50 : limit;
 
     const computedPriceFilter =
       params.currency?.trim() || params.minPrice !== undefined || params.maxPrice !== undefined
@@ -74,6 +80,14 @@ export class PanameraAdapter implements OlxAdapter {
     const priceFilter = params.currency?.trim() ? computedPriceFilter : undefined;
     const effectiveMinPrice = priceFilter ? priceFilter.effectiveMinPrice : params.minPrice;
     const effectiveMaxPrice = priceFilter ? priceFilter.effectiveMaxPrice : params.maxPrice;
+
+    const needsPricePostFilter = Boolean(
+      priceFilter?.isConverted && (params.minPrice !== undefined || params.maxPrice !== undefined)
+    );
+    const needsClientFiltering = Boolean(
+      params.excludePromoted || params.titleOnly || needsPricePostFilter
+    );
+    const fetchSize = needsClientFiltering ? 50 : limit;
 
     const searchParams: Record<string, string | number | boolean | undefined> = {
       query: params.query?.trim() || undefined,
@@ -110,6 +124,16 @@ export class PanameraAdapter implements OlxAdapter {
     if (params.titleOnly && params.query?.trim()) {
       const query = params.query.trim();
       pairedEntries = pairedEntries.filter(({ summary }) => matchesTitleTokens(summary.title, query));
+    }
+
+    if (needsPricePostFilter) {
+      const allowedSummaries = new Set(
+        filterListingsByConvertedPrice(
+          pairedEntries.map((entry) => entry.summary),
+          priceFilter
+        )
+      );
+      pairedEntries = pairedEntries.filter(({ summary }) => allowedSummaries.has(summary));
     }
 
     if (needsClientFiltering && pairedEntries.length > limit) {
@@ -209,12 +233,13 @@ export class PanameraAdapter implements OlxAdapter {
    */
   public async getSellerListings(params: SellerListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
+    const normalizedUserId = normalizeSellerUserId(params.userId, domain);
     const config = getDomainConfig(domain);
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
 
     const response = await this.httpClient.requestJson<PanameraSearchResponse>({
-      url: `${config.baseUrl}/api/v2/users/${encodeURIComponent(String(params.userId).trim())}/items`,
+      url: `${config.baseUrl}/api/v2/users/${encodeURIComponent(normalizedUserId)}/items`,
       method: 'GET',
       domain,
       searchParams: {

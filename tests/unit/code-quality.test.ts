@@ -206,6 +206,38 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
       cache.clear();
       expect(cache.size).toBe(0);
     });
+
+    it('expires entries at exact TTL boundary (>=) and ignores non-positive/non-finite TTLs without evicting', () => {
+      vi.useFakeTimers();
+      try {
+        const cache = new LruCache<string, string>(2, 1000);
+        cache.set('a', '1');
+        cache.set('b', '2');
+        expect(cache.size).toBe(2);
+
+        // Non-positive and non-finite TTLs must not evict oldest entry 'a'
+        cache.set('c', '3', 0);
+        cache.set('d', '4', -50);
+        cache.set('e', '5', Number.NaN);
+        cache.set('f', '6', Number.POSITIVE_INFINITY);
+        expect(cache.size).toBe(2);
+        expect(cache.has('a')).toBe(true);
+        expect(cache.has('b')).toBe(true);
+        expect(cache.has('c')).toBe(false);
+
+        // Setting an existing key with TTL <= 0 deletes it instead of storing
+        cache.set('b', 'updated', 0);
+        expect(cache.has('b')).toBe(false);
+        expect(cache.size).toBe(1);
+
+        // Exact boundary (Date.now() === expiresAt) expires immediately
+        vi.advanceTimersByTime(1000);
+        expect(cache.has('a')).toBe(false);
+        expect(cache.get('a')).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe('Domain Configuration & Error Serialization', () => {

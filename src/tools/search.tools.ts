@@ -214,7 +214,7 @@ export function registerSearchTools(
 
   server.tool(
     'search_listings_basic',
-    'Fast, token-efficient basic OLX search by keyword, country, price range, and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer this tool for standard searches; use search_listings only when advanced filters (multi-country, cross-currency, condition, radius, anti-spam, or images) are needed.',
+    'Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer this tool for standard searches; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
     {
       query: z
         .string()
@@ -237,17 +237,17 @@ export function registerSearchTools(
         .number()
         .nonnegative()
         .optional()
-        .describe('Minimum price in local currency'),
+        .describe('Minimum price filter (in local currency, or in the currency specified by "currency")'),
       max_price: z
         .number()
         .nonnegative()
         .optional()
-        .describe('Maximum price in local currency'),
+        .describe('Maximum price filter (in local currency, or in the currency specified by "currency")'),
       currency: z
         .string()
         .optional()
         .describe(
-          'Target currency code (e.g. PLN, EUR, USD) for normalized price output'
+          'Optional ISO 4217 currency code (e.g. "PLN", "EUR", "USD") for min_price/max_price filtering (converted to local currency when different) and normalized price output'
         ),
       exclude_terms: z
         .array(z.string().min(1))
@@ -262,9 +262,9 @@ export function registerSearchTools(
           'Require all of these terms in the listing title (case-insensitive)'
         ),
       category: z
-        .string()
+        .union([z.number(), z.string()])
         .optional()
-        .describe('Optional category ID or category slug (e.g. "elektronika", "2182")'),
+        .describe('Optional category ID or category slug (e.g. "elektronika", 2182)'),
       location: z
         .union([z.number(), z.string()])
         .optional()
@@ -273,7 +273,7 @@ export function registerSearchTools(
         .number()
         .int()
         .min(0)
-        .optional()
+        .default(0)
         .describe('Pagination offset (default: 0)'),
       sort_by: z
         .enum(SORT_OPTIONS)
@@ -463,7 +463,7 @@ export function registerSearchTools(
         .max(10)
         .default(2)
         .describe(
-          'Maximum number of photos to download per listing when include_images is true (1-10, default: 2)'
+          'Maximum number of photos to download per listing when include_images is true (1-10, default: 2; capped at 20 total images across the response)'
         ),
       sort_by: z
         .enum(SORT_OPTIONS)
@@ -940,7 +940,7 @@ export function registerSearchTools(
       'Retrieve all active listings published by a specific seller on OLX.',
       {
         user_id: z
-          .union([z.string(), z.number()])
+          .union([z.string().trim().min(1), z.number().int().positive()])
           .describe('Seller user ID (available in search/listing details seller.id)'),
         domain: z
           .string()

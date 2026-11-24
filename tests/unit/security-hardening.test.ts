@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,13 @@ import { AtlasV1Adapter } from '../../src/adapters/atlas-v1.js';
 import { AuthManager } from '../../src/auth/manager.js';
 import { parseCallbackInput } from '../../src/auth/pkce.js';
 import { AuthStorage } from '../../src/auth/storage.js';
-import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
+import {
+  DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  OlxHttpClient,
+  validateImageUrl,
+  type HttpRequester,
+} from '../../src/http/client.js';
 import { OlxApiError, OlxAuthError, OlxError } from '../../src/http/errors.js';
 import { isDirectExecution } from '../../src/index.js';
 import { getEnvExchangeRatesFromPln } from '../../src/utils/currency.js';
@@ -381,6 +388,194 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
 
       process.argv[1] = '/tmp/unrelated-runner.js';
       expect(isDirectExecution()).toBe(false);
+    });
+  });
+
+  describe('Image SSRF Validation, Size Caps & Session Tokens (src/http/client.ts)', () => {
+    it('exports default response and image byte caps', () => {
+      expect(DEFAULT_MAX_RESPONSE_BYTES).toBe(10 * 1024 * 1024);
+      expect(DEFAULT_MAX_IMAGE_BYTES).toBe(5 * 1024 * 1024);
+    });
+
+    it('accepts valid HTTPS CDN image URLs across OLX/partner CDNs and port 443', () => {
+      const validUrls = [
+        'https://img.olx.pl/v1/files/abc-1000x700.jpg',
+        'https://ireland.apollo.olxcdn.com/v1/files/xyz/image;s=1000x700',
+        'https://otomotopl-imagestorage.akamaized.net/images/123.webp',
+        'https://apollo-singapore.akamaized.net:443/v1/files/img/image',
+        'https://93.184.216.34/cdn/photo.jpg',
+        'https://[2606:4700:4700::1111]/cdn/photo.jpg',
+      ];
+      for (const raw of validUrls) {
+        expect(validateImageUrl(raw).protocol).toBe('https:');
+      }
+    });
+
+    it('rejects non-HTTPS, credentialed, custom-port, internal hostname, and private/reserved IP image URLs', () => {
+      const unsafeUrls = [
+        '',
+        'not-a-url',
+        'http://img.olx.pl/photo.jpg',
+        'file:///etc/passwd',
+        'https://user:pass@img.olx.pl/photo.jpg',
+        'https://img.olx.pl:8443/photo.jpg',
+        'https://localhost/photo.jpg',
+        'https://sub.localhost/photo.jpg',
+        'https://printer.local/photo.jpg',
+        'https://metadata.internal/photo.jpg',
+        'https://0.0.0.0/photo.jpg',
+        'https://10.0.0.1/photo.jpg',
+        'https://100.64.0.1/photo.jpg',
+        'https://100.127.255.254/photo.jpg',
+        'https://127.0.0.1/photo.jpg',
+        'https://169.254.169.254/latest/meta-data/',
+        'https://172.16.0.1/photo.jpg',
+        'https://172.31.255.254/photo.jpg',
+        'https://192.168.1.10/photo.jpg',
+        'https://224.0.0.1/photo.jpg',
+        'https://255.255.255.255/photo.jpg',
+        'https://[::]/photo.jpg',
+        'https://[::1]/photo.jpg',
+        'https://[fc00::1]/photo.jpg',
+        'https://[fd12:3456::1]/photo.jpg',
+        'https://[fe80::1]/photo.jpg',
+        'https://[ff02::1]/photo.jpg',
+        'https://[::ffff:127.0.0.1]/photo.jpg',
+        'https://[::ffff:169.254.169.254]/photo.jpg',
+      ];
+
+      for (const bad of unsafeUrls) {
+        expect(() => validateImageUrl(bad)).toThrow(OlxError);
+      }
+    });
+
+    it('rejects unsafe image URLs in fetchImageAsBase64 before invoking requester', async () => {
+      const mockRequester = vi.fn<HttpRequester>();
+      const client = new OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0 });
+      try {
+        await expect(
+          client.fetchImageAsBase64('https://169.254.169.254/latest/meta-data/', 'olx.pl')
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        await expect(
+          client.fetchImageAsBase64('http://img.olx.pl/photo.jpg', 'olx.pl')
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(mockRequester).not.toHaveBeenCalled();
+      } finally {
+        client.destroy();
+      }
+    });
+
+    it('passes stable per-domain sessionToken objects and clears them on destroy()', async () => {
+      const mockRequester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const client = new OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0 });
+
+      await client.requestText({ url: 'https://www.olx.pl/api/v1/offers/', domain: 'olx.pl' });
+      await client.requestText({ url: 'https://www.olx.pl/api/v1/offers/', domain: 'olx.pl' });
+      await client.requestText({ url: 'https://www.olx.ro/api/v1/offers/', domain: 'olx.ro' });
+
+      const plToken1 = mockRequester.mock.calls[0]![0].sessionToken;
+      const plToken2 = mockRequester.mock.calls[1]![0].sessionToken;
+      const roToken = mockRequester.mock.calls[2]![0].sessionToken;
+
+      expect(plToken1).toBeTypeOf('object');
+      expect(plToken1).toBe(plToken2);
+      expect(plToken1).not.toBe(roToken);
+
+      client.destroy();
+      await client.requestText({ url: 'https://www.olx.pl/api/v1/offers/', domain: 'olx.pl' });
+      const plTokenAfterDestroy = mockRequester.mock.calls[3]![0].sessionToken;
+      expect(plTokenAfterDestroy).not.toBe(plToken1);
+    });
+
+    it('enforces maxResponseBytes and maxImageBytes post-response on Content-Length and body size', async () => {
+      const mockRequester = vi.fn<HttpRequester>();
+      const client = new OlxHttpClient({
+        requester: mockRequester,
+        baseRetryDelayMs: 0,
+        maxResponseBytes: 100,
+        maxImageBytes: 50,
+      });
+
+      try {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json', 'content-length': '200' },
+          body: '{}',
+        });
+        await expect(
+          client.requestText({ url: 'https://www.olx.pl/api/v1/offers/' })
+        ).rejects.toThrow(OlxApiError);
+
+        // Multi-byte UTF-8 payload: 40 Polish 'ą' chars = 80 bytes <= 100; 60 'ą' chars = 120 bytes > 100
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/plain' },
+          body: 'ą'.repeat(60),
+        });
+        await expect(
+          client.requestText({ url: 'https://www.olx.pl/api/v1/offers/' })
+        ).rejects.toThrow(OlxApiError);
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'image/jpeg' },
+          body: '',
+          rawBody: Buffer.alloc(64, 0xff),
+        });
+        await expect(
+          client.fetchImageAsBase64('https://img.olx.pl/large-photo.jpg', 'olx.pl')
+        ).rejects.toThrow(OlxApiError);
+      } finally {
+        client.destroy();
+      }
+    });
+
+    it('aborts oversized streaming downloads and unsafe redirects in defaultGotScrapingRequester', async () => {
+      const server = http.createServer((req, res) => {
+        if (req.url === '/redirect-ssrf') {
+          res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': '2048',
+        });
+        res.end(Buffer.alloc(2048, 0x41));
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close();
+        throw new Error('Failed to bind local test HTTP server');
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const client = new OlxHttpClient({
+        baseRetryDelayMs: 0,
+        maxRetries: 0,
+        maxResponseBytes: 256,
+      });
+
+      try {
+        await expect(
+          client.requestText({ url: `${baseUrl}/oversized` })
+        ).rejects.toThrow(OlxApiError);
+
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/redirect-ssrf`,
+            validateRedirectUrl: validateImageUrl,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+      } finally {
+        client.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     });
   });
 });

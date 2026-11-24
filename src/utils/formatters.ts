@@ -463,10 +463,31 @@ export interface KeywordFilterOptions {
 }
 
 /**
+ * Compiles a case- and diacritic-insensitive Unicode word-boundary regex for a keyword term.
+ */
+function compileKeywordPattern(rawTerm: string): RegExp | undefined {
+  if (typeof rawTerm !== 'string') {
+    return undefined;
+  }
+
+  const folded = foldDiacritics(rawTerm).trim().replace(/\s+/g, ' ');
+  if (!folded) {
+    return undefined;
+  }
+
+  const escaped = folded.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = escaped.replace(/ /g, '\\s+');
+  const prefix = /^[\p{L}\p{N}\p{M}]/u.test(folded) ? '(?<![\\p{L}\\p{N}\\p{M}])' : '';
+  const suffix = /[\p{L}\p{N}\p{M}]$/u.test(folded) ? '(?![\\p{L}\\p{N}\\p{M}])' : '';
+  return new RegExp(`${prefix}${pattern}${suffix}`, 'u');
+}
+
+/**
  * Filters a list of items by excluding items matching any `excludeTerms` and keeping
  * only items containing all `requireAllTerms` in the listing title (anti-spam).
  *
- * Matching is completely case- and diacritic-insensitive using `foldDiacritics`.
+ * Matching is case- and diacritic-insensitive using `foldDiacritics` with Unicode
+ * word-boundary guards so whole terms match without false-positive substring hits.
  * Leading and trailing whitespace on filter terms is trimmed.
  * Safely handles null, undefined, or missing `title` and `description` properties.
  *
@@ -482,17 +503,17 @@ export function filterListingKeywords<T extends { title?: string; description?: 
     return items;
   }
 
-  const normalizedExcludeTerms =
+  const excludePatterns =
     options.excludeTerms
-      ?.map((term) => (typeof term === 'string' ? foldDiacritics(term.trim()) : ''))
-      .filter((term) => term.length > 0) ?? [];
+      ?.map((term) => compileKeywordPattern(term))
+      .filter((pattern): pattern is RegExp => pattern !== undefined) ?? [];
 
-  const normalizedRequireTerms =
+  const requirePatterns =
     options.requireAllTerms
-      ?.map((term) => (typeof term === 'string' ? foldDiacritics(term.trim()) : ''))
-      .filter((term) => term.length > 0) ?? [];
+      ?.map((term) => compileKeywordPattern(term))
+      .filter((pattern): pattern is RegExp => pattern !== undefined) ?? [];
 
-  if (normalizedExcludeTerms.length === 0 && normalizedRequireTerms.length === 0) {
+  if (excludePatterns.length === 0 && requirePatterns.length === 0) {
     return items;
   }
 
@@ -500,20 +521,20 @@ export function filterListingKeywords<T extends { title?: string; description?: 
     const foldedTitle = typeof item.title === 'string' ? foldDiacritics(item.title) : '';
     const foldedDesc = typeof item.description === 'string' ? foldDiacritics(item.description) : '';
 
-    if (normalizedExcludeTerms.length > 0) {
-      const isExcluded = normalizedExcludeTerms.some(
-        (term) =>
-          (foldedTitle.length > 0 && foldedTitle.includes(term)) ||
-          (foldedDesc.length > 0 && foldedDesc.includes(term))
+    if (excludePatterns.length > 0) {
+      const isExcluded = excludePatterns.some(
+        (pattern) =>
+          (foldedTitle.length > 0 && pattern.test(foldedTitle)) ||
+          (foldedDesc.length > 0 && pattern.test(foldedDesc))
       );
       if (isExcluded) {
         return false;
       }
     }
 
-    if (normalizedRequireTerms.length > 0) {
-      const hasAllRequired = normalizedRequireTerms.every(
-        (term) => foldedTitle.length > 0 && foldedTitle.includes(term)
+    if (requirePatterns.length > 0) {
+      const hasAllRequired = requirePatterns.every(
+        (pattern) => foldedTitle.length > 0 && pattern.test(foldedTitle)
       );
       if (!hasAllRequired) {
         return false;

@@ -641,4 +641,74 @@ describe('Milestone 6: Defect Remediation & Verification Suite (DEF-01 through D
       expect(delay).toBe(3000);
     });
   });
+
+  // =========================================================================
+  // Seller user_id Validation & Search Tool Schema Alignment
+  // =========================================================================
+  describe('Seller user_id Validation & Search Tool Alignment', () => {
+    it('rejects blank, zero, negative, and non-integer user_id in AtlasV1Adapter and PanameraAdapter without calling requester', async () => {
+      const atlasAdapter = new AtlasV1Adapter(httpClient);
+      const panameraAdapter = new PanameraAdapter(httpClient);
+      const invalidIds: Array<string | number> = ['', '   ', 0, -5, 1.5, Number.NaN];
+
+      for (const badId of invalidIds) {
+        await expect(
+          atlasAdapter.getSellerListings({ userId: badId, domain: 'olx.pl' })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        await expect(
+          panameraAdapter.getSellerListings({ userId: badId, domain: 'olx.in' })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+      }
+      expect(mockRequester).not.toHaveBeenCalled();
+
+      // Rejects blank / invalid user_id at MCP tool schema level too
+      const blankRes = await client.callTool({
+        name: 'get_seller_listings',
+        arguments: { user_id: '   ', domain: 'olx.pl' },
+      });
+      expect(blankRes.isError).toBe(true);
+
+      const zeroRes = await client.callTool({
+        name: 'get_seller_listings',
+        arguments: { user_id: 0, domain: 'olx.pl' },
+      });
+      expect(zeroRes.isError).toBe(true);
+    });
+
+    it('accepts numeric category, defaults offset to 0, and documents currency conversion in search_listings_basic & image cap in search_listings', async () => {
+      const tools = await client.listTools();
+      const basicTool = tools.tools.find((t) => t.name === 'search_listings_basic');
+      const fullTool = tools.tools.find((t) => t.name === 'search_listings');
+
+      expect(basicTool?.description).toContain('currency');
+      const basicProps = (basicTool?.inputSchema as { properties?: Record<string, { default?: unknown; description?: string }> })?.properties;
+      expect(basicProps?.offset?.default).toBe(0);
+      expect(basicProps?.currency?.description).toContain('converted');
+
+      const fullProps = (fullTool?.inputSchema as { properties?: Record<string, { description?: string }> })?.properties;
+      expect(fullProps?.max_images_per_listing?.description).toContain('20 total images');
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [],
+          metadata: { total_elements: 0, visible_total_count: 0 },
+        }),
+      });
+
+      const res = await client.callTool({
+        name: 'search_listings_basic',
+        arguments: {
+          query: 'thinkpad',
+          domain: 'olx.pl',
+          category: 2182,
+        },
+      });
+      expect(res.isError).toBeFalsy();
+      const searchParams = mockRequester.mock.calls[0]![0].searchParams as Record<string, unknown>;
+      expect(searchParams.category_id).toBe(2182);
+      expect(searchParams.offset).toBe(0);
+    });
+  });
 });

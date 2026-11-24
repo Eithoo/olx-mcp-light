@@ -9,11 +9,18 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { isIPv4, isIPv6 } from 'node:net';
 import { gotScraping } from 'got-scraping';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import { redactSensitiveText } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
-import { OlxApiError, OlxGeoBlockError, OlxWafError } from './errors.js';
+import { OlxApiError, OlxError, OlxGeoBlockError, OlxWafError } from './errors.js';
+
+/** Default maximum allowed response payload size for text/JSON requests (10 MiB). */
+export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+/** Default maximum allowed image download payload size (5 MiB). */
+export const DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 /**
  * Options for executing a single HTTP request against an OLX endpoint.
@@ -39,6 +46,10 @@ export interface HttpRequestOptions {
   maxRetries?: number;
   /** Whether HTTP redirects should be followed automatically (defaults to transport behavior when omitted). */
   followRedirect?: boolean;
+  /** Maximum allowed response payload size in bytes (overrides client default). */
+  maxBytes?: number;
+  /** Optional callback invoked on redirect targets to enforce SSRF/URL policies before following redirects. */
+  validateRedirectUrl?: (url: string) => void;
 }
 
 /**
@@ -85,9 +96,16 @@ export interface OlxHttpClientConfig {
   keepAlive?: boolean;
   /** Optional HTTP/HTTPS/SOCKS proxy URL (defaults to `process.env.OLX_PROXY_URL`). */
   proxyUrl?: string;
+  /** Maximum response payload size in bytes for text/JSON requests (default: 10 MiB). */
+  maxResponseBytes?: number;
+  /** Maximum image payload size in bytes for `fetchImageAsBase64` (default: 5 MiB). */
+  maxImageBytes?: number;
   /** Custom transport requester function (used for deterministic mocking in tests). */
   requester?: HttpRequester;
 }
+
+/** Alias for `OlxHttpClientConfig`. */
+export type OlxHttpClientOptions = OlxHttpClientConfig;
 
 /**
  * HTTP status codes considered transient and eligible for automatic retry with backoff.
@@ -162,22 +180,281 @@ export function isTransientNetworkError(error: unknown, seen = new Set<unknown>(
   return false;
 }
 
+function parseIpv6Hextets(address: string): number[] | undefined {
+  if (address.includes('%')) {
+    return undefined;
+  }
+
+  let addr = address;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = addr.slice(lastColon + 1);
+    if (!isIPv4(ipv4Part)) {
+      return undefined;
+    }
+    const octets = ipv4Part.split('.').map(Number);
+    const high = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const low = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon)}:${high}:${low}`;
+  }
+
+  const parts = addr.split('::');
+  if (parts.length > 2) {
+    return undefined;
+  }
+
+  const head = parts[0] ? parts[0].split(':') : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
+  const totalProvided = head.length + tail.length;
+  if ((parts.length === 1 && totalProvided !== 8) || (parts.length === 2 && totalProvided >= 8)) {
+    return undefined;
+  }
+
+  const missing = 8 - totalProvided;
+  const groups = [...head, ...Array<string>(missing).fill('0'), ...tail];
+  const hextets: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(group)) {
+      return undefined;
+    }
+    hextets.push(Number.parseInt(group, 16));
+  }
+  return hextets;
+}
+
+function isDisallowedIpv4(hostname: string): boolean {
+  const octets = hostname.split('.').map(Number);
+  if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+    return true;
+  }
+  const [a, b] = octets as [number, number, number, number];
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
+}
+
+function isDisallowedIpv6(hostname: string): boolean {
+  if (hostname.startsWith('::ffff:')) {
+    return true;
+  }
+  const hextets = parseIpv6Hextets(hostname);
+  if (!hextets) {
+    return true;
+  }
+
+  const allZeroExceptLast =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0;
+  // Unspecified ::, loopback ::1, and IPv4-compatible ::/96
+  if (allZeroExceptLast) {
+    return true;
+  }
+  // IPv4-mapped ::ffff:0:0/96
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff
+  ) {
+    return true;
+  }
+  const first = hextets[0]!;
+  // fc00::/7 (unique local), fe80::/10 (link-local), ff00::/8 (multicast)
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
+}
+
+/**
+ * Validates that an image URL uses HTTPS on default port without embedded credentials
+ * and does not target localhost, internal hosts, or private/link-local/loopback IP ranges.
+ *
+ * @throws {OlxError} With code `INVALID_PARAMETERS` if the URL is invalid or unsafe.
+ */
+export function validateImageUrl(rawUrl: string): URL {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    throw new OlxError('Image URL must be a non-empty HTTPS URL.', 'INVALID_PARAMETERS');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new OlxError(`Invalid image URL: "${trimmed}"`, 'INVALID_PARAMETERS');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new OlxError(
+      `Unsupported protocol "${parsed.protocol}" for image URL. Only HTTPS is allowed.`,
+      'INVALID_PARAMETERS'
+    );
+  }
+
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new OlxError(
+      'Embedded credentials are not allowed in image URLs.',
+      'INVALID_PARAMETERS'
+    );
+  }
+
+  if (parsed.port !== '' && parsed.port !== '443') {
+    throw new OlxError(
+      `Non-standard port "${parsed.port}" is not allowed in image URLs.`,
+      'INVALID_PARAMETERS'
+    );
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  const unwrappedHost =
+    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const hostname = unwrappedHost.replace(/\.+$/, '');
+
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new OlxError(
+      `Disallowed internal image hostname "${parsed.hostname}".`,
+      'INVALID_PARAMETERS'
+    );
+  }
+
+  if (isIPv4(hostname)) {
+    if (isDisallowedIpv4(hostname)) {
+      throw new OlxError(
+        `Disallowed private or reserved IPv4 image host "${parsed.hostname}".`,
+        'INVALID_PARAMETERS'
+      );
+    }
+  } else if (isIPv6(hostname) || hostname.includes(':')) {
+    if (isDisallowedIpv6(hostname)) {
+      throw new OlxError(
+        `Disallowed private or reserved IPv6 image host "${parsed.hostname}".`,
+        'INVALID_PARAMETERS'
+      );
+    }
+  }
+
+  return parsed;
+}
+
+interface GotCancelableRequest<T> extends Promise<T> {
+  cancel(reason?: string): void;
+  on(event: 'downloadProgress', listener: (progress: { transferred: number; total?: number }) => void): this;
+}
+
 /**
  * Default transport adapter delegating to `got-scraping` with HTTP/2 and Chrome TLS impersonation.
  */
 const defaultGotScrapingRequester: HttpRequester = async (
   opts: Record<string, unknown>
 ): Promise<RawHttpResponse> => {
+  const {
+    maxBytes: rawMaxBytes,
+    validateRedirectUrl: rawValidateRedirectUrl,
+    ...gotOpts
+  } = opts;
+
+  const maxBytes =
+    typeof rawMaxBytes === 'number' && Number.isFinite(rawMaxBytes) && rawMaxBytes > 0
+      ? rawMaxBytes
+      : undefined;
+  const validateRedirectUrl =
+    typeof rawValidateRedirectUrl === 'function'
+      ? (rawValidateRedirectUrl as (url: string) => void)
+      : undefined;
+
+  let redirectValidationError: unknown;
+  if (validateRedirectUrl) {
+    const existingHooks =
+      gotOpts.hooks && typeof gotOpts.hooks === 'object'
+        ? (gotOpts.hooks as Record<string, unknown>)
+        : {};
+    const existingBeforeRedirect = Array.isArray(existingHooks.beforeRedirect)
+      ? existingHooks.beforeRedirect
+      : [];
+    gotOpts.hooks = {
+      ...existingHooks,
+      beforeRedirect: [
+        ...existingBeforeRedirect,
+        (updatedOptions: { url?: URL }) => {
+          const target = updatedOptions.url?.toString() ?? '';
+          try {
+            validateRedirectUrl(target);
+          } catch (error) {
+            redirectValidationError = error;
+            throw error;
+          }
+        },
+      ],
+    };
+  }
+
   const executeGot = gotScraping as unknown as (
     options: Record<string, unknown>
-  ) => Promise<{
+  ) => GotCancelableRequest<{
     statusCode: number;
     body: unknown;
     rawBody?: Buffer;
     headers: Record<string, string | string[] | undefined>;
   }>;
 
-  const response = await executeGot(opts);
+  const request = executeGot(gotOpts);
+  let sizeLimitExceeded = false;
+  let observedBytes = 0;
+
+  if (maxBytes !== undefined && typeof request.on === 'function') {
+    request.on('downloadProgress', (progress) => {
+      const currentBytes = Math.max(progress.transferred ?? 0, progress.total ?? 0);
+      if (!sizeLimitExceeded && currentBytes > maxBytes) {
+        sizeLimitExceeded = true;
+        observedBytes = currentBytes;
+        request.cancel(`Response exceeded maximum allowed size of ${maxBytes} bytes`);
+      }
+    });
+  }
+
+  let response: {
+    statusCode: number;
+    body: unknown;
+    rawBody?: Buffer;
+    headers: Record<string, string | string[] | undefined>;
+  };
+
+  try {
+    response = await request;
+  } catch (error) {
+    if (redirectValidationError) {
+      throw redirectValidationError;
+    }
+    if (sizeLimitExceeded && maxBytes !== undefined) {
+      const targetUrl = String(gotOpts.url ?? '');
+      throw new OlxApiError(
+        `Response from ${targetUrl} exceeded maximum allowed size (${observedBytes} > ${maxBytes} bytes)`,
+        413,
+        targetUrl,
+        undefined,
+        { cause: error }
+      );
+    }
+    throw error;
+  }
+
   return {
     statusCode: response.statusCode,
     body: typeof response.body === 'string' ? response.body : String(response.body ?? ''),
@@ -194,7 +471,10 @@ export class OlxHttpClient {
   private readonly maxRetries: number;
   private readonly baseRetryDelayMs: number;
   private readonly proxyUrl?: string;
+  private readonly maxResponseBytes: number;
+  private readonly maxImageBytes: number;
   private readonly requester: HttpRequester;
+  private readonly sessionTokens = new Map<OlxDomain, Record<string, never>>();
 
   public readonly maxSockets: number;
   public readonly maxFreeSockets: number;
@@ -207,6 +487,14 @@ export class OlxHttpClient {
     this.maxRetries = config.maxRetries ?? 2;
     this.baseRetryDelayMs = config.baseRetryDelayMs ?? 300;
     this.proxyUrl = config.proxyUrl ?? process.env.OLX_PROXY_URL;
+    this.maxResponseBytes = config.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    this.maxImageBytes = config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+    if (!Number.isFinite(this.maxResponseBytes) || this.maxResponseBytes <= 0) {
+      throw new OlxError('maxResponseBytes must be a positive finite number.', 'INVALID_PARAMETERS');
+    }
+    if (!Number.isFinite(this.maxImageBytes) || this.maxImageBytes <= 0) {
+      throw new OlxError('maxImageBytes must be a positive finite number.', 'INVALID_PARAMETERS');
+    }
     this.requester = config.requester ?? defaultGotScrapingRequester;
 
     this.maxSockets = config.maxSockets ?? 4;
@@ -231,11 +519,24 @@ export class OlxHttpClient {
   }
 
   /**
+   * Returns a stable per-domain session token object for `got-scraping` TLS/header session state.
+   */
+  private getSessionToken(domain: OlxDomain): Record<string, never> {
+    let token = this.sessionTokens.get(domain);
+    if (!token) {
+      token = {};
+      this.sessionTokens.set(domain, token);
+    }
+    return token;
+  }
+
+  /**
    * Destroys persistent HTTP and HTTPS agents, closing open sockets and timers.
    */
   public destroy(): void {
     this.httpAgent?.destroy();
     this.httpsAgent?.destroy();
+    this.sessionTokens.clear();
   }
 
   /**
@@ -283,12 +584,19 @@ export class OlxHttpClient {
       bodyPayload = new URLSearchParams(options.form).toString();
     }
 
+    const maxBytes = options.maxBytes ?? this.maxResponseBytes;
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+      throw new OlxError('maxBytes must be a positive finite number.', 'INVALID_PARAMETERS');
+    }
+
     const requestConfig: Record<string, unknown> = {
       url: options.url,
       method,
       headers,
       http2: true,
       throwHttpErrors: false,
+      sessionToken: this.getSessionToken(domain),
+      maxBytes,
       timeout: {
         request: options.timeoutMs ?? this.timeoutMs,
       },
@@ -298,6 +606,10 @@ export class OlxHttpClient {
         operatingSystems: ['windows', 'linux'],
       },
     };
+
+    if (options.validateRedirectUrl) {
+      requestConfig.validateRedirectUrl = options.validateRedirectUrl;
+    }
 
     if (Object.keys(cleanSearchParams).length > 0) {
       requestConfig.searchParams = cleanSearchParams;
@@ -327,6 +639,8 @@ export class OlxHttpClient {
         logger.debug(`HTTP ${method} ${safeUrl} (attempt ${attempt + 1})`);
         const response = await this.requester(requestConfig);
 
+        this.enforceResponseSizeLimit(response, maxBytes, safeUrl);
+
         if (TRANSIENT_STATUS_CODES.has(response.statusCode) && attempt < maxRetries) {
           attempt++;
           const retryAfterHeader =
@@ -342,11 +656,7 @@ export class OlxHttpClient {
         this.inspectForBlocksAndErrors(response, domain, safeUrl);
         return response;
       } catch (error) {
-        if (
-          error instanceof OlxApiError ||
-          error instanceof OlxWafError ||
-          error instanceof OlxGeoBlockError
-        ) {
+        if (error instanceof OlxError) {
           throw error;
         }
 
@@ -448,10 +758,15 @@ export class OlxHttpClient {
     url: string,
     domain: OlxDomain = DEFAULT_DOMAIN
   ): Promise<FetchedImageResult> {
+    const validatedUrl = validateImageUrl(url);
+    const normalizedUrl = validatedUrl.toString();
+
     const response = await this.requestText({
-      url,
+      url: normalizedUrl,
       method: 'GET',
       domain,
+      maxBytes: this.maxImageBytes,
+      validateRedirectUrl: validateImageUrl,
       headers: {
         Accept: 'image/jpeg,image/png,image/webp,image/*;q=0.9,*/*;q=0.8',
       },
@@ -462,11 +777,19 @@ export class OlxHttpClient {
         ? (Buffer.isBuffer(response.rawBody) ? response.rawBody : Buffer.from(response.rawBody))
         : (Buffer.isBuffer(response.body) ? response.body : Buffer.from(response.body));
 
+    if (buffer.byteLength > this.maxImageBytes) {
+      throw new OlxApiError(
+        `Image payload from ${normalizedUrl} (${buffer.byteLength} bytes) exceeds maximum allowed limit of ${this.maxImageBytes} bytes`,
+        response.statusCode || 413,
+        normalizedUrl
+      );
+    }
+
     if (buffer.byteLength === 0) {
       throw new OlxApiError(
-        `Received empty image payload (0 bytes) from ${url}`,
+        `Received empty image payload (0 bytes) from ${normalizedUrl}`,
         response.statusCode,
-        url
+        normalizedUrl
       );
     }
 
@@ -482,18 +805,18 @@ export class OlxHttpClient {
       parsedMime !== 'binary/octet-stream'
     ) {
       throw new OlxApiError(
-        `Expected image content-type from ${url} but received "${parsedMime}"`,
+        `Expected image content-type from ${normalizedUrl} but received "${parsedMime}"`,
         response.statusCode,
-        url,
+        normalizedUrl,
         response.body.slice(0, 300)
       );
     }
 
     if (/^\s*(<!doctype html|<html|<head>)/i.test(response.body)) {
       throw new OlxApiError(
-        `Expected binary image from ${url} but received HTML document`,
+        `Expected binary image from ${normalizedUrl} but received HTML document`,
         response.statusCode,
-        url,
+        normalizedUrl,
         response.body.slice(0, 300)
       );
     }
@@ -501,20 +824,57 @@ export class OlxHttpClient {
     let mimeType = 'image/jpeg';
     if (parsedMime && parsedMime.startsWith('image/')) {
       mimeType = parsedMime;
-    } else if (/\.png(?:[?;#]|$)/i.test(url)) {
+    } else if (/\.png(?:[?;#]|$)/i.test(normalizedUrl)) {
       mimeType = 'image/png';
-    } else if (/\.webp(?:[?;#]|$)/i.test(url)) {
+    } else if (/\.webp(?:[?;#]|$)/i.test(normalizedUrl)) {
       mimeType = 'image/webp';
-    } else if (/\.gif(?:[?;#]|$)/i.test(url)) {
+    } else if (/\.gif(?:[?;#]|$)/i.test(normalizedUrl)) {
       mimeType = 'image/gif';
     }
 
     return {
-      url,
+      url: normalizedUrl,
       base64: buffer.toString('base64'),
       mimeType,
       byteLength: buffer.byteLength,
     };
+  }
+
+  /**
+   * Enforces response payload byte size limits using both declared `Content-Length`
+   * and the actual decoded/buffered response byte count.
+   */
+  private enforceResponseSizeLimit(
+    response: RawHttpResponse,
+    maxBytes: number,
+    safeUrl: string
+  ): void {
+    const rawContentLength =
+      response.headers['content-length'] ?? response.headers['Content-Length'];
+    const headerVal = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+    if (typeof headerVal === 'string' && /^\d+$/.test(headerVal.trim())) {
+      const declaredLength = Number.parseInt(headerVal.trim(), 10);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        throw new OlxApiError(
+          `Response Content-Length from ${safeUrl} (${declaredLength} bytes) exceeds maximum allowed limit of ${maxBytes} bytes`,
+          response.statusCode || 413,
+          safeUrl
+        );
+      }
+    }
+
+    const bodyByteLength =
+      response.rawBody !== undefined
+        ? response.rawBody.byteLength
+        : Buffer.byteLength(response.body ?? '', 'utf8');
+
+    if (bodyByteLength > maxBytes) {
+      throw new OlxApiError(
+        `Response payload from ${safeUrl} (${bodyByteLength} bytes) exceeds maximum allowed limit of ${maxBytes} bytes`,
+        response.statusCode || 413,
+        safeUrl
+      );
+    }
   }
 
   /**
