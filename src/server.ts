@@ -2,7 +2,7 @@
  * @fileoverview Dependency injection container and MCP server factory for `olx-mcp-light`.
  *
  * Wires together `OlxHttpClient`, `AuthStorage`, `AuthManager`, `AdapterRegistry`,
- * `FavoritesService`, `MessagingService`, and registers all 14 MCP tools (or 2 core
+ * `FavoritesService`, `MessagingService`, and registers all 15 MCP tools (or 2 core
  * tools when `OLX_TOOL_MODE=basic`) on an official `@modelcontextprotocol/sdk` `McpServer` instance.
  */
 
@@ -10,6 +10,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AdapterRegistry } from './adapters/base.js';
 import { AuthManager } from './auth/manager.js';
 import { AuthStorage } from './auth/storage.js';
+import { resolveToolMode, type OlxToolMode } from './config/tool-mode.js';
 import { FavoritesService } from './features/favorites.js';
 import { MessagingService } from './features/messaging.js';
 import { OlxHttpClient, type OlxHttpClientConfig } from './http/client.js';
@@ -18,25 +19,9 @@ import { registerFavoritesTools } from './tools/favorites.tools.js';
 import { registerHealthTools } from './tools/health.tools.js';
 import { registerMessagingTools } from './tools/messaging.tools.js';
 import { registerSearchTools } from './tools/search.tools.js';
+import { SERVER_VERSION } from './version.js';
 
-/**
- * Tool registration profile:
- * - `'full'`: Registers all 15 tools (Auth, Search Basic + Advanced, Watchlist, Messaging, Diagnostics)
- * - `'basic'`: Registers only `search_listings_basic` and `get_listing_details` (~600 tokens base schema overhead)
- */
-export type OlxToolMode = 'full' | 'basic';
-
-/**
- * Resolves the active `OlxToolMode` from an explicit value or `process.env.OLX_TOOL_MODE`.
- * Accepts `'basic'` or `'lite'` (case-insensitive) for basic mode; defaults to `'full'`.
- */
-export function resolveToolMode(rawMode?: string): OlxToolMode {
-  const effective = (rawMode ?? process.env.OLX_TOOL_MODE ?? 'full').trim().toLowerCase();
-  if (effective === 'basic' || effective === 'lite') {
-    return 'basic';
-  }
-  return 'full';
-}
+export { resolveToolMode, type OlxToolMode } from './config/tool-mode.js';
 
 /**
  * Configuration options for instantiating an `OlxMcpServerContext`.
@@ -78,7 +63,7 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
 
   const server = new McpServer({
     name: 'olx-mcp-light',
-    version: '1.0.0',
+    version: SERVER_VERSION,
   });
 
   if (toolMode === 'basic') {

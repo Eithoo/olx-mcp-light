@@ -717,7 +717,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       expect(parsed.toolMode).toBe('basic');
     });
 
-    it('spawns compiled dist/index.js with --check-health --probe-network against invalid domain and exits with 1', () => {
+    it('spawns compiled dist/index.js with invalid --domain and exits with 1 and stderr validation error', () => {
       const res = spawnSync(
         process.execPath,
         [
@@ -733,11 +733,9 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
         }
       );
 
-      // Status must be 1 because health status is degraded
       expect(res.status).toBe(1);
-      const parsed = JSON.parse(res.stdout) as HealthCheckReport;
-      expect(parsed.status).toBe('degraded');
-      expect(parsed.probeResult?.success).toBe(false);
+      expect(res.stdout).toBe('');
+      expect(res.stderr).toContain("Invalid value 'invalid-fake-marketplace' for '--domain'");
     });
   });
 });

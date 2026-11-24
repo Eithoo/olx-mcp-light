@@ -212,10 +212,13 @@ export function registerSearchTools(
 ): void {
   const mode = options.mode ?? 'full';
 
-  server.tool(
+  server.registerTool(
     'search_listings_basic',
-    'Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer this tool for standard searches; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
     {
+      title: 'Search Listings (Basic)',
+      description:
+        'Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer this tool for standard searches; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
+      inputSchema: {
       query: z
         .string()
         .optional()
@@ -286,6 +289,13 @@ export function registerSearchTools(
         .max(50)
         .default(10)
         .describe('Max results to return (1-50, default: 10)'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({
       query,
@@ -397,10 +407,13 @@ export function registerSearchTools(
   );
 
   if (mode === 'full') {
-    server.tool(
+    server.registerTool(
       'search_listings',
-      'Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response.',
-    {
+      {
+        title: 'Search Listings (Advanced)',
+        description:
+          'Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response.',
+        inputSchema: {
       query: z
         .string()
         .optional()
@@ -537,7 +550,14 @@ export function registerSearchTools(
         .describe(
           'Require all of these terms in the listing title (case-insensitive)'
         ),
-    },
+        },
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
+      },
     async ({
       query,
       queries,
@@ -886,35 +906,45 @@ export function registerSearchTools(
     );
   }
 
-  server.tool(
+  server.registerTool(
     'get_listing_details',
-    'Retrieve complete details for a specific OLX listing including full description, parameters, high-res photos, seller info, delivery options, and optional base64 images in the MCP response.',
     {
-      listing_id: z
-        .string()
-        .min(1)
-        .describe('Numeric listing ID (e.g. "104829102") or full OLX listing URL'),
-      domain: z
-        .string()
-        .default(DEFAULT_DOMAIN)
-        .describe(
-          'OLX marketplace domain (e.g. "olx.pl", "olx.pt") or country code/name (e.g. "PL", "Portugal", default: olx.pl)'
-        ),
-      include_images: z
-        .boolean()
-        .optional()
-        .describe(
-          'If true, downloads the listing photos and passes them directly as base64 image content blocks in the MCP response so the AI agent can visually inspect them'
-        ),
-      max_images: z
-        .number()
-        .int()
-        .min(1)
-        .max(20)
-        .default(5)
-        .describe(
-          'Maximum number of listing photos to download and attach when include_images is true (1-20, default: 5)'
-        ),
+      title: 'Get Listing Details',
+      description:
+        'Retrieve complete details for a specific OLX listing including full description, parameters, high-res photos, seller info, delivery options, and optional base64 images in the MCP response.',
+      inputSchema: {
+        listing_id: z
+          .string()
+          .min(1)
+          .describe('Numeric listing ID (e.g. "104829102") or full OLX listing URL'),
+        domain: z
+          .string()
+          .default(DEFAULT_DOMAIN)
+          .describe(
+            'OLX marketplace domain (e.g. "olx.pl", "olx.pt") or country code/name (e.g. "PL", "Portugal", default: olx.pl)'
+          ),
+        include_images: z
+          .boolean()
+          .optional()
+          .describe(
+            'If true, downloads the listing photos and passes them directly as base64 image content blocks in the MCP response so the AI agent can visually inspect them'
+          ),
+        max_images: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .default(5)
+          .describe(
+            'Maximum number of listing photos to download and attach when include_images is true (1-20, default: 5)'
+          ),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ listing_id, domain, include_images, max_images }) =>
       executeToolHandler(async () => {
@@ -935,32 +965,41 @@ export function registerSearchTools(
   );
 
   if (mode === 'full') {
-    server.tool(
+    server.registerTool(
       'get_seller_listings',
-      'Retrieve all active listings published by a specific seller on OLX.',
       {
-        user_id: z
-          .union([z.string().trim().min(1), z.number().int().positive()])
-          .describe('Seller user ID (available in search/listing details seller.id)'),
-        domain: z
-          .string()
-          .default(DEFAULT_DOMAIN)
-          .describe(
-            'OLX marketplace domain (e.g. "olx.pl", "olx.ro") or country code/name (e.g. "PL", "Romania", default: olx.pl)'
-          ),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(50)
-          .default(20)
-          .describe('Number of listings to return (1-50, default: 20)'),
-        offset: z
-          .number()
-          .int()
-          .min(0)
-          .default(0)
-          .describe('Pagination offset (default: 0)'),
+        title: 'Get Seller Listings',
+        description: 'Retrieve all active listings published by a specific seller on OLX.',
+        inputSchema: {
+          user_id: z
+            .union([z.string().trim().min(1), z.number().int().positive()])
+            .describe('Seller user ID (available in search/listing details seller.id)'),
+          domain: z
+            .string()
+            .default(DEFAULT_DOMAIN)
+            .describe(
+              'OLX marketplace domain (e.g. "olx.pl", "olx.ro") or country code/name (e.g. "PL", "Romania", default: olx.pl)'
+            ),
+          limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(50)
+            .default(20)
+            .describe('Number of listings to return (1-50, default: 20)'),
+          offset: z
+            .number()
+            .int()
+            .min(0)
+            .default(0)
+            .describe('Pagination offset (default: 0)'),
+        },
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
       async ({ user_id, domain, limit, offset }) =>
         executeToolHandler(async () => {

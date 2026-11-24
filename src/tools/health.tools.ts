@@ -21,17 +21,13 @@ import {
   SUPPORTED_DOMAINS,
   type OlxDomain,
 } from '../config/domains.js';
+import { resolveToolMode, type OlxToolMode } from '../config/tool-mode.js';
 import { OlxHttpClient } from '../http/client.js';
-import { resolveToolMode, type OlxToolMode } from '../server.js';
 import { maskProxyUrl } from '../utils/formatters.js';
-
-export { maskProxyUrl };
+import { SERVER_VERSION } from '../version.js';
 import { executeToolHandler } from './response.js';
 
-/**
- * Server version constant matching package.json.
- */
-export const SERVER_VERSION = '1.0.0';
+export { maskProxyUrl, SERVER_VERSION };
 
 /**
  * Maximum duration in milliseconds allowed for an upstream reachability probe.
@@ -143,153 +139,173 @@ export async function performHealthCheck(
   options: HealthCheckOptions = {}
 ): Promise<HealthCheckReport> {
   const toolMode = resolveToolMode(options.toolMode);
+  const ownsHttpClient = !options.httpClient;
   const httpClient = options.httpClient ?? new OlxHttpClient({ baseRetryDelayMs: 0 });
   const authStorage = options.authStorage ?? new AuthStorage();
 
   let overallStatus: 'ok' | 'degraded' = 'ok';
 
-  // 1. Process Memory Footprint (converted to MB rounded to 2 decimal places)
-  const mem = process.memoryUsage();
-  const memory: HealthMemoryUsage = {
-    heapUsed: Number((mem.heapUsed / (1024 * 1024)).toFixed(2)),
-    heapTotal: Number((mem.heapTotal / (1024 * 1024)).toFixed(2)),
-    rss: Number((mem.rss / (1024 * 1024)).toFixed(2)),
-  };
-
-  // 2. Proxy Configuration & Credential Masking
-  const rawProxy =
-    (httpClient as unknown as { proxyUrl?: string })?.proxyUrl ??
-    process.env.OLX_PROXY_URL;
-  const proxyConfigured = Boolean(rawProxy && rawProxy.trim().length > 0);
-  const maskedProxy = proxyConfigured ? maskProxyUrl(rawProxy!.trim()) : null;
-
-  // 3. Multi-Market Authentication Token Availability Overview
-  let storeData: AuthStoreData;
   try {
-    storeData = await authStorage.load();
-  } catch {
-    storeData = { version: 1, tokens: {}, pendingPkce: {} };
-  }
-
-  const authStatus: Record<string, DomainAuthHealth> = {};
-  const now = Date.now();
-
-  for (const domain of SUPPORTED_DOMAINS) {
-    const config = getDomainConfig(domain);
-    if (!config.supportsAuth) {
-      authStatus[domain] = {
-        authenticated: false,
-        hasRefreshToken: false,
-      };
-      continue;
-    }
-
-    const token = storeData.tokens[domain];
-    const hasToken = Boolean(token?.accessToken);
-    const isExpired = !token || token.expiresAt <= now;
-    const hasRefreshToken = Boolean(token?.refreshToken);
-    const authenticated = hasToken && (!isExpired || hasRefreshToken);
-
-    authStatus[domain] = {
-      authenticated,
-      ...(token
-        ? {
-            expiresAt: new Date(token.expiresAt).toISOString(),
-          }
-        : {}),
-      hasRefreshToken,
+    // 1. Process Memory Footprint (converted to MB rounded to 2 decimal places)
+    const mem = process.memoryUsage();
+    const memory: HealthMemoryUsage = {
+      heapUsed: Number((mem.heapUsed / (1024 * 1024)).toFixed(2)),
+      heapTotal: Number((mem.heapTotal / (1024 * 1024)).toFixed(2)),
+      rss: Number((mem.rss / (1024 * 1024)).toFixed(2)),
     };
-  }
 
-  // 4. Optional Upstream Network Probe (safely bounded with 3s timeout)
-  let probeResult: HealthProbeResult | undefined;
+    // 2. Proxy Configuration & Credential Masking
+    const rawProxy = httpClient?.getProxyUrl() ?? process.env.OLX_PROXY_URL;
+    const proxyConfigured = Boolean(rawProxy && rawProxy.trim().length > 0);
+    const maskedProxy = proxyConfigured ? maskProxyUrl(rawProxy!.trim()) : null;
 
-  if (options.probeNetwork) {
-    const start = performance.now();
-    let targetDomain: OlxDomain = DEFAULT_DOMAIN;
-
+    // 3. Multi-Market Authentication Token Availability Overview
+    let storeData: AuthStoreData;
     try {
-      targetDomain = resolveSingleDomain(options.domain ?? DEFAULT_DOMAIN);
-      const domainConfig = getDomainConfig(targetDomain);
+      storeData = await authStorage.load();
+    } catch {
+      storeData = { version: 1, tokens: {}, pendingPkce: {} };
+    }
 
-      const probeUrl =
-        domainConfig.adapterType === 'panamera'
-          ? `${domainConfig.baseUrl}/api/relevance/v4/search?facet_limit=1&location=${domainConfig.defaultLocationId ?? '1000001'}`
-          : `${domainConfig.baseUrl}/api/v1/offers/?limit=1`;
+    const authStatus: Record<string, DomainAuthHealth> = {};
+    const now = Date.now();
 
-      const probePromise = httpClient.requestText({
-        url: probeUrl,
-        method: 'GET',
-        domain: targetDomain,
-        timeoutMs: PROBE_TIMEOUT_MS,
-        maxRetries: 0,
-      });
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        const timer = setTimeout(() => {
-          reject(new Error(`Network probe timed out after ${PROBE_TIMEOUT_MS}ms`));
-        }, PROBE_TIMEOUT_MS);
-        if (typeof timer.unref === 'function') {
-          timer.unref();
-        }
-      });
-
-      const response = await Promise.race([probePromise, timeoutPromise]);
-      const latencyMs = Math.round(performance.now() - start);
-      const isSuccess = response.statusCode >= 200 && response.statusCode < 400;
-
-      probeResult = {
-        success: isSuccess,
-        statusCode: response.statusCode,
-        latencyMs,
-        domain: targetDomain,
-      };
-
-      if (!isSuccess) {
-        overallStatus = 'degraded';
+    for (const domain of SUPPORTED_DOMAINS) {
+      const config = getDomainConfig(domain);
+      if (!config.supportsAuth) {
+        authStatus[domain] = {
+          authenticated: false,
+          hasRefreshToken: false,
+        };
+        continue;
       }
-    } catch (error) {
-      const latencyMs = Math.round(performance.now() - start);
-      const statusCode =
-        (error as { statusCode?: number })?.statusCode ??
-        (error as { response?: { statusCode?: number } })?.response?.statusCode ??
-        0;
 
-      probeResult = {
-        success: false,
-        statusCode,
-        latencyMs,
-        domain: targetDomain,
-        error: error instanceof Error ? error.message : String(error),
+      const token = storeData.tokens[domain];
+      const hasToken = Boolean(token?.accessToken);
+      const isExpired = !token || token.expiresAt <= now;
+      const hasRefreshToken = Boolean(token?.refreshToken);
+      const authenticated = hasToken && (!isExpired || hasRefreshToken);
+
+      authStatus[domain] = {
+        authenticated,
+        ...(token
+          ? {
+              expiresAt: new Date(token.expiresAt).toISOString(),
+            }
+          : {}),
+        hasRefreshToken,
       };
-      overallStatus = 'degraded';
+    }
+
+    // 4. Optional Upstream Network Probe (safely bounded with 3s timeout)
+    let probeResult: HealthProbeResult | undefined;
+
+    if (options.probeNetwork) {
+      const start = performance.now();
+      let targetDomain: OlxDomain = DEFAULT_DOMAIN;
+      let probeTimer: ReturnType<typeof setTimeout> | undefined;
+
+      try {
+        targetDomain = resolveSingleDomain(options.domain ?? DEFAULT_DOMAIN);
+        const domainConfig = getDomainConfig(targetDomain);
+
+        const probeUrl =
+          domainConfig.adapterType === 'panamera'
+            ? `${domainConfig.baseUrl}/api/relevance/v4/search?facet_limit=1&location=${domainConfig.defaultLocationId ?? '1000001'}`
+            : `${domainConfig.baseUrl}/api/v1/offers/?limit=1`;
+
+        const probePromise = httpClient.requestText({
+          url: probeUrl,
+          method: 'GET',
+          domain: targetDomain,
+          timeoutMs: PROBE_TIMEOUT_MS,
+          maxRetries: 0,
+        });
+
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          probeTimer = setTimeout(() => {
+            reject(new Error(`Network probe timed out after ${PROBE_TIMEOUT_MS}ms`));
+          }, PROBE_TIMEOUT_MS);
+          if (typeof probeTimer.unref === 'function') {
+            probeTimer.unref();
+          }
+        });
+
+        const response = await Promise.race([probePromise, timeoutPromise]);
+        const latencyMs = Math.round(performance.now() - start);
+        const isSuccess = response.statusCode >= 200 && response.statusCode < 400;
+
+        probeResult = {
+          success: isSuccess,
+          statusCode: response.statusCode,
+          latencyMs,
+          domain: targetDomain,
+        };
+
+        if (!isSuccess) {
+          overallStatus = 'degraded';
+        }
+      } catch (error) {
+        const latencyMs = Math.round(performance.now() - start);
+        const statusCode =
+          (error as { statusCode?: number })?.statusCode ??
+          (error as { response?: { statusCode?: number } })?.response?.statusCode ??
+          0;
+
+        probeResult = {
+          success: false,
+          statusCode,
+          latencyMs,
+          domain: targetDomain,
+          error: error instanceof Error ? error.message : String(error),
+        };
+        overallStatus = 'degraded';
+      } finally {
+        if (probeTimer !== undefined) {
+          clearTimeout(probeTimer);
+        }
+      }
+    }
+
+    const uptimeSeconds = Number(process.uptime().toFixed(2));
+
+    return {
+      status: overallStatus,
+      version: SERVER_VERSION,
+      uptime: uptimeSeconds,
+      nodeVersion: process.version,
+      memory,
+      toolMode,
+      proxyConfigured,
+      ...(proxyConfigured ? { proxyUrl: maskedProxy } : {}),
+      authStatus,
+      ...(probeResult !== undefined ? { probeResult } : {}),
+    };
+  } finally {
+    if (ownsHttpClient) {
+      httpClient.destroy();
     }
   }
-
-  const uptimeSeconds = Number(process.uptime().toFixed(2));
-
-  return {
-    status: overallStatus,
-    version: SERVER_VERSION,
-    uptime: uptimeSeconds,
-    nodeVersion: process.version,
-    memory,
-    toolMode,
-    proxyConfigured,
-    ...(proxyConfigured ? { proxyUrl: maskedProxy } : {}),
-    authStatus,
-    ...(probeResult !== undefined ? { probeResult } : {}),
-  };
 }
 
 /**
  * Registers the `check_health` MCP tool on the provided server instance.
  */
 export function registerHealthTools(server: McpServer, context: HealthToolsContext): void {
-  server.tool(
+  server.registerTool(
     'check_health',
-    'Inspects the operational health of olx-mcp-light, reporting server version, memory usage, uptime, proxy status, auth session availability across domains, and an optional live network reachability probe.',
-    checkHealthToolParameters,
+    {
+      title: 'Check Health',
+      description:
+        'Inspects the operational health of olx-mcp-light, reporting server version, memory usage, uptime, proxy status, auth session availability across domains, and an optional live network reachability probe.',
+      inputSchema: checkHealthToolParameters,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
     async ({ probe_network, domain }) =>
       executeToolHandler(() =>
         performHealthCheck({

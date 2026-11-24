@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
-[![Model Context Protocol](https://img.shields.io/badge/MCP-1.10.2-purple.svg)](https://modelcontextprotocol.io/)
+[![Model Context Protocol](https://img.shields.io/badge/MCP-1.12.0-purple.svg)](https://modelcontextprotocol.io/)
 [![Zero Browser](https://img.shields.io/badge/Chromium-Zero%20Overhead-success.svg)]()
 [![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~53MB%20pull-blue.svg)](Dockerfile)
 
@@ -162,7 +162,7 @@ src/
 | :--- | :--- | :--- |
 | `list_messages` | `domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Lists active conversation threads, unread counts, and last message previews (`GET /api/partner/threads`). On buyer-initiated threads where Partner API omits seller info, `interlocutorId`/`interlocutorName` are omitted (use `listingId` with `get_listing_details` to inspect seller info). |
 | `read_thread` | `thread_id` *(string, required)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`limit` *(int: 1–100, default: 50)*,<br>`offset` *(int, default: 0)* | Reads chronological messages and attachments within a conversation thread — accepts either a Partner API numeric `thread_id` or a U2U conversation UUID (`GET /api/partner/threads/{id}/messages` or `GET https://api.chat.{domain}/api/conversations/{uuid}/messages`). |
-| `send_message` | `thread_id` *(string, optional)*,<br>`listing_id` *(string, optional: offer ID or listing URL)*,<br>`text` *(string: 1–4000 chars, required)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`idempotency_key` *(string: 1–128 chars, optional, `listing_id` only)* | Sends a direct message in an existing thread (accepting either a Partner numeric `thread_id` or U2U conversation UUID) or initiates/continues a conversation on an offer via the U2U Chat API (`POST https://api.chat.{domain}/api/conversations`). |
+| `send_message` | `thread_id` *(string, optional)*,<br>`listing_id` *(string, optional: offer ID or listing URL)*,<br>`text` *(string: 1–4000 chars, required)*,<br>`domain` *(string, default: `"olx.pl"`, supports country codes/names)*,<br>`idempotency_key` *(string: 1–128 chars, optional, `listing_id` only)*,<br>`dry_run` *(boolean, optional, default: `false`)* | Sends a direct message in an existing thread (accepting either a Partner numeric `thread_id` or U2U conversation UUID) or initiates/continues a conversation on an offer via the U2U Chat API (`POST https://api.chat.{domain}/api/conversations`). Pass `dry_run: true` for a zero-network preview of target, endpoint, and local auth readiness. |
 
 ### 5. Diagnostics & System Health Tools (`src/tools/health.tools.ts`)
 

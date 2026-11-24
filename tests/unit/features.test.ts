@@ -4120,6 +4120,169 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
           statusCode: 201,
         });
       });
+
+      it('supports dry_run: true on threads (Partner numeric & U2U UUID) and listings (numeric, URL, slug) with zero network or token refresh calls', async () => {
+        // 1. Expired access token WITH refresh token -> must report readyToSend: true + warning, WITHOUT refreshing
+        await authStorage.saveTokens({
+          domain: 'olx.pl',
+          accessToken: 'expired-dry-run-token',
+          refreshToken: 'refresh-dry-run-token',
+          tokenType: 'Bearer',
+          expiresAt: Date.now() - 60_000,
+          obtainedAt: Date.now() - 3_600_000,
+        });
+
+        const partnerPreview = await messagingService.sendMessage({
+          threadId: '445566',
+          text: '  Hello thread  ',
+          domain: 'olx.pl',
+          dryRun: true,
+        });
+        expect(partnerPreview).toEqual({
+          dryRun: true,
+          domain: 'olx.pl',
+          targetType: 'thread',
+          targetId: '445566',
+          endpoint: 'https://www.olx.pl/api/partner/threads/445566/messages',
+          messageText: 'Hello thread',
+          authenticated: true,
+          supportsAuth: true,
+          readyToSend: true,
+          warnings: [
+            expect.stringContaining('expired and will be refreshed'),
+          ],
+        });
+
+        const uuid = 'b7431d89-9f59-481a-be55-67e16be268f5';
+        const uuidPreview = await messagingService.sendMessage({
+          threadId: uuid,
+          text: 'UUID preview',
+          domain: 'olx.pl',
+          dryRun: true,
+        });
+        expect(uuidPreview.endpoint).toBe(
+          `https://api.chat.olx.pl/api/conversations/${uuid}/messages`
+        );
+
+        // 2. Listing URL detects target domain (olx.ro), extracts numeric ID, and preserves idempotencyKey without mutating maps
+        const urlPreview = await messagingService.sendMessage({
+          listingId: 'https://www.olx.ro/d/oferta/laptop-IDabc-iid-778899.html',
+          text: 'Preview msg A',
+          domain: 'olx.pl',
+          idempotencyKey: 'dry-run-key-1',
+          dryRun: true,
+        });
+        expect(urlPreview).toMatchObject({
+          dryRun: true,
+          domain: 'olx.ro',
+          targetType: 'listing',
+          targetId: '778899',
+          endpoint: 'https://api.chat.olx.ro/api/conversations',
+          messageText: 'Preview msg A',
+          idempotencyKey: 'dry-run-key-1',
+          authenticated: false,
+          supportsAuth: true,
+          readyToSend: false,
+        });
+        expect(urlPreview.warnings[0]).toContain('Not authenticated for olx.ro');
+
+        // 3. Slug URL without embedded numeric ID adds resolution warning and makes zero HTTP calls
+        const slugPreview = await messagingService.previewSendMessage({
+          listingId: 'https://www.olx.pl/d/oferta/thinkpad-t480-CID99-IDslug123.html',
+          text: 'Slug preview',
+          domain: 'olx.pl',
+        });
+        expect(slugPreview.targetId).toBe(
+          'https://www.olx.pl/d/oferta/thinkpad-t480-CID99-IDslug123.html'
+        );
+        expect(slugPreview.warnings.some((w) => w.includes('not directly embedded'))).toBe(true);
+
+        // 4. Unsupported auth domain (olx.in) reports supportsAuth: false, readyToSend: false
+        const panameraPreview = await messagingService.sendMessage({
+          listingId: '123456',
+          text: 'India preview',
+          domain: 'olx.in',
+          dryRun: true,
+        });
+        expect(panameraPreview.supportsAuth).toBe(false);
+        expect(panameraPreview.readyToSend).toBe(false);
+        expect(panameraPreview.warnings.some((w) => w.includes('not supported'))).toBe(true);
+
+        // Zero network calls were made across all dry_run previews (no token refresh, no resolveOfferId, no POST)
+        expect(mockRequester).not.toHaveBeenCalled();
+      });
+
+      it('dry_run: true validates parameters and never reads or mutates idempotency maps', async () => {
+        await expect(
+          messagingService.sendMessage({
+            listingId: '1009487601',
+            text: '   ',
+            dryRun: true,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        await expect(
+          messagingService.sendMessage({
+            text: 'Missing target',
+            dryRun: true,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        await expect(
+          messagingService.sendMessage({
+            threadId: '123',
+            listingId: '456',
+            text: 'Both targets',
+            dryRun: true,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        await expect(
+          messagingService.sendMessage({
+            threadId: '123',
+            text: 'Key on thread',
+            idempotencyKey: 'bad-key',
+            dryRun: true,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        // Run dry_run with key 'shared-preview-key' and text 'Text A' -> must NOT populate idempotency maps
+        await messagingService.sendMessage({
+          listingId: '1009487699',
+          text: 'Text A',
+          domain: 'olx.pl',
+          idempotencyKey: 'shared-preview-key',
+          dryRun: true,
+        });
+
+        // Real send with same key and different 'Text B' must succeed without conflict
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 201,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: { id: 'real-msg-1', conversation_id: 'conv-real-1', text: 'Text B' },
+          }),
+        });
+        const realSent = await messagingService.sendMessage({
+          listingId: '1009487699',
+          text: 'Text B',
+          domain: 'olx.pl',
+          idempotencyKey: 'shared-preview-key',
+        });
+        expect(realSent.id).toBe('real-msg-1');
+
+        // Subsequent dry_run with different 'Text C' on the same key must NOT read/conflict with completedIdempotentSends
+        const postSendPreview = await messagingService.sendMessage({
+          listingId: '1009487699',
+          text: 'Text C',
+          domain: 'olx.pl',
+          idempotencyKey: 'shared-preview-key',
+          dryRun: true,
+        });
+        expect(postSendPreview.dryRun).toBe(true);
+        expect(postSendPreview.messageText).toBe('Text C');
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+      });
     });
   });
 });

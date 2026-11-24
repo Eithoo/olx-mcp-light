@@ -391,6 +391,26 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
 
       process.argv[1] = '/tmp/unrelated-runner.js';
       expect(isDirectExecution()).toBe(false);
+
+      // Basename matching: accepts exact olx-mcp-light shims (including .ps1) and rejects prefix-suffixed fakes
+      for (const validShim of [
+        '/usr/local/bin/olx-mcp-light',
+        '/usr/local/lib/node_modules/olx-mcp-light/dist/olx-mcp-light.js',
+        'C:\\Users\\test\\AppData\\Roaming\\npm\\olx-mcp-light.cmd',
+        'C:\\Users\\test\\AppData\\Roaming\\npm\\OLX-MCP-LIGHT.PS1',
+      ]) {
+        process.argv[1] = validShim;
+        expect(isDirectExecution()).toBe(true);
+      }
+
+      for (const decoy of [
+        '/tmp/fake-olx-mcp-light.js',
+        '/tmp/my-olx-mcp-light.cmd',
+        '/tmp/not-olx-mcp-light.ps1',
+      ]) {
+        process.argv[1] = decoy;
+        expect(isDirectExecution()).toBe(false);
+      }
     });
   });
 

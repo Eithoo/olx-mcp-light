@@ -40,5 +40,8 @@ USER node
 # Declare volume for persistent token storage across container restarts
 VOLUME ["/home/node/.olx"]
 
+# Periodically verify CLI diagnostics and runtime health
+HEALTHCHECK --interval=60s --timeout=10s --start-period=5s --retries=3 CMD ["node", "dist/index.js", "--check-health"]
+
 # Start the MCP server over stdio transport
 ENTRYPOINT ["node", "dist/index.js"]

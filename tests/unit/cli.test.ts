@@ -10,12 +10,15 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OlxHttpClient } from '../../src/http/client.js';
 import {
   formatHelpText,
   handleCliCommand,
   parseCliArgs,
   runCli,
+  startServer,
 } from '../../src/index.js';
 import { SERVER_VERSION } from '../../src/tools/health.tools.js';
 
@@ -77,6 +80,26 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       expect(parseCliArgs(['-x']).unknownOptions).toEqual(['-x']);
       expect(parseCliArgs(['--foo=bar']).unknownOptions).toEqual(['--foo=bar']);
       expect(parseCliArgs(['--check-health', '--invalid']).unknownOptions).toEqual(['--invalid']);
+    });
+
+    it('strictly validates --tool-mode and --domain values, missing args, flag-like tokens, and empty "=" values', () => {
+      expect(parseCliArgs(['--tool-mode']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--tool-mode', '--check-health']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--tool-mode=']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--tool-mode=   ']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--tool-mode', 'unknown']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--tool-mode=admin']).validationErrors).toHaveLength(1);
+
+      expect(parseCliArgs(['--tool-mode', 'LITE']).toolMode).toBe('basic');
+      expect(parseCliArgs(['--tool-mode=lite']).toolMode).toBe('basic');
+
+      expect(parseCliArgs(['--domain']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain', '-v']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain=']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain=   ']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain', 'olx.de']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain=Poland']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain', 'OLX.PL']).domain).toBe('olx.pl');
     });
   });
 
@@ -238,6 +261,130 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       );
       stderrSpy.mockRestore();
     });
+
+    it('exits 1 without mutating process.env when --tool-mode or --domain validation fails', async () => {
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        expect(await runCli(['--debug', '--tool-mode', 'invalid'])).toBe(1);
+        expect(process.env.OLX_LOG_LEVEL).toBeUndefined();
+        expect(process.env.OLX_TOOL_MODE).toBeUndefined();
+        expect(stderrSpy).toHaveBeenCalledWith(
+          expect.stringContaining("Invalid value 'invalid' for '--tool-mode'")
+        );
+
+        stderrSpy.mockClear();
+        expect(await runCli(['--debug', '--domain='])).toBe(1);
+        expect(process.env.OLX_LOG_LEVEL).toBeUndefined();
+        expect(stderrSpy).toHaveBeenCalledWith(
+          expect.stringContaining("Missing value for '--domain'")
+        );
+      } finally {
+        stderrSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('Graceful Shutdown (startServer)', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      delete process.env.OLX_LOG_LEVEL;
+      delete process.env.OLX_TOOL_MODE;
+    });
+
+    it('hooks pre-connect transport.onclose, unregisters SIGINT/SIGTERM, closes server, and destroys httpClient on SIGINT', async () => {
+      let capturedTransport: { onclose?: () => void } | undefined;
+      let sawOnCloseBeforeConnect = false;
+      const signalHandlers = new Map<string, () => void>();
+
+      const onSpy = vi
+        .spyOn(process, 'on')
+        .mockImplementation(((event: string, listener: () => void) => {
+          if (event === 'SIGINT' || event === 'SIGTERM') {
+            signalHandlers.set(event, listener);
+          }
+          return process;
+        }) as never);
+      const offSpy = vi.spyOn(process, 'off').mockImplementation((() => process) as never);
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const connectSpy = vi
+        .spyOn(McpServer.prototype, 'connect')
+        .mockImplementation(async (transport) => {
+          capturedTransport = transport as { onclose?: () => void };
+          sawOnCloseBeforeConnect = typeof capturedTransport.onclose === 'function';
+        });
+      const closeSpy = vi.spyOn(McpServer.prototype, 'close').mockResolvedValue(undefined);
+      const destroySpy = vi.spyOn(OlxHttpClient.prototype, 'destroy').mockImplementation(() => {});
+
+      await startServer({ help: false, version: false, checkHealth: false, debug: false });
+
+      expect(connectSpy).toHaveBeenCalledTimes(1);
+      expect(sawOnCloseBeforeConnect).toBe(true);
+      expect(onSpy).toHaveBeenCalledWith('SIGINT', expect.any(Function));
+      expect(onSpy).toHaveBeenCalledWith('SIGTERM', expect.any(Function));
+
+      const sigintHandler = signalHandlers.get('SIGINT');
+      expect(sigintHandler).toBeDefined();
+
+      // Trigger SIGINT twice + transport.onclose() to verify re-entrancy guard
+      sigintHandler!();
+      sigintHandler!();
+      capturedTransport?.onclose?.();
+
+      await vi.waitFor(() => {
+        expect(exitSpy).toHaveBeenCalledWith(0);
+      });
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(destroySpy).toHaveBeenCalledTimes(1);
+      expect(offSpy).toHaveBeenCalledWith('SIGINT', sigintHandler);
+      expect(offSpy).toHaveBeenCalledWith('SIGTERM', signalHandlers.get('SIGTERM'));
+    });
+
+    it('destroys httpClient and exits 0 on SIGTERM even if server.close rejects', async () => {
+      const signalHandlers = new Map<string, () => void>();
+      vi.spyOn(process, 'on').mockImplementation(((event: string, listener: () => void) => {
+        if (event === 'SIGINT' || event === 'SIGTERM') {
+          signalHandlers.set(event, listener);
+        }
+        return process;
+      }) as never);
+      vi.spyOn(process, 'off').mockImplementation((() => process) as never);
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      vi.spyOn(McpServer.prototype, 'connect').mockResolvedValue(undefined);
+      vi.spyOn(McpServer.prototype, 'close').mockRejectedValue(new Error('close failed'));
+      const destroySpy = vi.spyOn(OlxHttpClient.prototype, 'destroy').mockImplementation(() => {});
+
+      await startServer({ help: false, version: false, checkHealth: false, debug: false });
+      signalHandlers.get('SIGTERM')!();
+
+      await vi.waitFor(() => {
+        expect(exitSpy).toHaveBeenCalledWith(0);
+      });
+      expect(destroySpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('shuts down gracefully on pre-connect transport.onclose without calling process.exit', async () => {
+      let capturedTransport: { onclose?: () => void } | undefined;
+      vi.spyOn(process, 'on').mockImplementation((() => process) as never);
+      const offSpy = vi.spyOn(process, 'off').mockImplementation((() => process) as never);
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      vi.spyOn(McpServer.prototype, 'connect').mockImplementation(async (transport) => {
+        capturedTransport = transport as { onclose?: () => void };
+      });
+      const closeSpy = vi.spyOn(McpServer.prototype, 'close').mockResolvedValue(undefined);
+      const destroySpy = vi.spyOn(OlxHttpClient.prototype, 'destroy').mockImplementation(() => {});
+
+      await startServer({ help: false, version: false, checkHealth: false, debug: false });
+      capturedTransport?.onclose?.();
+
+      await vi.waitFor(() => {
+        expect(destroySpy).toHaveBeenCalledTimes(1);
+      });
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(offSpy).toHaveBeenCalledWith('SIGINT', expect.any(Function));
+      expect(offSpy).toHaveBeenCalledWith('SIGTERM', expect.any(Function));
+      expect(exitSpy).not.toHaveBeenCalled();
+    });
   });
 
   describe('Subprocess Executions (node dist/index.js)', () => {
@@ -312,6 +459,24 @@ describe('Feature 23: CLI Entrypoint Options', () => {
         code: 1,
         stderr: expect.stringContaining("Error: Unknown option '--foo=bar'"),
       });
+    });
+
+    it('rejects missing/empty/invalid --tool-mode and --domain flags with exit code 1', async () => {
+      for (const args of [
+        ['--tool-mode'],
+        ['--tool-mode', '--check-health'],
+        ['--tool-mode='],
+        ['--tool-mode', 'invalid'],
+        ['--domain'],
+        ['--domain', '-v'],
+        ['--domain='],
+        ['--domain', 'olx.de'],
+      ]) {
+        await expect(execFileAsync(process.execPath, [DIST_INDEX, ...args])).rejects.toMatchObject({
+          code: 1,
+          stderr: expect.stringContaining('Error:'),
+        });
+      }
     });
   });
 });
