@@ -10,7 +10,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
-import type { MessagingService } from '../features/messaging.js';
+import type { MessagingService, SendMessageDryRunResult } from '../features/messaging.js';
+import type { NormalizedMessage } from '../types/domain.js';
 import { executeToolHandler } from './response.js';
 
 /**
@@ -20,29 +21,39 @@ export function registerMessagingTools(
   server: McpServer,
   messagingService: MessagingService
 ): void {
-  server.tool(
+  server.registerTool(
     'list_messages',
-    'List direct message conversation threads and unread counts for the authenticated OLX user. Note: on buyer-initiated threads where OLX Partner API does not expose seller metadata, interlocutorId/interlocutorName may be omitted (use listingId with get_listing_details to inspect seller info).',
     {
-      domain: z
-        .string()
-        .default(DEFAULT_DOMAIN)
-        .describe(
-          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
-        ),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(50)
-        .default(20)
-        .describe('Maximum number of threads to return (default: 20)'),
-      offset: z
-        .number()
-        .int()
-        .min(0)
-        .default(0)
-        .describe('Pagination offset (default: 0)'),
+      title: 'List Messages',
+      description:
+        'List direct message conversation threads and unread counts for the authenticated OLX user. Note: on buyer-initiated threads where OLX Partner API does not expose seller metadata, interlocutorId/interlocutorName may be omitted (use listingId with get_listing_details to inspect seller info).',
+      inputSchema: {
+        domain: z
+          .string()
+          .default(DEFAULT_DOMAIN)
+          .describe(
+            'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+          ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(20)
+          .describe('Maximum number of threads to return (default: 20)'),
+        offset: z
+          .number()
+          .int()
+          .min(0)
+          .default(0)
+          .describe('Pagination offset (default: 0)'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ domain, limit, offset }) =>
       executeToolHandler(() =>
@@ -50,35 +61,44 @@ export function registerMessagingTools(
       )
   );
 
-  server.tool(
+  server.registerTool(
     'read_thread',
-    'Read chronological messages within a specific OLX chat conversation thread.',
     {
-      thread_id: z
-        .string()
-        .min(1)
-        .describe(
-          'Conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (returned by send_message with listing_id)'
-        ),
-      domain: z
-        .string()
-        .default(DEFAULT_DOMAIN)
-        .describe(
-          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
-        ),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(100)
-        .default(50)
-        .describe('Maximum number of messages to fetch (default: 50)'),
-      offset: z
-        .number()
-        .int()
-        .min(0)
-        .default(0)
-        .describe('Pagination offset (default: 0)'),
+      title: 'Read Thread',
+      description: 'Read chronological messages within a specific OLX chat conversation thread.',
+      inputSchema: {
+        thread_id: z
+          .string()
+          .min(1)
+          .describe(
+            'Conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (returned by send_message with listing_id)'
+          ),
+        domain: z
+          .string()
+          .default(DEFAULT_DOMAIN)
+          .describe(
+            'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+          ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .default(50)
+          .describe('Maximum number of messages to fetch (default: 50)'),
+        offset: z
+          .number()
+          .int()
+          .min(0)
+          .default(0)
+          .describe('Pagination offset (default: 0)'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ thread_id, domain, limit, offset }) =>
       executeToolHandler(() =>
@@ -86,52 +106,80 @@ export function registerMessagingTools(
       )
   );
 
-  server.tool(
+  server.registerTool(
     'send_message',
-    'Send a direct message in an existing OLX conversation thread (thread_id) or initiate a new conversation on an offer (listing_id).',
     {
-      thread_id: z
-        .string()
-        .min(1)
-        .optional()
-        .describe(
-          'Existing conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (provide either thread_id or listing_id)'
-        ),
-      listing_id: z
-        .string()
-        .min(1)
-        .optional()
-        .describe(
-          'Offer numeric ID or full listing URL to message the seller on (provide either thread_id or listing_id)'
-        ),
-      text: z.string().min(1).max(4000).describe('Message text to send'),
-      domain: z
-        .string()
-        .default(DEFAULT_DOMAIN)
-        .describe(
-          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
-        ),
-      idempotency_key: z
-        .string()
-        .min(1)
-        .max(128)
-        .refine((val) => val.trim().length > 0, {
-          message: 'idempotency_key cannot be empty or whitespace-only.',
-        })
-        .optional()
-        .describe(
-          'Optional idempotency key (listing_id sends only; rejected when thread_id is set or whitespace-only) to deduplicate concurrent retries and resume incomplete post-create lookups, uncertain creates, or fallback sends. Process-local and bounded (5-minute TTL, max 100 entries; entries may be evicted sooner when full, after which retrying with the same key can send another message).'
-        ),
+      title: 'Send Message',
+      description:
+        'Send a direct message in an existing OLX conversation thread (thread_id) or initiate a new conversation on an offer (listing_id). Supports dry_run: true to validate and preview the send without executing any network call.',
+      inputSchema: {
+        thread_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Existing conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (provide either thread_id or listing_id)'
+          ),
+        listing_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Offer numeric ID or full listing URL to message the seller on (provide either thread_id or listing_id)'
+          ),
+        text: z.string().min(1).max(4000).describe('Message text to send'),
+        domain: z
+          .string()
+          .default(DEFAULT_DOMAIN)
+          .describe(
+            'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+          ),
+        idempotency_key: z
+          .string()
+          .min(1)
+          .max(128)
+          .refine((val) => val.trim().length > 0, {
+            message: 'idempotency_key cannot be empty or whitespace-only.',
+          })
+          .optional()
+          .describe(
+            'Optional idempotency key (listing_id sends only; rejected when thread_id is set or whitespace-only) to deduplicate concurrent retries and resume incomplete post-create lookups, uncertain creates, or fallback sends. Process-local and bounded (5-minute TTL, max 100 entries; entries may be evicted sooner when full, after which retrying with the same key can send another message).'
+          ),
+        dry_run: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            'When true, validates target, endpoint, and local auth status and returns a structured preview without sending any message or refreshing tokens.'
+          ),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
     },
-    async ({ thread_id, listing_id, text, domain, idempotency_key }) =>
-      executeToolHandler(() =>
-        messagingService.sendMessage({
+    async ({ thread_id, listing_id, text, domain, idempotency_key, dry_run }) =>
+      executeToolHandler<NormalizedMessage | SendMessageDryRunResult>(async () => {
+        const resolvedDomain = resolveSingleDomain(domain);
+        if (dry_run) {
+          return messagingService.previewSendMessage({
+            threadId: thread_id,
+            listingId: listing_id,
+            text,
+            domain: resolvedDomain,
+            idempotencyKey: idempotency_key,
+            dryRun: true,
+          });
+        }
+        return messagingService.sendMessage({
           threadId: thread_id,
           listingId: listing_id,
           text,
-          domain: resolveSingleDomain(domain),
+          domain: resolvedDomain,
           idempotencyKey: idempotency_key,
-        })
-      )
+        });
+      })
   );
 }

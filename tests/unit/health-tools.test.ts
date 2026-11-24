@@ -148,6 +148,45 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       expect(report.proxyUrl).toBeDefined();
       expect(report.proxyUrl).toContain('olxuser:***@proxy.acme.com:8080');
       expect(report.proxyUrl).not.toContain('mypassword123');
+      expect(clientWithProxy.getProxyUrl()).toBe(
+        'http://olxuser:mypassword123@proxy.acme.com:8080'
+      );
+    });
+
+    it('destroys internally created OlxHttpClient when options.httpClient is omitted, and preserves injected httpClient', async () => {
+      const destroySpy = vi.spyOn(OlxHttpClient.prototype, 'destroy');
+      try {
+        await performHealthCheck({ authStorage });
+        expect(destroySpy).toHaveBeenCalledTimes(1);
+
+        destroySpy.mockClear();
+        await performHealthCheck({ httpClient, authStorage });
+        expect(destroySpy).not.toHaveBeenCalled();
+      } finally {
+        destroySpy.mockRestore();
+      }
+    });
+
+    it('clears the probe timeout timer in finally when probeNetwork resolves early', async () => {
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data: [] }),
+      });
+
+      try {
+        const report = await performHealthCheck({
+          probeNetwork: true,
+          domain: 'olx.pl',
+          httpClient,
+          authStorage,
+        });
+        expect(report.status).toBe('ok');
+        expect(clearTimeoutSpy).toHaveBeenCalled();
+      } finally {
+        clearTimeoutSpy.mockRestore();
+      }
     });
   });
 

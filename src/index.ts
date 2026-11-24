@@ -11,11 +11,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { createOlxMcpServer, resolveToolMode, type OlxToolMode } from './server.js';
-import { performHealthCheck, SERVER_VERSION } from './tools/health.tools.js';
+import {
+  isSupportedDomain,
+  SUPPORTED_DOMAINS,
+  type OlxDomain,
+} from './config/domains.js';
+import type { OlxToolMode } from './config/tool-mode.js';
+import { createOlxMcpServer } from './server.js';
+import { performHealthCheck } from './tools/health.tools.js';
 import { logger } from './utils/logger.js';
+import { SERVER_VERSION } from './version.js';
 
 export * from './config/domains.js';
+export * from './config/tool-mode.js';
+export * from './version.js';
 export * from './types/domain.js';
 export * from './types/api.js';
 export * from './http/errors.js';
@@ -57,6 +66,34 @@ export interface CliArgs {
   probeNetwork?: boolean;
   /** Unrecognized or unsupported flags starting with '-' encountered during argument parsing. */
   unknownOptions?: string[];
+  /** Validation errors encountered while parsing option values (e.g. missing or invalid `--tool-mode` / `--domain`). */
+  validationErrors?: string[];
+}
+
+function addValidationError(args: CliArgs, message: string): void {
+  if (!args.validationErrors) {
+    args.validationErrors = [];
+  }
+  args.validationErrors.push(message);
+}
+
+function parseStrictToolMode(rawValue: string): OlxToolMode | null {
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'full') {
+    return 'full';
+  }
+  if (normalized === 'basic' || normalized === 'lite') {
+    return 'basic';
+  }
+  return null;
+}
+
+function parseStrictDomain(rawValue: string): OlxDomain | null {
+  const normalized = rawValue.trim().toLowerCase();
+  if (isSupportedDomain(normalized)) {
+    return normalized;
+  }
+  return null;
 }
 
 /**
@@ -86,20 +123,78 @@ export function parseCliArgs(argv: string[]): CliArgs {
       args.probeNetwork = true;
     } else if (arg === '--tool-mode') {
       const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
-        args.toolMode = resolveToolMode(next);
+      if (next === undefined || next.startsWith('-')) {
+        addValidationError(
+          args,
+          "Missing value for '--tool-mode'. Expected one of: full, basic, lite."
+        );
+      } else {
         i++;
+        const parsedMode = parseStrictToolMode(next);
+        if (!parsedMode) {
+          addValidationError(
+            args,
+            `Invalid value '${next}' for '--tool-mode'. Expected one of: full, basic, lite.`
+          );
+        } else {
+          args.toolMode = parsedMode;
+        }
       }
     } else if (arg.startsWith('--tool-mode=')) {
-      args.toolMode = resolveToolMode(arg.slice('--tool-mode='.length));
+      const rawValue = arg.slice('--tool-mode='.length);
+      if (!rawValue.trim()) {
+        addValidationError(
+          args,
+          "Missing value for '--tool-mode'. Expected one of: full, basic, lite."
+        );
+      } else {
+        const parsedMode = parseStrictToolMode(rawValue);
+        if (!parsedMode) {
+          addValidationError(
+            args,
+            `Invalid value '${rawValue}' for '--tool-mode'. Expected one of: full, basic, lite.`
+          );
+        } else {
+          args.toolMode = parsedMode;
+        }
+      }
     } else if (arg === '--domain') {
       const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
-        args.domain = next;
+      if (next === undefined || next.startsWith('-')) {
+        addValidationError(
+          args,
+          `Missing value for '--domain'. Supported domains: ${SUPPORTED_DOMAINS.join(', ')}.`
+        );
+      } else {
         i++;
+        const parsedDomain = parseStrictDomain(next);
+        if (!parsedDomain) {
+          addValidationError(
+            args,
+            `Invalid value '${next}' for '--domain'. Supported domains: ${SUPPORTED_DOMAINS.join(', ')}.`
+          );
+        } else {
+          args.domain = parsedDomain;
+        }
       }
     } else if (arg.startsWith('--domain=')) {
-      args.domain = arg.slice('--domain='.length);
+      const rawValue = arg.slice('--domain='.length);
+      if (!rawValue.trim()) {
+        addValidationError(
+          args,
+          `Missing value for '--domain'. Supported domains: ${SUPPORTED_DOMAINS.join(', ')}.`
+        );
+      } else {
+        const parsedDomain = parseStrictDomain(rawValue);
+        if (!parsedDomain) {
+          addValidationError(
+            args,
+            `Invalid value '${rawValue}' for '--domain'. Supported domains: ${SUPPORTED_DOMAINS.join(', ')}.`
+          );
+        } else {
+          args.domain = parsedDomain;
+        }
+      }
     } else if (arg.startsWith('-')) {
       if (!args.unknownOptions) {
         args.unknownOptions = [];
@@ -166,6 +261,14 @@ export async function handleCliCommand(args: CliArgs): Promise<number | null> {
     return 1;
   }
 
+  if (args.validationErrors && args.validationErrors.length > 0) {
+    const validationErr = args.validationErrors[0]!;
+    process.stderr.write(
+      `Error: ${validationErr}\nSee --help for a list of available options.\n`
+    );
+    return 1;
+  }
+
   if (args.help) {
     console.log(formatHelpText());
     return 0;
@@ -190,7 +293,8 @@ export async function handleCliCommand(args: CliArgs): Promise<number | null> {
 }
 
 /**
- * Bootstraps the MCP server over standard input/output (`StdioServerTransport`).
+ * Bootstraps the MCP server over standard input/output (`StdioServerTransport`)
+ * and wires re-entrant graceful shutdown on `SIGINT`, `SIGTERM`, and transport close.
  */
 export async function startServer(args: CliArgs = parseCliArgs([])): Promise<void> {
   if (args.debug) {
@@ -200,10 +304,55 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
     process.env.OLX_TOOL_MODE = args.toolMode;
   }
 
-  const { server, toolMode } = createOlxMcpServer({ toolMode: args.toolMode });
+  const { server, toolMode, httpClient } = createOlxMcpServer({ toolMode: args.toolMode });
   const transport = new StdioServerTransport();
 
-  await server.connect(transport);
+  let shuttingDown = false;
+  const onSigint = (): void => {
+    void shutdown('SIGINT', true);
+  };
+  const onSigterm = (): void => {
+    void shutdown('SIGTERM', true);
+  };
+
+  const shutdown = async (reason: string, exitProcess: boolean): Promise<void> => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+
+    logger.info(`Shutting down olx-mcp-light (${reason})`);
+    try {
+      await server.close();
+    } catch (error) {
+      logger.warn('Error closing MCP server during shutdown', error);
+    }
+    httpClient.destroy();
+
+    if (exitProcess) {
+      process.exit(0);
+    }
+  };
+
+  // Attach to protocol-level onclose so Protocol.connect() never replaces it and closing the transport runs cleanup.
+  server.server.onclose = () => {
+    void shutdown('transport_close', false);
+  };
+
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+
+  try {
+    await server.connect(transport);
+  } catch (error) {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    httpClient.destroy();
+    throw error;
+  }
+
   logger.info(`olx-mcp-light server started on stdio transport (mode: ${toolMode})`);
 }
 
@@ -218,7 +367,10 @@ export const main = startServer;
 export async function runCli(argv: string[] = process.argv.slice(2)): Promise<number | void> {
   const args = parseCliArgs(argv);
 
-  if (args.unknownOptions && args.unknownOptions.length > 0) {
+  if (
+    (args.unknownOptions && args.unknownOptions.length > 0) ||
+    (args.validationErrors && args.validationErrors.length > 0)
+  ) {
     const exitCode = await handleCliCommand(args);
     return exitCode ?? 1;
   }
@@ -237,6 +389,13 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
 
   await startServer(args);
 }
+
+const DIRECT_EXECUTION_BASENAMES = new Set([
+  'olx-mcp-light',
+  'olx-mcp-light.js',
+  'olx-mcp-light.cmd',
+  'olx-mcp-light.ps1',
+]);
 
 function normalizeExecutionPath(filePath: string): string {
   const resolved = path.resolve(filePath);
@@ -261,13 +420,8 @@ export function isDirectExecution(): boolean {
   try {
     const currentFile = normalizeExecutionPath(fileURLToPath(import.meta.url));
     const entryFile = normalizeExecutionPath(entryArg);
-    const entryLower = entryFile.toLowerCase();
-    return (
-      currentFile === entryFile ||
-      entryLower.endsWith('olx-mcp-light') ||
-      entryLower.endsWith('olx-mcp-light.js') ||
-      entryLower.endsWith('olx-mcp-light.cmd')
-    );
+    const entryBasename = path.basename(entryFile).toLowerCase();
+    return currentFile === entryFile || DIRECT_EXECUTION_BASENAMES.has(entryBasename);
   } catch {
     return false;
   }

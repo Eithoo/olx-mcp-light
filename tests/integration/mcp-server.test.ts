@@ -92,7 +92,71 @@ describe('MCP Server Integration Tests', () => {
         expect(tool.description).toBeDefined();
         expect(tool.description?.length).toBeGreaterThan(10);
         expect(tool.inputSchema).toBeDefined();
+        expect(tool.annotations).toBeDefined();
       }
+
+      const byName = new Map(response.tools.map((tool) => [tool.name, tool]));
+      const readOnlyNetwork = {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      };
+      for (const name of [
+        'search_listings_basic',
+        'search_listings',
+        'get_listing_details',
+        'get_seller_listings',
+        'list_favorites',
+        'list_messages',
+        'read_thread',
+        'check_health',
+      ]) {
+        expect(byName.get(name)?.annotations).toMatchObject(readOnlyNetwork);
+      }
+
+      expect(byName.get('get_auth_status')?.annotations).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+      expect(byName.get('login_start')?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      });
+      expect(byName.get('login_complete')?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      });
+      expect(byName.get('logout')?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+      expect(byName.get('add_favorite')?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      });
+      expect(byName.get('remove_favorite')?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      });
+      expect(byName.get('send_message')?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      });
     });
 
     it('registers only search_listings_basic and get_listing_details when toolMode is "basic"', async () => {
@@ -368,6 +432,47 @@ describe('MCP Server Integration Tests', () => {
       };
       expect(errorData.error).toBe(true);
       expect(errorData.code).toBe('OLX_AUTH_ERROR');
+    });
+
+    it('executes send_message with dry_run: true without making network requests', async () => {
+      const result = await client.callTool({
+        name: 'send_message',
+        arguments: {
+          listing_id: 'https://www.olx.pt/d/anuncio/thinkpad-ID123-iid-998877.html',
+          text: 'Is this still available?',
+          dry_run: true,
+        },
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockRequester).not.toHaveBeenCalled();
+
+      const content = result.content as Array<{ type: string; text: string }>;
+      const preview = JSON.parse(content[0]!.text) as {
+        dryRun: boolean;
+        domain: string;
+        targetType: string;
+        targetId: string;
+        endpoint: string;
+        messageText: string;
+        authenticated: boolean;
+        supportsAuth: boolean;
+        readyToSend: boolean;
+        warnings: string[];
+      };
+
+      expect(preview).toMatchObject({
+        dryRun: true,
+        domain: 'olx.pt',
+        targetType: 'listing',
+        targetId: '998877',
+        endpoint: 'https://api.chat.olx.pt/api/conversations',
+        messageText: 'Is this still available?',
+        authenticated: false,
+        supportsAuth: true,
+        readyToSend: false,
+      });
+      expect(preview.warnings.length).toBeGreaterThan(0);
     });
 
     it('executes multi-region search_listings with currency conversion (max_price: 400 PLN) and include_images: true', async () => {

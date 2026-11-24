@@ -20,29 +20,38 @@ export function registerFavoritesTools(
   server: McpServer,
   favoritesService: FavoritesService
 ): void {
-  server.tool(
+  server.registerTool(
     'list_favorites',
-    "List the authenticated user's observed/favorited OLX listings.",
     {
-      domain: z
-        .string()
-        .default(DEFAULT_DOMAIN)
-        .describe(
-          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
-        ),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(50)
-        .default(20)
-        .describe('Maximum number of observed listings to return (default: 20)'),
-      offset: z
-        .number()
-        .int()
-        .min(0)
-        .default(0)
-        .describe('Pagination offset (default: 0)'),
+      title: 'List Favorites',
+      description: "List the authenticated user's observed/favorited OLX listings.",
+      inputSchema: {
+        domain: z
+          .string()
+          .default(DEFAULT_DOMAIN)
+          .describe(
+            'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+          ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(20)
+          .describe('Maximum number of observed listings to return (default: 20)'),
+        offset: z
+          .number()
+          .int()
+          .min(0)
+          .default(0)
+          .describe('Pagination offset (default: 0)'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ domain, limit, offset }) =>
       executeToolHandler(() =>
@@ -50,20 +59,29 @@ export function registerFavoritesTools(
       )
   );
 
-  server.tool(
+  server.registerTool(
     'add_favorite',
-    "Add an OLX listing to the authenticated user's favorites watchlist.",
     {
-      listing_id: z
-        .string()
-        .min(1)
-        .describe('Numeric listing ID or full OLX listing URL to add to favorites'),
-      domain: z
-        .string()
-        .default(DEFAULT_DOMAIN)
-        .describe(
-          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
-        ),
+      title: 'Add Favorite',
+      description: "Add an OLX listing to the authenticated user's favorites watchlist.",
+      inputSchema: {
+        listing_id: z
+          .string()
+          .min(1)
+          .describe('Numeric listing ID or full OLX listing URL to add to favorites'),
+        domain: z
+          .string()
+          .default(DEFAULT_DOMAIN)
+          .describe(
+            'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+          ),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ listing_id, domain }) =>
       executeToolHandler(() =>
@@ -71,20 +89,29 @@ export function registerFavoritesTools(
       )
   );
 
-  server.tool(
+  server.registerTool(
     'remove_favorite',
-    "Remove an OLX listing from the authenticated user's favorites watchlist.",
     {
-      listing_id: z
-        .string()
-        .min(1)
-        .describe('Numeric listing ID or full OLX listing URL to remove from favorites'),
-      domain: z
-        .string()
-        .default(DEFAULT_DOMAIN)
-        .describe(
-          'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
-        ),
+      title: 'Remove Favorite',
+      description: "Remove an OLX listing from the authenticated user's favorites watchlist.",
+      inputSchema: {
+        listing_id: z
+          .string()
+          .min(1)
+          .describe('Numeric listing ID or full OLX listing URL to remove from favorites'),
+        domain: z
+          .string()
+          .default(DEFAULT_DOMAIN)
+          .describe(
+            'OLX marketplace domain or country code/name (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+          ),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     },
     async ({ listing_id, domain }) =>
       executeToolHandler(() =>

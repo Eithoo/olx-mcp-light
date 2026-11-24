@@ -36,6 +36,24 @@ export interface SendMessageOptions {
   readonly text: string;
   readonly domain?: OlxDomain | undefined;
   readonly idempotencyKey?: string | undefined;
+  readonly dryRun?: boolean | undefined;
+}
+
+/**
+ * Structured preview returned by `send_message` when `dry_run: true` without sending any network request.
+ */
+export interface SendMessageDryRunResult {
+  readonly dryRun: true;
+  readonly domain: OlxDomain;
+  readonly targetType: 'listing' | 'thread';
+  readonly targetId: string;
+  readonly endpoint: string;
+  readonly messageText: string;
+  readonly idempotencyKey?: string;
+  readonly authenticated: boolean;
+  readonly supportsAuth: boolean;
+  readonly readyToSend: boolean;
+  readonly warnings: string[];
 }
 
 /**
@@ -259,6 +277,37 @@ function extractPayloadError(payload: unknown): unknown {
   return payload && typeof payload === 'object' && 'error' in payload
     ? (payload as { error?: unknown }).error
     : undefined;
+}
+
+/**
+ * Validates that a candidate offer identifier is a safe positive decimal integer string.
+ */
+function validateNumericOfferId(
+  rawOfferId: string | number,
+  displayListingId: string
+): { trimmedOfferId: string; numericOfferId: number } {
+  const trimmedOfferId = String(rawOfferId).trim();
+  const numericOfferId = Number(trimmedOfferId);
+  if (
+    !/^\d+$/.test(trimmedOfferId) ||
+    !Number.isSafeInteger(numericOfferId) ||
+    numericOfferId <= 0
+  ) {
+    throw new OlxError(
+      `Invalid listing ID "${displayListingId}" for starting a conversation.`,
+      'INVALID_PARAMETERS'
+    );
+  }
+  return { trimmedOfferId, numericOfferId };
+}
+
+interface ValidatedSendMessageInput {
+  cleanThreadId?: string | undefined;
+  cleanListingId?: string | undefined;
+  cleanText: string;
+  targetDomain: OlxDomain;
+  cleanIdempotencyKey?: string | undefined;
+  dryRun: boolean;
 }
 
 /**
@@ -528,19 +577,19 @@ export class MessagingService {
   }
 
   /**
-   * Sends a direct text message either in an existing conversation thread (`threadId`)
-   * or by initiating/continuing a conversation on an offer (`listingId` or listing URL).
+   * Validates and normalizes `sendMessage` / `previewSendMessage` inputs.
    */
-  public async sendMessage(
+  private validateSendMessageInput(
     threadIdOrOptions: string | SendMessageOptions,
     text?: string,
     domain: OlxDomain = DEFAULT_DOMAIN
-  ): Promise<NormalizedMessage> {
+  ): ValidatedSendMessageInput {
     const isLegacyArgs = typeof threadIdOrOptions === 'string';
     const rawThreadId = isLegacyArgs ? threadIdOrOptions : threadIdOrOptions.threadId;
     const rawListingId = isLegacyArgs ? undefined : threadIdOrOptions.listingId;
     const rawText = isLegacyArgs ? (text ?? '') : threadIdOrOptions.text;
     const targetDomain = isLegacyArgs ? domain : (threadIdOrOptions.domain ?? DEFAULT_DOMAIN);
+    const dryRun = isLegacyArgs ? false : Boolean(threadIdOrOptions.dryRun);
 
     const cleanText = rawText.trim();
     if (!cleanText) {
@@ -576,15 +625,163 @@ export class MessagingService {
       );
     }
 
-    if (cleanThreadId) {
-      return this.sendToExistingThread(cleanThreadId, cleanText, targetDomain);
+    return {
+      cleanThreadId,
+      cleanListingId,
+      cleanText,
+      targetDomain,
+      cleanIdempotencyKey,
+      dryRun,
+    };
+  }
+
+  /**
+   * Parses a listing ID or OLX HTTPS URL into target domain, resolution target, and embedded numeric ID.
+   */
+  private parseListingTarget(
+    cleanListingId: string,
+    defaultDomain: OlxDomain
+  ): { effectiveDomain: OlxDomain; resolveTarget: string; rawDirectId?: string | undefined } {
+    const parsed = parseListingIdOrUrl(cleanListingId);
+    const looksLikeHttpUrl = /^https?:\/\//i.test(cleanListingId);
+    if (parsed.url || looksLikeHttpUrl) {
+      const validated = validateOlxHttpsUrl(parsed.url ?? cleanListingId);
+      const validatedUrl = new URL(validated.url);
+      const cleanPathnameUrl = `${validatedUrl.origin}${validatedUrl.pathname}`;
+      return {
+        effectiveDomain: validated.domain,
+        resolveTarget: cleanPathnameUrl,
+        rawDirectId: parseListingIdOrUrl(cleanPathnameUrl).numericId,
+      };
+    }
+
+    return {
+      effectiveDomain: defaultDomain,
+      resolveTarget: cleanListingId,
+      rawDirectId: parsed.numericId,
+    };
+  }
+
+  /**
+   * Builds a strictly read-only dry-run preview of a direct message without refreshing tokens,
+   * making network requests, or reading/mutating idempotency caches.
+   */
+  public async previewSendMessage(options: SendMessageOptions): Promise<SendMessageDryRunResult> {
+    const validated = this.validateSendMessageInput({ ...options, dryRun: true });
+    return this.executePreviewSendMessage(validated);
+  }
+
+  private async executePreviewSendMessage(
+    validated: ValidatedSendMessageInput
+  ): Promise<SendMessageDryRunResult> {
+    const warnings: string[] = [];
+    let effectiveDomain: OlxDomain = validated.targetDomain;
+    let targetType: 'listing' | 'thread';
+    let targetId: string;
+    let endpoint: string;
+
+    if (validated.cleanThreadId) {
+      targetType = 'thread';
+      targetId = validated.cleanThreadId;
+      endpoint = isUuidThreadId(validated.cleanThreadId)
+        ? `https://api.chat.${effectiveDomain}/api/conversations/${encodeURIComponent(validated.cleanThreadId)}/messages`
+        : `${getDomainConfig(effectiveDomain).baseUrl}/api/partner/threads/${encodeURIComponent(validated.cleanThreadId)}/messages`;
+    } else {
+      targetType = 'listing';
+      const parsedTarget = this.parseListingTarget(validated.cleanListingId!, validated.targetDomain);
+      effectiveDomain = parsedTarget.effectiveDomain;
+
+      if (parsedTarget.rawDirectId) {
+        const validatedOffer = validateNumericOfferId(
+          parsedTarget.rawDirectId,
+          validated.cleanListingId!
+        );
+        targetId = validatedOffer.trimmedOfferId;
+      } else {
+        targetId = parsedTarget.resolveTarget;
+        warnings.push(
+          'Offer numeric ID is not directly embedded in listing_id and will be resolved from OLX during an actual send.'
+        );
+      }
+
+      endpoint = `https://api.chat.${effectiveDomain}/api/conversations`;
+    }
+
+    const domainConfig = getDomainConfig(effectiveDomain);
+    const supportsAuth = domainConfig.supportsAuth;
+    if (!supportsAuth) {
+      warnings.push(`Authenticated messaging is not supported for domain "${effectiveDomain}".`);
+    }
+
+    const authStatus = await this.authManager.getAuthStatus(effectiveDomain);
+    const authenticated = authStatus.authenticated;
+    if (supportsAuth && !authenticated) {
+      warnings.push(
+        `Not authenticated for ${effectiveDomain}. Run login_start and login_complete before sending.`
+      );
+    } else if (supportsAuth && authenticated && authStatus.isExpired && authStatus.hasRefreshToken) {
+      warnings.push(
+        `Access token for ${effectiveDomain} is expired and will be refreshed using the stored refresh token on actual send.`
+      );
+    }
+
+    return {
+      dryRun: true,
+      domain: effectiveDomain,
+      targetType,
+      targetId,
+      endpoint,
+      messageText: validated.cleanText,
+      ...(validated.cleanIdempotencyKey ? { idempotencyKey: validated.cleanIdempotencyKey } : {}),
+      authenticated,
+      supportsAuth,
+      readyToSend: supportsAuth && authenticated,
+      warnings,
+    };
+  }
+
+  /**
+   * Sends a direct text message either in an existing conversation thread (`threadId`)
+   * or by initiating/continuing a conversation on an offer (`listingId` or listing URL).
+   */
+  public async sendMessage(
+    threadId: string,
+    text: string,
+    domain?: OlxDomain
+  ): Promise<NormalizedMessage>;
+  public async sendMessage(
+    options: SendMessageOptions & { dryRun: true }
+  ): Promise<SendMessageDryRunResult>;
+  public async sendMessage(
+    options: SendMessageOptions & { dryRun?: false | undefined }
+  ): Promise<NormalizedMessage>;
+  public async sendMessage(
+    options: SendMessageOptions
+  ): Promise<NormalizedMessage | SendMessageDryRunResult>;
+  public async sendMessage(
+    threadIdOrOptions: string | SendMessageOptions,
+    text?: string,
+    domain: OlxDomain = DEFAULT_DOMAIN
+  ): Promise<NormalizedMessage | SendMessageDryRunResult> {
+    const validated = this.validateSendMessageInput(threadIdOrOptions, text, domain);
+
+    if (validated.dryRun) {
+      return this.executePreviewSendMessage(validated);
+    }
+
+    if (validated.cleanThreadId) {
+      return this.sendToExistingThread(
+        validated.cleanThreadId,
+        validated.cleanText,
+        validated.targetDomain
+      );
     }
 
     return this.sendToListingConversation(
-      cleanListingId!,
-      cleanText,
-      targetDomain,
-      cleanIdempotencyKey
+      validated.cleanListingId!,
+      validated.cleanText,
+      validated.targetDomain,
+      validated.cleanIdempotencyKey
     );
   }
 
@@ -679,51 +876,25 @@ export class MessagingService {
     domain: OlxDomain,
     idempotencyKey?: string
   ): Promise<NormalizedMessage> {
-    const parsed = parseListingIdOrUrl(cleanListingId);
-    const looksLikeHttpUrl = /^https?:\/\//i.test(cleanListingId);
-    let effectiveDomain = domain;
-    let resolveTarget = cleanListingId;
-    let pathnameNumericId: string | undefined;
+    const { effectiveDomain, resolveTarget, rawDirectId } = this.parseListingTarget(
+      cleanListingId,
+      domain
+    );
 
-    if (parsed.url || looksLikeHttpUrl) {
-      const validated = validateOlxHttpsUrl(parsed.url ?? cleanListingId);
-      effectiveDomain = validated.domain;
-      const validatedUrl = new URL(validated.url);
-      const cleanPathnameUrl = `${validatedUrl.origin}${validatedUrl.pathname}`;
-      resolveTarget = cleanPathnameUrl;
-      pathnameNumericId = parseListingIdOrUrl(cleanPathnameUrl).numericId;
-    }
-
-    const validateNumericOffer = (
-      rawOfferId: string | number
-    ): { trimmedOfferId: string; numericOfferId: number } => {
-      const trimmedOfferId = String(rawOfferId).trim();
-      const numericOfferId = Number(trimmedOfferId);
-      if (
-        !/^\d+$/.test(trimmedOfferId) ||
-        !Number.isSafeInteger(numericOfferId) ||
-        numericOfferId <= 0
-      ) {
-        throw new OlxError(
-          `Invalid listing ID "${cleanListingId}" for starting a conversation.`,
-          'INVALID_PARAMETERS'
-        );
-      }
-      return { trimmedOfferId, numericOfferId };
-    };
-
-    const rawDirectId = parsed.url || looksLikeHttpUrl ? pathnameNumericId : parsed.numericId;
-    const initialOfferId = rawDirectId ? validateNumericOffer(rawDirectId) : undefined;
+    const initialOfferId = rawDirectId
+      ? validateNumericOfferId(rawDirectId, cleanListingId)
+      : undefined;
     const initiatedGeneration =
       typeof this.authManager.getCredentialGeneration === 'function'
         ? this.authManager.getCredentialGeneration(effectiveDomain)
         : 0;
     const resolvedOffer =
       initialOfferId ??
-      validateNumericOffer(
+      validateNumericOfferId(
         await this.adapterRegistry
           .getAdapter(effectiveDomain)
-          .resolveOfferId(resolveTarget, effectiveDomain)
+          .resolveOfferId(resolveTarget, effectiveDomain),
+        cleanListingId
       );
     if (
       !initialOfferId &&

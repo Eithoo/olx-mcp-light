@@ -1005,6 +1005,13 @@ export class OlxHttpClient {
   }
 
   /**
+   * Returns the configured proxy URL, if any.
+   */
+  public getProxyUrl(): string | undefined {
+    return this.proxyUrl;
+  }
+
+  /**
    * Destroys persistent HTTP and HTTPS agents, closing open sockets and timers.
    */
   public destroy(): void {

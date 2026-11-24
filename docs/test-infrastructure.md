@@ -66,7 +66,7 @@ The automated test suite is structured across four distinct verification tiers:
 | Test Runner | Vitest | ^5.0.5 | Native ESM unit and integration test runner |
 | Assertion Library | Vitest (`expect`) | ^5.0.5 | BDD assertion library with deep object matching |
 | Mocking Utility | Vitest (`vi.fn()`, `vi.spyOn()`) | ^5.0.5 | Requester mocking and function call spying |
-| Protocol Transport | `@modelcontextprotocol/sdk` | ^1.10.2 | MCP Client / Server in-memory communication |
+| Protocol Transport | `@modelcontextprotocol/sdk` | ^1.23.0 | MCP Client / Server in-memory communication |
 | Schema Validation | Zod | ^4.6.7 | Input contract schema validation |
 | Type Checking | TypeScript (`tsc`) | ^5.9.3 | Static verification of interfaces and types |
 
@@ -74,7 +74,7 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **669 tests across 25 test files** organized into unit and integration directories:
+The test suite encompasses **680 tests across 25 test files** organized into unit and integration directories:
 
 ```
 olx-mcp-light/
