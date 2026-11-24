@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,16 @@ import { AtlasV1Adapter } from '../../src/adapters/atlas-v1.js';
 import { AuthManager } from '../../src/auth/manager.js';
 import { parseCallbackInput } from '../../src/auth/pkce.js';
 import { AuthStorage } from '../../src/auth/storage.js';
-import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
+import {
+  createSafeDnsLookup,
+  DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  OlxHttpClient,
+  validateImageUrl,
+  validateResolvedHostIps,
+  type DnsLookupFn,
+  type HttpRequester,
+} from '../../src/http/client.js';
 import { OlxApiError, OlxAuthError, OlxError } from '../../src/http/errors.js';
 import { isDirectExecution } from '../../src/index.js';
 import { getEnvExchangeRatesFromPln } from '../../src/utils/currency.js';
@@ -381,6 +391,480 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
 
       process.argv[1] = '/tmp/unrelated-runner.js';
       expect(isDirectExecution()).toBe(false);
+    });
+  });
+
+  describe('Image SSRF Validation, Size Caps & Session Tokens (src/http/client.ts)', () => {
+    it('exports default response and image byte caps', () => {
+      expect(DEFAULT_MAX_RESPONSE_BYTES).toBe(10 * 1024 * 1024);
+      expect(DEFAULT_MAX_IMAGE_BYTES).toBe(5 * 1024 * 1024);
+    });
+
+    it('accepts valid HTTPS CDN image URLs across OLX/partner CDNs and port 443', () => {
+      const validUrls = [
+        'https://img.olx.pl/v1/files/abc-1000x700.jpg',
+        'https://ireland.apollo.olxcdn.com/v1/files/xyz/image;s=1000x700',
+        'https://otomotopl-imagestorage.akamaized.net/images/123.webp',
+        'https://apollo-singapore.akamaized.net:443/v1/files/img/image',
+        'https://93.184.216.34/cdn/photo.jpg',
+        'https://[2606:4700:4700::1111]/cdn/photo.jpg',
+        'https://[2001:4860:4860::8888]/cdn/photo.jpg',
+      ];
+      for (const raw of validUrls) {
+        expect(validateImageUrl(raw).protocol).toBe('https:');
+      }
+    });
+
+    it('rejects non-HTTPS, credentialed, custom-port, internal hostname, and non-global/reserved IP image URLs', () => {
+      const unsafeUrls = [
+        '',
+        'not-a-url',
+        'http://img.olx.pl/photo.jpg',
+        'file:///etc/passwd',
+        'https://user:pass@img.olx.pl/photo.jpg',
+        'https://img.olx.pl:8443/photo.jpg',
+        'https://localhost/photo.jpg',
+        'https://sub.localhost/photo.jpg',
+        'https://printer.local/photo.jpg',
+        'https://metadata.internal/photo.jpg',
+        'https://0.0.0.0/photo.jpg',
+        'https://10.0.0.1/photo.jpg',
+        'https://100.64.0.1/photo.jpg',
+        'https://100.127.255.254/photo.jpg',
+        'https://127.0.0.1/photo.jpg',
+        'https://169.254.169.254/latest/meta-data/',
+        'https://172.16.0.1/photo.jpg',
+        'https://172.31.255.254/photo.jpg',
+        'https://192.0.0.1/photo.jpg',
+        'https://192.0.2.1/photo.jpg',
+        'https://192.88.99.1/photo.jpg',
+        'https://192.168.1.10/photo.jpg',
+        'https://198.18.0.1/photo.jpg',
+        'https://198.51.100.1/photo.jpg',
+        'https://203.0.113.1/photo.jpg',
+        'https://224.0.0.1/photo.jpg',
+        'https://255.255.255.255/photo.jpg',
+        'https://[::]/photo.jpg',
+        'https://[::1]/photo.jpg',
+        'https://[64:ff9b::1]/photo.jpg',
+        'https://[100::1]/photo.jpg',
+        'https://[2001:db8::1]/photo.jpg',
+        'https://[fc00::1]/photo.jpg',
+        'https://[fd12:3456::1]/photo.jpg',
+        'https://[fe80::1]/photo.jpg',
+        'https://[fec0::1]/photo.jpg',
+        'https://[ff02::1]/photo.jpg',
+        'https://[::ffff:127.0.0.1]/photo.jpg',
+        'https://[::ffff:169.254.169.254]/photo.jpg',
+      ];
+
+      for (const bad of unsafeUrls) {
+        expect(() => validateImageUrl(bad)).toThrow(OlxError);
+      }
+    });
+
+    it('rejects unsafe image URLs in fetchImageAsBase64 before invoking requester', async () => {
+      const mockRequester = vi.fn<HttpRequester>();
+      const client = new OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0 });
+      try {
+        await expect(
+          client.fetchImageAsBase64('https://169.254.169.254/latest/meta-data/', 'olx.pl')
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        await expect(
+          client.fetchImageAsBase64('http://img.olx.pl/photo.jpg', 'olx.pl')
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(mockRequester).not.toHaveBeenCalled();
+      } finally {
+        client.destroy();
+      }
+    });
+
+    it('passes stable per-domain sessionToken objects and clears them on destroy()', async () => {
+      const mockRequester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const client = new OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0 });
+
+      await client.requestText({ url: 'https://www.olx.pl/api/v1/offers/', domain: 'olx.pl' });
+      await client.requestText({ url: 'https://www.olx.pl/api/v1/offers/', domain: 'olx.pl' });
+      await client.requestText({ url: 'https://www.olx.ro/api/v1/offers/', domain: 'olx.ro' });
+
+      const plToken1 = mockRequester.mock.calls[0]![0].sessionToken;
+      const plToken2 = mockRequester.mock.calls[1]![0].sessionToken;
+      const roToken = mockRequester.mock.calls[2]![0].sessionToken;
+
+      expect(plToken1).toBeTypeOf('object');
+      expect(plToken1).toBe(plToken2);
+      expect(plToken1).not.toBe(roToken);
+
+      client.destroy();
+      await client.requestText({ url: 'https://www.olx.pl/api/v1/offers/', domain: 'olx.pl' });
+      const plTokenAfterDestroy = mockRequester.mock.calls[3]![0].sessionToken;
+      expect(plTokenAfterDestroy).not.toBe(plToken1);
+    });
+
+    it('enforces maxResponseBytes and maxImageBytes post-response on Content-Length and body size', async () => {
+      const mockRequester = vi.fn<HttpRequester>();
+      const client = new OlxHttpClient({
+        requester: mockRequester,
+        baseRetryDelayMs: 0,
+        maxResponseBytes: 100,
+        maxImageBytes: 50,
+      });
+
+      try {
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json', 'content-length': '200' },
+          body: '{}',
+        });
+        await expect(
+          client.requestText({ url: 'https://www.olx.pl/api/v1/offers/' })
+        ).rejects.toThrow(OlxApiError);
+
+        // Multi-byte UTF-8 payload: 40 Polish 'ą' chars = 80 bytes <= 100; 60 'ą' chars = 120 bytes > 100
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/plain' },
+          body: 'ą'.repeat(60),
+        });
+        await expect(
+          client.requestText({ url: 'https://www.olx.pl/api/v1/offers/' })
+        ).rejects.toThrow(OlxApiError);
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'image/jpeg' },
+          body: '',
+          rawBody: Buffer.alloc(64, 0xff),
+        });
+        await expect(
+          client.fetchImageAsBase64('https://img.olx.pl/large-photo.jpg', 'olx.pl')
+        ).rejects.toThrow(OlxApiError);
+
+        // Retries transient 503 even if oversized on first attempt, and permits 304 with large Content-Length
+        mockRequester
+          .mockResolvedValueOnce({
+            statusCode: 503,
+            headers: { 'content-type': 'text/plain', 'content-length': '5000', 'retry-after': '0' },
+            body: 'Service Unavailable',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: '{"ok":true}',
+          });
+        const recovered = await client.requestText({
+          url: 'https://www.olx.pl/api/v1/offers/',
+          maxRetries: 1,
+        });
+        expect(recovered.statusCode).toBe(200);
+
+        mockRequester.mockResolvedValueOnce({
+          statusCode: 304,
+          headers: { 'content-length': '5000' },
+          body: '',
+        });
+        const notModified = await client.requestText({
+          url: 'https://www.olx.pl/api/v1/offers/',
+        });
+        expect(notModified.statusCode).toBe(304);
+      } finally {
+        client.destroy();
+      }
+    });
+
+    it('enforces public-IP DNS checks in createSafeDnsLookup and validateResolvedHostIps', async () => {
+      const makeMockLookup =
+        (result: string | Array<{ address: string; family: number }>): DnsLookupFn =>
+        ((_host: string, _opts: unknown, cb: (...args: unknown[]) => void) => {
+          if (Array.isArray(result)) {
+            cb(null, result);
+          } else {
+            cb(null, result, result.includes(':') ? 6 : 4);
+          }
+        }) as unknown as DnsLookupFn;
+
+      const blockedIps = [
+        '127.0.0.1',
+        '10.0.0.5',
+        '169.254.169.254',
+        '192.0.2.1',
+        '192.168.1.1',
+        '198.51.100.1',
+        '203.0.113.1',
+        '::1',
+        '100::1',
+        '2001:db8::1',
+        'fc00::1',
+        'fe80::1',
+        '::ffff:127.0.0.1',
+      ];
+      for (const ip of blockedIps) {
+        const safeSingle = createSafeDnsLookup(makeMockLookup(ip));
+        await expect(
+          new Promise((resolve, reject) => {
+            safeSingle('cdn.example.com', { family: 0 }, (err, address) => {
+              if (err) reject(err);
+              else resolve(address);
+            });
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        const safeAll = createSafeDnsLookup(
+          makeMockLookup([
+            { address: '93.184.216.34', family: 4 },
+            { address: ip, family: ip.includes(':') ? 6 : 4 },
+          ])
+        );
+        await expect(
+          new Promise((resolve, reject) => {
+            safeAll('cdn.example.com', { all: true }, (err, addresses) => {
+              if (err) reject(err);
+              else resolve(addresses);
+            });
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+        await expect(
+          validateResolvedHostIps('https://cdn.example.com/photo.jpg', async () => [
+            { address: ip, family: ip.includes(':') ? 6 : 4 },
+          ])
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+      }
+
+      const safePublicSingle = createSafeDnsLookup(makeMockLookup('93.184.216.34'));
+      const resolvedSingle = await new Promise<string>((resolve, reject) => {
+        safePublicSingle('cdn.example.com', {}, (err, address) => {
+          if (err) reject(err);
+          else resolve(address as string);
+        });
+      });
+      expect(resolvedSingle).toBe('93.184.216.34');
+
+      const safePublicAll = createSafeDnsLookup(
+        makeMockLookup([
+          { address: '93.184.216.34', family: 4 },
+          { address: '2606:4700:4700::1111', family: 6 },
+          { address: '2001:4860:4860::8888', family: 6 },
+        ])
+      );
+      const resolvedAll = await new Promise<unknown[]>((resolve, reject) => {
+        safePublicAll('cdn.example.com', { all: true }, (err, addresses) => {
+          if (err) reject(err);
+          else resolve(addresses as unknown[]);
+        });
+      });
+      expect(resolvedAll).toHaveLength(3);
+
+      await expect(
+        validateResolvedHostIps('https://cdn.example.com/photo.jpg', async () => [
+          { address: '93.184.216.34', family: 4 },
+        ])
+      ).resolves.toBeUndefined();
+
+      await expect(
+        validateResolvedHostIps('https://cdn.example.com/photo.jpg', async () => [])
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+      // Enforces DNS preflight deadline and fails fast before invoking lookupAll when budget <= 0
+      await expect(
+        validateResolvedHostIps(
+          'https://cdn.example.com/photo.jpg',
+          () => new Promise(() => undefined),
+          20
+        )
+      ).rejects.toMatchObject({ name: 'TimeoutError', code: 'ETIMEDOUT' });
+
+      const uncalledLookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+      await expect(
+        validateResolvedHostIps('https://cdn.example.com/photo.jpg', uncalledLookup, 0)
+      ).rejects.toMatchObject({ name: 'TimeoutError', code: 'ETIMEDOUT' });
+      expect(uncalledLookup).not.toHaveBeenCalled();
+    });
+
+    it('enforces public-IP checks on literal IPs, handles 304/transient/redirect limits, and aborts streams mid-flight in defaultGotScrapingRequester', async () => {
+      let abortedBeforeEnd = false;
+      let serverCalledEnd = false;
+      let trapHitCount = 0;
+      let transientAttempts = 0;
+      const openServerResponses = new Set<http.ServerResponse>();
+      let resolveStreamClosed: (() => void) | undefined;
+      const streamClosedPromise = new Promise<void>((resolve) => {
+        resolveStreamClosed = resolve;
+      });
+
+      const server = http.createServer((req, res) => {
+        if (req.url === '/ssrf-trap') {
+          trapHitCount++;
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('should never be requested');
+          return;
+        }
+        if (req.url === '/redirect-ssrf') {
+          const port = (server.address() as { port: number }).port;
+          res.writeHead(302, { Location: `http://127.0.0.1:${port}/ssrf-trap` });
+          res.end();
+          return;
+        }
+        if (req.url === '/redirect-oversized') {
+          const port = (server.address() as { port: number }).port;
+          res.writeHead(302, {
+            Location: `http://127.0.0.1:${port}/not-modified-large`,
+            'Content-Type': 'text/plain',
+          });
+          res.end(Buffer.alloc(512, 0x52));
+          return;
+        }
+        if (req.url === '/not-modified-large') {
+          res.writeHead(304, { 'Content-Length': '5000' });
+          res.end();
+          return;
+        }
+        if (req.url === '/transient-oversized') {
+          transientAttempts++;
+          if (transientAttempts === 1) {
+            res.writeHead(503, {
+              'Content-Type': 'text/plain',
+              'Content-Length': '2048',
+              'Retry-After': '0',
+            });
+            res.end(Buffer.alloc(2048, 0x58));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"recovered":true}');
+          return;
+        }
+        if (req.url === '/transient-always-503') {
+          res.writeHead(503, {
+            'Content-Type': 'text/plain',
+            'Content-Length': '2048',
+            'Retry-After': '0',
+          });
+          res.end(Buffer.alloc(2048, 0x59));
+          return;
+        }
+        // Stream chunk exceeding maxResponseBytes (256) WITHOUT calling res.end()
+        openServerResponses.add(res);
+        res.once('close', () => {
+          if (!res.writableEnded) {
+            abortedBeforeEnd = true;
+          }
+          openServerResponses.delete(res);
+          resolveStreamClosed?.();
+        });
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.write(Buffer.alloc(512, 0x41));
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => resolve());
+      });
+
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close();
+        throw new Error('Failed to bind local test HTTP server');
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const credentialedBaseUrl = `http://testuser:secretpass@127.0.0.1:${address.port}`;
+      const client = new OlxHttpClient({
+        baseRetryDelayMs: 0,
+        maxRetries: 0,
+        maxResponseBytes: 256,
+        proxyUrl: '',
+      });
+
+      let watchdogId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const watchdogPromise = new Promise<never>((_resolve, reject) => {
+          watchdogId = setTimeout(() => {
+            reject(new Error('Timed out waiting for server response socket close'));
+          }, 2000);
+        });
+
+        const attemptOutcome = (async () => {
+          let capturedErr: unknown;
+          try {
+            await client.requestText({ url: `${credentialedBaseUrl}/stream-oversized` });
+          } catch (err) {
+            capturedErr = err;
+          }
+          await streamClosedPromise;
+          return capturedErr;
+        })();
+
+        const sizeErr = await Promise.race([attemptOutcome, watchdogPromise]);
+
+        expect(sizeErr).toBeInstanceOf(OlxApiError);
+        expect((sizeErr as OlxApiError).statusCode).toBe(413);
+        expect((sizeErr as OlxApiError).message).not.toContain('secretpass');
+        expect((sizeErr as OlxApiError).url).not.toContain('secretpass');
+        expect((sizeErr as OlxApiError).url).toContain('***');
+        expect(serverCalledEnd).toBe(false);
+        expect(abortedBeforeEnd).toBe(true);
+
+        // Redirect hook intercepts loopback SSRF trap before issuing second request
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/redirect-ssrf`,
+            validateRedirectUrl: validateImageUrl,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(trapHitCount).toBe(0);
+
+        // Oversized followed 302 redirect body is aborted against maxBytes
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/redirect-oversized`,
+          })
+        ).rejects.toMatchObject({ statusCode: 413 });
+
+        // enforcePublicIp rejects literal loopback destinations even without validateRedirectUrl
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/ssrf-trap`,
+            enforcePublicIp: true,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(trapHitCount).toBe(0);
+
+        // Bodyless 304 with Content-Length > maxBytes is permitted by defaultGotScrapingRequester
+        const notModifiedRes = await client.requestText({
+          url: `${baseUrl}/not-modified-large`,
+        });
+        expect(notModifiedRes.statusCode).toBe(304);
+
+        // Oversized transient 503 preserves status + Retry-After and recovers on retry
+        const recoveredRes = await client.requestText({
+          url: `${baseUrl}/transient-oversized`,
+          maxRetries: 1,
+        });
+        expect(recoveredRes.statusCode).toBe(200);
+        expect(JSON.parse(recoveredRes.body)).toEqual({ recovered: true });
+        expect(transientAttempts).toBe(2);
+
+        // Terminal oversized 503 preserves upstream statusCode 503 when retries are exhausted
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/transient-always-503`,
+            maxRetries: 1,
+          })
+        ).rejects.toMatchObject({ statusCode: 503 });
+      } finally {
+        if (watchdogId !== undefined) {
+          clearTimeout(watchdogId);
+        }
+        for (const res of openServerResponses) {
+          res.destroy();
+        }
+        client.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     });
   });
 });

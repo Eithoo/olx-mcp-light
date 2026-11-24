@@ -24,14 +24,22 @@ import type {
   SearchListingsParams,
   SortOption,
 } from '../types/domain.js';
-import { convertPriceFilter, safeConvertPrice } from '../utils/currency.js';
+import {
+  convertPriceFilter,
+  filterListingsByConvertedPrice,
+  safeConvertPrice,
+} from '../utils/currency.js';
 import {
   extractDomainFromUrl,
   matchesTitleTokens,
   parseListingIdOrUrl,
   stripHtml,
 } from '../utils/formatters.js';
-import type { OlxAdapter, SellerListingsParams } from './base.js';
+import {
+  normalizeSellerUserId,
+  type OlxAdapter,
+  type SellerListingsParams,
+} from './base.js';
 
 /**
  * Maps normalized sort options to Panamera `sorting` query parameter values.
@@ -57,15 +65,16 @@ export class PanameraAdapter implements OlxAdapter {
   /**
    * Searches listings on `olx.in` or `olx.co.id` via `/api/relevance/v4/search`,
    * supporting cross-currency price conversion and optional full detail enrichment (`includeDetails`).
+   *
+   * Note: When client-side filtering (`excludePromoted`, `titleOnly`, or exact converted-price bounds)
+   * is active, up to 50 candidates are fetched and aligned to the requested `offset` window; resulting
+   * pages may contain fewer than `limit` items (short pages) and callers should continue paging via `offset`.
    */
   public async searchListings(params: SearchListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
     const config = getDomainConfig(domain);
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
-    const page = Math.floor(offset / limit);
-    const needsClientFiltering = Boolean(params.excludePromoted || params.titleOnly);
-    const fetchSize = needsClientFiltering ? 50 : limit;
 
     const computedPriceFilter =
       params.currency?.trim() || params.minPrice !== undefined || params.maxPrice !== undefined
@@ -74,6 +83,16 @@ export class PanameraAdapter implements OlxAdapter {
     const priceFilter = params.currency?.trim() ? computedPriceFilter : undefined;
     const effectiveMinPrice = priceFilter ? priceFilter.effectiveMinPrice : params.minPrice;
     const effectiveMaxPrice = priceFilter ? priceFilter.effectiveMaxPrice : params.maxPrice;
+
+    const needsPricePostFilter = Boolean(
+      priceFilter?.isConverted && (params.minPrice !== undefined || params.maxPrice !== undefined)
+    );
+    const needsClientFiltering = Boolean(
+      params.excludePromoted || params.titleOnly || needsPricePostFilter
+    );
+    const fetchSize = needsClientFiltering ? 50 : limit;
+    const page = Math.floor(offset / fetchSize);
+    const skipWithinPage = offset % fetchSize;
 
     const searchParams: Record<string, string | number | boolean | undefined> = {
       query: params.query?.trim() || undefined,
@@ -98,7 +117,28 @@ export class PanameraAdapter implements OlxAdapter {
     });
 
     const items = Array.isArray(response.data) ? response.data : [];
-    let pairedEntries = items.map((item) => ({
+    const windowItems = skipWithinPage > 0 ? items.slice(skipWithinPage) : items;
+
+    if (
+      !needsClientFiltering &&
+      skipWithinPage > 0 &&
+      items.length === fetchSize &&
+      windowItems.length < limit
+    ) {
+      const nextResponse = await this.httpClient.requestJson<PanameraSearchResponse>({
+        url: `${config.baseUrl}/api/relevance/v4/search`,
+        method: 'GET',
+        domain,
+        searchParams: {
+          ...searchParams,
+          page: page + 1,
+        },
+      });
+      const nextItems = Array.isArray(nextResponse.data) ? nextResponse.data : [];
+      windowItems.push(...nextItems.slice(0, limit - windowItems.length));
+    }
+
+    let pairedEntries = windowItems.map((item) => ({
       item,
       summary: this.normalizeItemSummary(item, domain),
     }));
@@ -110,6 +150,16 @@ export class PanameraAdapter implements OlxAdapter {
     if (params.titleOnly && params.query?.trim()) {
       const query = params.query.trim();
       pairedEntries = pairedEntries.filter(({ summary }) => matchesTitleTokens(summary.title, query));
+    }
+
+    if (needsPricePostFilter) {
+      const allowedSummaries = new Set(
+        filterListingsByConvertedPrice(
+          pairedEntries.map((entry) => entry.summary),
+          priceFilter
+        )
+      );
+      pairedEntries = pairedEntries.filter(({ summary }) => allowedSummaries.has(summary));
     }
 
     if (needsClientFiltering && pairedEntries.length > limit) {
@@ -139,6 +189,10 @@ export class PanameraAdapter implements OlxAdapter {
       listings = detailedResults;
     } else {
       listings = pairedEntries.map(({ summary }) => summary);
+    }
+
+    if (needsPricePostFilter) {
+      listings = filterListingsByConvertedPrice(listings, priceFilter);
     }
 
     if (priceFilter) {
@@ -209,12 +263,13 @@ export class PanameraAdapter implements OlxAdapter {
    */
   public async getSellerListings(params: SellerListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
+    const normalizedUserId = normalizeSellerUserId(params.userId, domain);
     const config = getDomainConfig(domain);
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
 
     const response = await this.httpClient.requestJson<PanameraSearchResponse>({
-      url: `${config.baseUrl}/api/v2/users/${encodeURIComponent(String(params.userId).trim())}/items`,
+      url: `${config.baseUrl}/api/v2/users/${encodeURIComponent(normalizedUserId)}/items`,
       method: 'GET',
       domain,
       searchParams: {

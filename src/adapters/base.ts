@@ -46,6 +46,40 @@ export interface SellerListingsParams {
 }
 
 /**
+ * Validates and normalizes a seller `userId` into a trimmed non-empty string,
+ * rejecting empty/whitespace strings and non-positive or non-integer numbers.
+ *
+ * @throws {OlxError} With code `INVALID_PARAMETERS` if validation fails.
+ */
+export function normalizeSellerUserId(userId: string | number, domain: OlxDomain): string {
+  if (typeof userId === 'number') {
+    if (!Number.isInteger(userId) || userId <= 0) {
+      throw new OlxError(
+        `Seller user_id must be a non-empty string or positive integer (domain: ${domain}).`,
+        'INVALID_PARAMETERS'
+      );
+    }
+    return String(userId);
+  }
+
+  if (typeof userId === 'string') {
+    const trimmed = userId.trim();
+    if (!trimmed) {
+      throw new OlxError(
+        `Seller user_id must be a non-empty string or positive integer (domain: ${domain}).`,
+        'INVALID_PARAMETERS'
+      );
+    }
+    return trimmed;
+  }
+
+  throw new OlxError(
+    `Seller user_id must be a non-empty string or positive integer (domain: ${domain}).`,
+    'INVALID_PARAMETERS'
+  );
+}
+
+/**
  * Options for downloading and encoding listing photos into MCP `ImageContent` blocks.
  */
 export interface FetchListingImagesOptions {

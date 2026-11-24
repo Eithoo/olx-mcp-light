@@ -43,7 +43,7 @@ export class LruCache<K, V> {
       return undefined;
     }
 
-    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
+    if (entry.expiresAt !== null && Date.now() >= entry.expiresAt) {
       this.store.delete(key);
       return undefined;
     }
@@ -56,8 +56,15 @@ export class LruCache<K, V> {
 
   /**
    * Inserts or updates a key-value pair, evicting the oldest entry if capacity is exceeded.
+   * Non-positive or non-finite TTLs delete any existing key and skip storing without evicting other keys.
    */
   public set(key: K, value: V, customTtlMs?: number): void {
+    const effectiveTtl = customTtlMs ?? this.defaultTtlMs;
+    if (effectiveTtl !== null && (!Number.isFinite(effectiveTtl) || effectiveTtl <= 0)) {
+      this.store.delete(key);
+      return;
+    }
+
     if (this.store.has(key)) {
       this.store.delete(key);
     } else if (this.store.size >= this.maxEntries) {
@@ -67,8 +74,7 @@ export class LruCache<K, V> {
       }
     }
 
-    const effectiveTtl = customTtlMs ?? this.defaultTtlMs;
-    const expiresAt = effectiveTtl !== null && effectiveTtl > 0 ? Date.now() + effectiveTtl : null;
+    const expiresAt = effectiveTtl !== null ? Date.now() + effectiveTtl : null;
     this.store.set(key, { value, expiresAt });
   }
 
@@ -80,7 +86,7 @@ export class LruCache<K, V> {
     if (!entry) {
       return false;
     }
-    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
+    if (entry.expiresAt !== null && Date.now() >= entry.expiresAt) {
       this.store.delete(key);
       return false;
     }

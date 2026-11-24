@@ -186,6 +186,45 @@ function resolveRateFromPln(
 }
 
 /**
+ * Converts a price amount from `fromCurrency` to `toCurrency` without ceiling rounding,
+ * preserving sub-unit precision for exact client-side range post-filtering.
+ *
+ * @param amount - Non-negative numeric price amount to convert.
+ * @param fromCurrency - Source ISO 4217 currency code.
+ * @param toCurrency - Target ISO 4217 currency code.
+ * @param customRatesFromPln - Optional custom exchange rate overrides relative to `1 PLN`.
+ * @returns Exact converted amount rounded only to 9 decimal places to strip IEEE-754 noise.
+ */
+export function convertPriceExact(
+  amount: number,
+  fromCurrency: string,
+  toCurrency: string,
+  customRatesFromPln?: Readonly<Partial<Record<string, number>>>
+): number {
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new OlxError(
+      `Invalid price amount "${String(amount)}": must be a non-negative finite number.`
+    );
+  }
+
+  const fromCode = fromCurrency.trim().toUpperCase();
+  const toCode = toCurrency.trim().toUpperCase();
+
+  const fromRate = resolveRateFromPln(fromCode, customRatesFromPln);
+  const toRate = resolveRateFromPln(toCode, customRatesFromPln);
+
+  if (fromCode === toCode) {
+    return amount;
+  }
+
+  if (amount === 0) {
+    return 0;
+  }
+
+  return Number(((amount / fromRate) * toRate).toFixed(9));
+}
+
+/**
  * Converts a price amount from `fromCurrency` to `toCurrency`.
  *
  * - When `fromCurrency` and `toCurrency` are identical (e.g. `PLN` -> `PLN`), returns `amount` directly.
@@ -204,32 +243,64 @@ export function convertPrice(
   toCurrency: string,
   customRatesFromPln?: Readonly<Partial<Record<string, number>>>
 ): number {
-  if (!Number.isFinite(amount) || amount < 0) {
-    throw new OlxError(
-      `Invalid price amount "${String(amount)}": must be a non-negative finite number.`
-    );
-  }
-
+  const cleanConverted = convertPriceExact(amount, fromCurrency, toCurrency, customRatesFromPln);
   const fromCode = fromCurrency.trim().toUpperCase();
   const toCode = toCurrency.trim().toUpperCase();
 
-  // Validate both currency codes even when equal
-  const fromRate = resolveRateFromPln(fromCode, customRatesFromPln);
-  const toRate = resolveRateFromPln(toCode, customRatesFromPln);
-
-  if (fromCode === toCode) {
-    return amount;
+  if (fromCode === toCode || amount === 0) {
+    return cleanConverted;
   }
 
-  if (amount === 0) {
-    return 0;
-  }
-
-  const amountInPln = amount / fromRate;
-  const rawConverted = amountInPln * toRate;
-  // Mitigate IEEE-754 floating-point noise (e.g. 100.00000000000001) before rounding up
-  const cleanConverted = Number(rawConverted.toFixed(9));
   return Math.max(1, Math.ceil(cleanConverted));
+}
+
+/**
+ * Post-filters listings whose upstream query used a ceiling-rounded foreign currency bound
+ * so items exceeding the exact `originalMaxPrice` or falling below `originalMinPrice`
+ * (e.g. 400 PLN -> ceil(93.2)=94 EUR where 94 EUR ≈ 403.43 PLN) are excluded.
+ *
+ * @param listings - Listings returned by the marketplace adapter.
+ * @param priceFilter - Converted price filter descriptor for the query.
+ * @returns Filtered listings within exact converted bounds (or `listings` untouched if not converted).
+ */
+export function filterListingsByConvertedPrice<
+  T extends { price: { amount: number | null; currency: string } },
+>(listings: T[], priceFilter: ConvertedPriceFilter | undefined): T[] {
+  if (
+    !priceFilter?.isConverted ||
+    (priceFilter.originalMinPrice === undefined && priceFilter.originalMaxPrice === undefined)
+  ) {
+    return listings;
+  }
+
+  return listings.filter((listing) => {
+    if (listing.price.amount === null) {
+      return true;
+    }
+
+    try {
+      const exactAmount = convertPriceExact(
+        listing.price.amount,
+        listing.price.currency,
+        priceFilter.originalCurrency
+      );
+      if (
+        priceFilter.originalMinPrice !== undefined &&
+        exactAmount < priceFilter.originalMinPrice
+      ) {
+        return false;
+      }
+      if (
+        priceFilter.originalMaxPrice !== undefined &&
+        exactAmount > priceFilter.originalMaxPrice
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  });
 }
 
 /**

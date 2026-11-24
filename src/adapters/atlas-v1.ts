@@ -40,7 +40,11 @@ import type {
   SearchListingsParams,
   SortOption,
 } from '../types/domain.js';
-import { convertPriceFilter, safeConvertPrice } from '../utils/currency.js';
+import {
+  convertPriceFilter,
+  filterListingsByConvertedPrice,
+  safeConvertPrice,
+} from '../utils/currency.js';
 import {
   extractDomainFromUrl,
   matchesTitleTokens,
@@ -52,7 +56,11 @@ import {
 } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
 import { LruCache } from '../utils/lru-cache.js';
-import type { OlxAdapter, SellerListingsParams } from './base.js';
+import {
+  normalizeSellerUserId,
+  type OlxAdapter,
+  type SellerListingsParams,
+} from './base.js';
 
 /**
  * Cooldown duration (5 minutes) for bypassing the WAF-blocked direct `/api/v1/offers/{id}`
@@ -599,7 +607,11 @@ export class AtlasV1Adapter implements OlxAdapter {
   /**
    * Searches listings on an Atlas v1 marketplace with automatic location/category slug resolution,
    * cross-currency price filter conversion, optional full detail enrichment (`includeDetails`),
-   * and client-side anti-spam filtering (`excludePromoted`, `titleOnly`).
+   * and client-side filtering (`excludePromoted`, `titleOnly`, exact converted-price bounds).
+   *
+   * Note: When client-side filtering is active, up to 50 candidates are fetched from `offset` and
+   * filtered locally; resulting pages may contain fewer than `limit` items (short pages) and
+   * callers should continue paging via `offset`.
    */
   public async searchListings(params: SearchListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
@@ -640,7 +652,12 @@ export class AtlasV1Adapter implements OlxAdapter {
       resolvedCategoryId = await this.resolveCategory(params.categoryId, domain);
     }
 
-    const needsClientFiltering = Boolean(params.excludePromoted || params.titleOnly);
+    const needsPricePostFilter = Boolean(
+      priceFilter?.isConverted && (params.minPrice !== undefined || params.maxPrice !== undefined)
+    );
+    const needsClientFiltering = Boolean(
+      params.excludePromoted || params.titleOnly || needsPricePostFilter
+    );
     const fetchLimit = needsClientFiltering ? 50 : limit;
 
     const searchParams: Record<string, string | number | boolean | undefined> = {
@@ -694,6 +711,16 @@ export class AtlasV1Adapter implements OlxAdapter {
       pairedEntries = pairedEntries.filter(({ summary }) => matchesTitleTokens(summary.title, query));
     }
 
+    if (needsPricePostFilter) {
+      const allowedSummaries = new Set(
+        filterListingsByConvertedPrice(
+          pairedEntries.map((entry) => entry.summary),
+          priceFilter
+        )
+      );
+      pairedEntries = pairedEntries.filter(({ summary }) => allowedSummaries.has(summary));
+    }
+
     if (needsClientFiltering && pairedEntries.length > limit) {
       pairedEntries = pairedEntries.slice(0, limit);
     }
@@ -726,6 +753,10 @@ export class AtlasV1Adapter implements OlxAdapter {
       listings = detailedResults;
     } else {
       listings = pairedEntries.map(({ summary }) => summary);
+    }
+
+    if (needsPricePostFilter) {
+      listings = filterListingsByConvertedPrice(listings, priceFilter);
     }
 
     if (priceFilter) {
@@ -1168,6 +1199,7 @@ export class AtlasV1Adapter implements OlxAdapter {
    */
   public async getSellerListings(params: SellerListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
+    const normalizedUserId = normalizeSellerUserId(params.userId, domain);
     const config = getDomainConfig(domain);
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
@@ -1177,7 +1209,7 @@ export class AtlasV1Adapter implements OlxAdapter {
       method: 'GET',
       domain,
       searchParams: {
-        user_id: String(params.userId).trim(),
+        user_id: normalizedUserId,
         limit,
         offset,
         sort_by: 'created_at:desc',
