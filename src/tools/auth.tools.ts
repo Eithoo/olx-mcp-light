@@ -12,14 +12,20 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { AuthManager } from '../auth/manager.js';
 import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
-import { executeToolHandler } from './response.js';
+import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
 
 /**
  * Registers the 4 conversational PKCE authentication tools on the MCP server instance.
  */
-export function registerAuthTools(server: McpServer, authManager: AuthManager): void {
+export function registerAuthTools(
+  server: McpServer,
+  authManager: AuthManager,
+  options: RegisterToolsOptions = {}
+): void {
+  const prefix = normalizeToolPrefix(options.toolPrefix);
+
   server.registerTool(
-    'login_start',
+    `${prefix}login_start`,
     {
       title: 'Start OLX Login',
       description:
@@ -44,7 +50,7 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
   );
 
   server.registerTool(
-    'login_complete',
+    `${prefix}login_complete`,
     {
       title: 'Complete OLX Login',
       description:
@@ -95,7 +101,7 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
   );
 
   server.registerTool(
-    'get_auth_status',
+    `${prefix}get_auth_status`,
     {
       title: 'Get Auth Status',
       description:
@@ -120,7 +126,7 @@ export function registerAuthTools(server: McpServer, authManager: AuthManager): 
   );
 
   server.registerTool(
-    'logout',
+    `${prefix}logout`,
     {
       title: 'Log Out',
       description: 'Clears stored OLX authentication tokens from ~/.olx/auth.json.',

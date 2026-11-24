@@ -543,6 +543,7 @@ export class MessagingService {
         );
 
         return {
+          platform: 'olx',
           domain,
           threadId: cleanThreadId,
           messages,
@@ -570,6 +571,7 @@ export class MessagingService {
     const messages = rawMessages.map((msg) => this.normalizeMessage(msg, cleanThreadId));
 
     return {
+      platform: 'olx',
       domain,
       threadId: cleanThreadId,
       messages,

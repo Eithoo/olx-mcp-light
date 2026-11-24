@@ -74,7 +74,7 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **680 tests across 25 test files** organized into unit and integration directories:
+The test suite encompasses **692 tests across 26 test files** organized into unit and integration directories:
 
 ```
 olx-mcp-light/
@@ -88,6 +88,7 @@ olx-mcp-light/
 │       ├── auth-token-import.test.ts           <-- Direct token/cookie/refresh_token import & concurrency tests
 │       ├── cli.test.ts                         <-- CLI entrypoint flags (--help, --version, --check-health)
 │       ├── code-quality.test.ts                <-- Modern const/let AST policy, LruCache, Node 24 engine guards
+│       ├── composability.test.ts               <-- Multi-platform McpServer composition, toolPrefix, TDomain generics & condition normalization
 │       ├── concurrency-idempotency.test.ts     <-- Concurrent requests, refresh deduplication & idempotency
 │       ├── defect-remediation.test.ts          <-- Regression tests for DEF-01 through DEF-14 fixes
 │       ├── empirical-m2-stress.test.ts         <-- Multi-query bounds, pacing delay & deduplication stress
@@ -156,9 +157,9 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 25 test files (669 tests passing, 0 failures).
+- [ ] `npm test` passes with 100% success rate across all 26 test files (692 tests passing, 0 failures).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.
-- [ ] No regression introduced into existing 669 baseline tests across all 25 test files.
+- [ ] No regression introduced into existing baseline tests across all 26 test files.
 

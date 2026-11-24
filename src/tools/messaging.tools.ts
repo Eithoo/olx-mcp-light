@@ -12,17 +12,20 @@ import { z } from 'zod';
 import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import type { MessagingService, SendMessageDryRunResult } from '../features/messaging.js';
 import type { NormalizedMessage } from '../types/domain.js';
-import { executeToolHandler } from './response.js';
+import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
 
 /**
  * Registers the 3 buyer/seller direct messaging tools on the MCP server instance.
  */
 export function registerMessagingTools(
   server: McpServer,
-  messagingService: MessagingService
+  messagingService: MessagingService,
+  options: RegisterToolsOptions = {}
 ): void {
+  const prefix = normalizeToolPrefix(options.toolPrefix);
+
   server.registerTool(
-    'list_messages',
+    `${prefix}list_messages`,
     {
       title: 'List Messages',
       description:
@@ -62,7 +65,7 @@ export function registerMessagingTools(
   );
 
   server.registerTool(
-    'read_thread',
+    `${prefix}read_thread`,
     {
       title: 'Read Thread',
       description: 'Read chronological messages within a specific OLX chat conversation thread.',
@@ -107,7 +110,7 @@ export function registerMessagingTools(
   );
 
   server.registerTool(
-    'send_message',
+    `${prefix}send_message`,
     {
       title: 'Send Message',
       description:

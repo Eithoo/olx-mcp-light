@@ -528,6 +528,7 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
       });
 
       const sampleListing: NormalizedListingDetails = {
+        platform: 'olx',
         id: '777',
         title: 'Toshiba N300 4TB HDD',
         url: 'https://www.olx.pl/d/oferta/toshiba-4tb-ID777.html',

@@ -304,10 +304,13 @@ describe('MCP Server Integration Tests', () => {
       const content = result.content as Array<{ type: string; text: string }>;
       const data = JSON.parse(content[0]!.text) as BasicSearchResult;
 
+      expect(data.platform).toBe('olx');
       expect(data.domain).toBe('olx.pl');
       expect(data.query).toBe('thinkpad t480');
       expect(data.returnedCount).toBe(1);
       expect(data.listings[0]).toEqual({
+        platform: 'olx',
+        domain: 'olx.pl',
         id: '554433',
         title: 'Lenovo ThinkPad T480 i5 16GB',
         price: '950 zł',
