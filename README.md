@@ -102,7 +102,7 @@ src/
 └── index.ts                # Public ESM-only library barrel export, CLI dispatcher & stdio entrypoint
 ```
 
-> **Library Usage Note (ESM-only):** `olx-mcp-light` is an ESM-only package (`"type": "module"`, Node.js `>=24.0.0`) whose `"exports"` map exposes `"import"` (`./dist/index.js`) and `"types"` (`./dist/index.d.ts`) only. CommonJS `require('olx-mcp-light')` is not supported; use ESM `import` (or dynamic `await import('olx-mcp-light')`). Use `createOlxMcpServer({ server, toolPrefix })` to compose OLX tools onto an existing `McpServer` instance.
+> **Library Usage Note (ESM-only):** `olx-mcp-light` is an ESM-only package (`"type": "module"`, Node.js `>=24.0.0`) whose `"exports"` map exposes `"import"` (`./dist/index.js`) and `"types"` (`./dist/index.d.ts`) only. CommonJS `require('olx-mcp-light')` is not supported; use ESM `import` (or dynamic `await import('olx-mcp-light')`). Use `createOlxMcpServer({ server, toolPrefix })` to compose OLX tools onto an existing `McpServer` instance — note that `toolPrefix` namespaces tool names only, so shared hosts should enforce caller authorization, use `toolMode: 'basic'` for search-only mounts, or isolate per-tenant credentials with distinct `authFilePath` values.
 
 </details>
 

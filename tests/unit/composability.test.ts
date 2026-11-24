@@ -233,6 +233,54 @@ describe('Multi-Platform & Library Composability (PR 3)', () => {
       ).toThrow(OlxError);
     });
 
+    it('rolls back partially registered tools atomically if mounting onto an external McpServer hits a name conflict', async () => {
+      const hostServer = new McpServer({ name: 'conflict-host', version: '1.0.0' });
+      hostServer.registerTool(
+        'olx_search_listings',
+        {
+          title: 'Existing Host Tool',
+          description: 'Pre-existing tool colliding with prefixed OLX tool',
+          inputSchema: { query: z.string() },
+        },
+        async ({ query }) => ({
+          content: [{ type: 'text', text: JSON.stringify({ host: true, query }) }],
+        })
+      );
+
+      expect(() =>
+        createOlxMcpServer({
+          server: hostServer,
+          toolPrefix: 'olx_',
+          httpClientConfig: { requester: mockRequester, baseRetryDelayMs: 0 },
+          authFilePath: tempAuthPath,
+        })
+      ).toThrow(/already registered/i);
+
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await hostServer.connect(serverTransport);
+      const client = new Client({ name: 'rollback-client', version: '1.0.0' });
+      await client.connect(clientTransport);
+
+      try {
+        // Prior host tool remains intact and zero partial olx_* tools (e.g. olx_login_start) survived
+        const listed = await client.listTools();
+        expect(listed.tools.map((t) => t.name)).toEqual(['olx_search_listings']);
+
+        const hostResult = await client.callTool({
+          name: 'olx_search_listings',
+          arguments: { query: 'test' },
+        });
+        expect(hostResult.isError).toBeFalsy();
+        const parsed = JSON.parse(
+          (hostResult.content as Array<{ text: string }>)[0]!.text
+        ) as { host: boolean; query: string };
+        expect(parsed).toEqual({ host: true, query: 'test' });
+      } finally {
+        await client.close().catch(() => undefined);
+        await hostServer.close().catch(() => undefined);
+      }
+    });
+
     it('threads optional toolPrefix through all 5 register*Tools helpers while preserving positional compatibility', async () => {
       const server = new McpServer({ name: 'direct-register-test', version: '1.0.0' });
       const httpClient = new OlxHttpClient({ requester: mockRequester, baseRetryDelayMs: 0 });

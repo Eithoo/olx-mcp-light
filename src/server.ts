@@ -6,7 +6,7 @@
  * tools when `OLX_TOOL_MODE=basic`) on an official `@modelcontextprotocol/sdk` `McpServer` instance.
  */
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AdapterRegistry } from './adapters/base.js';
 import { AuthManager } from './auth/manager.js';
 import { AuthStorage } from './auth/storage.js';
@@ -57,6 +57,12 @@ export interface OlxMcpServerContext {
 /**
  * Constructs and configures a ready-to-connect `McpServer` instance, or composes OLX tools
  * onto an existing `options.server` instance with an optional `toolPrefix`.
+ *
+ * When composing onto a shared host `McpServer`, `toolPrefix` namespaces tool names only:
+ * pass `toolMode: 'basic'` for public search-only mounts or provide distinct `authFilePath`
+ * stores per trust group. Registration onto an external `options.server` is atomic — if any
+ * tool registration fails (e.g. name collision), all tools added during that call are removed
+ * and the HTTP client is destroyed before rethrowing.
  */
 export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpServerContext {
   const toolMode = resolveToolMode(options.toolMode);
@@ -75,14 +81,39 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
       version: SERVER_VERSION,
     });
 
-  if (toolMode === 'basic') {
-    registerSearchTools(server, adapterRegistry, { mode: 'basic', toolPrefix });
-  } else {
-    registerAuthTools(server, authManager, { toolPrefix });
-    registerSearchTools(server, adapterRegistry, { mode: 'full', toolPrefix });
-    registerFavoritesTools(server, favoritesService, { toolPrefix });
-    registerMessagingTools(server, messagingService, { toolPrefix });
-    registerHealthTools(server, { httpClient, authStorage, toolMode }, { toolPrefix });
+  const registeredHandles: RegisteredTool[] = [];
+  const registrationTarget = options.server
+    ? new Proxy(server, {
+        get(target, prop, receiver) {
+          if (prop === 'registerTool') {
+            return ((...args: unknown[]) => {
+              const handle = (target.registerTool as (...a: unknown[]) => RegisteredTool)(...args);
+              registeredHandles.push(handle);
+              return handle;
+            }) as McpServer['registerTool'];
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      })
+    : server;
+
+  try {
+    if (toolMode === 'basic') {
+      registerSearchTools(registrationTarget, adapterRegistry, { mode: 'basic', toolPrefix });
+    } else {
+      registerAuthTools(registrationTarget, authManager, { toolPrefix });
+      registerSearchTools(registrationTarget, adapterRegistry, { mode: 'full', toolPrefix });
+      registerFavoritesTools(registrationTarget, favoritesService, { toolPrefix });
+      registerMessagingTools(registrationTarget, messagingService, { toolPrefix });
+      registerHealthTools(registrationTarget, { httpClient, authStorage, toolMode }, { toolPrefix });
+    }
+  } catch (error) {
+    for (let i = registeredHandles.length - 1; i >= 0; i--) {
+      registeredHandles[i]!.remove();
+    }
+    httpClient.destroy();
+    throw error;
   }
 
   return {
