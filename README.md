@@ -7,7 +7,8 @@
 [![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~53MB%20pull-blue.svg)](Dockerfile)
 
 > **Ultra-lightweight, zero-browser Model Context Protocol (MCP) server for OLX marketplaces.**  
-> Powered by multiplexed HTTP/2 TLS fingerprint impersonation (`got-scraping`) with native 9-country support, conversational OAuth 2.0 PKCE authentication, watchlist management, and direct buyer/seller chat.
+> Powered by multiplexed HTTP/2 TLS fingerprint impersonation (`got-scraping`) with native 9-country support, conversational OAuth 2.0 PKCE authentication, watchlist management, and direct buyer/seller chat.  
+> Companion marketplace MCP alongside [`allegro-lokalnie-mcp`](https://github.com/Eithoo/allegro-lokalnie-mcp) — sharing normalized schemas, `basic`/`full` modes, and multi-MCP programmatic composability.
 
 ---
 
@@ -264,7 +265,7 @@ sequenceDiagram
 
 ---
 
-## 🪙 Context Window & Token Consumption Analysis
+## 📊 Context Window & Token Consumption Analysis
 
 MCP tools consume LLM context tokens in two distinct phases:
 1. **Base System Prompt Overhead** (incurred on *every turn* as tool schemas are sent to the LLM).
@@ -556,12 +557,13 @@ npx -y olx-mcp-light --debug
 
 ---
 
-## 🤝 Contributing & Security
+## 🤝 Documentation & Ecosystem
 
 - **Installation & Client Recipes**: See [docs/installation.md](docs/installation.md) for OS-specific client configs, Windows PowerShell tips, GitHub direct install, and troubleshooting.
 - **Contributing**: See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for local setup, coding guidelines (modern `const`/`let`, stdio hygiene), testing expectations, and the PR workflow.
 - **Test Infrastructure**: See [docs/test-infrastructure.md](docs/test-infrastructure.md) for test tiers, architecture, and quality gates.
 - **Security Policy**: See [docs/SECURITY.md](docs/SECURITY.md) for private vulnerability reporting and architectural privacy guarantees.
+- **Companion Allegro Lokalnie Marketplace MCP**: [`allegro-lokalnie-mcp`](https://github.com/Eithoo/allegro-lokalnie-mcp)
 
 ---
 
