@@ -10,14 +10,21 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+permissions:
+  contents: read
+
 jobs:
   verify:
-    name: Typecheck, Build & Test (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    name: Typecheck, Build & Test (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         node-version: [24.x, 26.x]
+        include:
+          - os: windows-latest
+            node-version: 24.x
 
     steps:
       - name: Checkout repository
@@ -37,6 +44,9 @@ jobs:
 
       - name: Build production bundle
         run: npm run build
+
+      - name: Verify npm package contents (dry-run)
+        run: npm pack --dry-run
 
       - name: Run Vitest unit & integration suite
         run: npm test
