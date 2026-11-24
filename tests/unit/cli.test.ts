@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OlxHttpClient } from '../../src/http/client.js';
 import {
@@ -291,9 +292,8 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       delete process.env.OLX_TOOL_MODE;
     });
 
-    it('hooks pre-connect transport.onclose, unregisters SIGINT/SIGTERM, closes server, and destroys httpClient on SIGINT', async () => {
-      let capturedTransport: { onclose?: () => void } | undefined;
-      let sawOnCloseBeforeConnect = false;
+    it('registers protocol-level onclose, unregisters SIGINT/SIGTERM, closes server, and destroys httpClient on SIGINT', async () => {
+      let capturedServer: McpServer | undefined;
       const signalHandlers = new Map<string, () => void>();
 
       const onSpy = vi
@@ -308,9 +308,8 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
       const connectSpy = vi
         .spyOn(McpServer.prototype, 'connect')
-        .mockImplementation(async (transport) => {
-          capturedTransport = transport as { onclose?: () => void };
-          sawOnCloseBeforeConnect = typeof capturedTransport.onclose === 'function';
+        .mockImplementation(async function (this: McpServer) {
+          capturedServer = this;
         });
       const closeSpy = vi.spyOn(McpServer.prototype, 'close').mockResolvedValue(undefined);
       const destroySpy = vi.spyOn(OlxHttpClient.prototype, 'destroy').mockImplementation(() => {});
@@ -318,17 +317,17 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       await startServer({ help: false, version: false, checkHealth: false, debug: false });
 
       expect(connectSpy).toHaveBeenCalledTimes(1);
-      expect(sawOnCloseBeforeConnect).toBe(true);
+      expect(typeof capturedServer?.server.onclose).toBe('function');
       expect(onSpy).toHaveBeenCalledWith('SIGINT', expect.any(Function));
       expect(onSpy).toHaveBeenCalledWith('SIGTERM', expect.any(Function));
 
       const sigintHandler = signalHandlers.get('SIGINT');
       expect(sigintHandler).toBeDefined();
 
-      // Trigger SIGINT twice + transport.onclose() to verify re-entrancy guard
+      // Trigger SIGINT twice + protocol onclose() to verify re-entrancy guard
       sigintHandler!();
       sigintHandler!();
-      capturedTransport?.onclose?.();
+      capturedServer?.server.onclose?.();
 
       await vi.waitFor(() => {
         expect(exitSpy).toHaveBeenCalledWith(0);
@@ -363,19 +362,28 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       expect(destroySpy).toHaveBeenCalledTimes(1);
     });
 
-    it('shuts down gracefully on pre-connect transport.onclose without calling process.exit', async () => {
-      let capturedTransport: { onclose?: () => void } | undefined;
+    it('runs shutdown cleanup through real Protocol.connect() when transport closes without calling process.exit', async () => {
+      let capturedTransport: StdioServerTransport | undefined;
+      const originalConnect = McpServer.prototype.connect;
       vi.spyOn(process, 'on').mockImplementation((() => process) as never);
       const offSpy = vi.spyOn(process, 'off').mockImplementation((() => process) as never);
       const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
-      vi.spyOn(McpServer.prototype, 'connect').mockImplementation(async (transport) => {
-        capturedTransport = transport as { onclose?: () => void };
+      vi.spyOn(StdioServerTransport.prototype, 'start').mockResolvedValue(undefined);
+      vi.spyOn(McpServer.prototype, 'connect').mockImplementation(function (
+        this: McpServer,
+        transport
+      ) {
+        capturedTransport = transport as StdioServerTransport;
+        return originalConnect.call(this, transport);
       });
-      const closeSpy = vi.spyOn(McpServer.prototype, 'close').mockResolvedValue(undefined);
+      const closeSpy = vi.spyOn(McpServer.prototype, 'close');
       const destroySpy = vi.spyOn(OlxHttpClient.prototype, 'destroy').mockImplementation(() => {});
 
       await startServer({ help: false, version: false, checkHealth: false, debug: false });
-      capturedTransport?.onclose?.();
+      expect(capturedTransport).toBeDefined();
+
+      // Closing the transport triggers real Protocol._onclose() -> server.server.onclose -> shutdown()
+      await capturedTransport!.close();
 
       await vi.waitFor(() => {
         expect(destroySpy).toHaveBeenCalledTimes(1);

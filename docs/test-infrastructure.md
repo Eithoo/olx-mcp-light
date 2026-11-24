@@ -66,7 +66,7 @@ The automated test suite is structured across four distinct verification tiers:
 | Test Runner | Vitest | ^5.0.5 | Native ESM unit and integration test runner |
 | Assertion Library | Vitest (`expect`) | ^5.0.5 | BDD assertion library with deep object matching |
 | Mocking Utility | Vitest (`vi.fn()`, `vi.spyOn()`) | ^5.0.5 | Requester mocking and function call spying |
-| Protocol Transport | `@modelcontextprotocol/sdk` | ^1.12.0 | MCP Client / Server in-memory communication |
+| Protocol Transport | `@modelcontextprotocol/sdk` | ^1.23.0 | MCP Client / Server in-memory communication |
 | Schema Validation | Zod | ^4.6.7 | Input contract schema validation |
 | Type Checking | TypeScript (`tsc`) | ^5.9.3 | Static verification of interfaces and types |
 

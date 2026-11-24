@@ -336,8 +336,8 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
     }
   };
 
-  // Hook pre-connect transport.onclose so Protocol.connect() chains it rather than replacing a post-connect handler.
-  transport.onclose = () => {
+  // Attach to protocol-level onclose so Protocol.connect() never replaces it and closing the transport runs cleanup.
+  server.server.onclose = () => {
     void shutdown('transport_close', false);
   };
 
