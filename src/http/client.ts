@@ -7,9 +7,10 @@
  * launching a headless browser.
  */
 
+import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
-import { isIPv4, isIPv6 } from 'node:net';
+import { isIPv4, isIPv6, type LookupFunction } from 'node:net';
 import { gotScraping } from 'got-scraping';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import { redactSensitiveText } from '../utils/formatters.js';
@@ -50,6 +51,8 @@ export interface HttpRequestOptions {
   maxBytes?: number;
   /** Optional callback invoked on redirect targets to enforce SSRF/URL policies before following redirects. */
   validateRedirectUrl?: (url: string) => void;
+  /** When true, enforces public-IP DNS resolution checks on every connection and redirect hop. */
+  enforcePublicIp?: boolean;
 }
 
 /**
@@ -353,8 +356,198 @@ export function validateImageUrl(rawUrl: string): URL {
   return parsed;
 }
 
+function isDisallowedResolvedIp(rawIp: string): boolean {
+  const normalized = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!normalized) {
+    return true;
+  }
+  if (isIPv4(normalized)) {
+    return isDisallowedIpv4(normalized);
+  }
+  if (isIPv6(normalized) || normalized.includes(':')) {
+    return isDisallowedIpv6(normalized);
+  }
+  return true;
+}
+
+function findOlxErrorInChain(error: unknown, seen = new Set<unknown>()): OlxError | undefined {
+  if (!error || typeof error !== 'object' || seen.has(error)) {
+    return undefined;
+  }
+  seen.add(error);
+  if (error instanceof OlxError) {
+    return error;
+  }
+  const withCause = error as { cause?: unknown };
+  return withCause.cause ? findOlxErrorInChain(withCause.cause, seen) : undefined;
+}
+
+/** Signature compatible with Node's `dns.lookup` callback API. */
+export type DnsLookupFn = typeof dns.lookup;
+
+/** Signature compatible with `dns.promises.lookup(hostname, { all: true })`. */
+export type DnsLookupAllFn = (
+  hostname: string,
+  options: { all: true }
+) => Promise<Array<{ address: string; family: number }>>;
+
+const defaultDnsLookupAll: DnsLookupAllFn = (hostname, options) =>
+  dns.promises.lookup(hostname, options);
+
+/**
+ * Creates a `net.LookupFunction` wrapper that rejects any resolved private, loopback,
+ * link-local, unspecified, CGNAT, multicast, ULA, or IPv4-mapped address before a socket connects.
+ */
+export function createSafeDnsLookup(baseLookup: DnsLookupFn = dns.lookup): LookupFunction {
+  return ((
+    hostname: string,
+    optionsOrCallback:
+      | number
+      | dns.LookupOptions
+      | ((
+          err: NodeJS.ErrnoException | null,
+          address: string | dns.LookupAddress[],
+          family?: number
+        ) => void),
+    maybeCallback?: (
+      err: NodeJS.ErrnoException | null,
+      address: string | dns.LookupAddress[],
+      family?: number
+    ) => void
+  ) => {
+    const callback =
+      typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
+    const options = typeof optionsOrCallback === 'function' ? {} : optionsOrCallback;
+
+    (baseLookup as (
+      hostname: string,
+      options: dns.LookupOptions,
+      callback: (
+        err: NodeJS.ErrnoException | null,
+        address: string | dns.LookupAddress[],
+        family?: number
+      ) => void
+    ) => void)(
+      hostname,
+      options as dns.LookupOptions,
+      (
+        err: NodeJS.ErrnoException | null,
+        address: string | dns.LookupAddress[],
+        family?: number
+      ) => {
+        if (err) {
+          callback(err, address, family);
+          return;
+        }
+
+      if (Array.isArray(address)) {
+        if (address.length === 0) {
+          callback(
+            new OlxError(
+              `DNS lookup for "${hostname}" returned no IP addresses.`,
+              'INVALID_PARAMETERS'
+            ) as unknown as NodeJS.ErrnoException,
+            []
+          );
+          return;
+        }
+        for (const entry of address) {
+          if (!entry?.address || isDisallowedResolvedIp(entry.address)) {
+            callback(
+              new OlxError(
+                `Disallowed resolved IP address "${String(entry?.address ?? '')}" for host "${hostname}".`,
+                'INVALID_PARAMETERS'
+              ) as unknown as NodeJS.ErrnoException,
+              []
+            );
+            return;
+          }
+        }
+        callback(null, address);
+        return;
+      }
+
+      if (typeof address !== 'string' || isDisallowedResolvedIp(address)) {
+        callback(
+          new OlxError(
+            `Disallowed resolved IP address "${String(address)}" for host "${hostname}".`,
+            'INVALID_PARAMETERS'
+          ) as unknown as NodeJS.ErrnoException,
+          ''
+        );
+        return;
+      }
+
+      callback(null, address, family);
+    });
+  }) as LookupFunction;
+}
+
+/**
+ * Resolves all DNS addresses for `rawUrl` and rejects if any resolved IP belongs to a
+ * private, loopback, link-local, unspecified, CGNAT, multicast, ULA, or IPv4-mapped range.
+ *
+ * @throws {OlxError} With code `INVALID_PARAMETERS` if the URL or any resolved IP is disallowed.
+ */
+export async function validateResolvedHostIps(
+  rawUrl: string | URL,
+  lookupAll: DnsLookupAllFn = defaultDnsLookupAll
+): Promise<void> {
+  const parsed = typeof rawUrl === 'string' ? validateImageUrl(rawUrl) : rawUrl;
+  const rawHost = parsed.hostname.toLowerCase();
+  const unwrapped =
+    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const hostname = unwrapped.replace(/\.+$/, '');
+
+  if (isIPv4(hostname) || isIPv6(hostname)) {
+    if (isDisallowedResolvedIp(hostname)) {
+      throw new OlxError(
+        `Disallowed private or reserved IP address "${parsed.hostname}".`,
+        'INVALID_PARAMETERS'
+      );
+    }
+    return;
+  }
+
+  let resolved: Array<{ address: string; family: number }>;
+  try {
+    resolved = await lookupAll(hostname, { all: true });
+  } catch (error) {
+    if (error instanceof OlxError) {
+      throw error;
+    }
+    throw new OlxError(
+      `Failed to resolve host "${parsed.hostname}": ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      'INVALID_PARAMETERS',
+      { cause: error }
+    );
+  }
+
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new OlxError(
+      `DNS lookup for "${parsed.hostname}" returned no IP addresses.`,
+      'INVALID_PARAMETERS'
+    );
+  }
+
+  for (const entry of resolved) {
+    if (!entry?.address || isDisallowedResolvedIp(entry.address)) {
+      throw new OlxError(
+        `Host "${parsed.hostname}" resolved to disallowed IP address "${String(entry?.address ?? '')}".`,
+        'INVALID_PARAMETERS'
+      );
+    }
+  }
+}
+
+const DEFAULT_IMAGE_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
 interface GotCancelableRequest<T> extends Promise<T> {
   cancel(reason?: string): void;
+  on(event: 'response', listener: (response: { statusCode?: number }) => void): this;
   on(event: 'downloadProgress', listener: (progress: { transferred: number; total?: number }) => void): this;
 }
 
@@ -367,6 +560,7 @@ const defaultGotScrapingRequester: HttpRequester = async (
   const {
     maxBytes: rawMaxBytes,
     validateRedirectUrl: rawValidateRedirectUrl,
+    enforcePublicIp: rawEnforcePublicIp,
     ...gotOpts
   } = opts;
 
@@ -378,9 +572,34 @@ const defaultGotScrapingRequester: HttpRequester = async (
     typeof rawValidateRedirectUrl === 'function'
       ? (rawValidateRedirectUrl as (url: string) => void)
       : undefined;
+  const enforcePublicIp = rawEnforcePublicIp === true;
+  const proxyUrl = typeof gotOpts.proxyUrl === 'string' ? gotOpts.proxyUrl : undefined;
+
+  if (enforcePublicIp) {
+    // Bypass got-scraping's ALPN probe and http2-wrapper so Node's https.request uses dnsLookup directly
+    gotOpts.http2 = false;
+    gotOpts.useHeaderGenerator = false;
+    gotOpts.dnsLookup = createSafeDnsLookup();
+
+    const currentHeaders =
+      gotOpts.headers && typeof gotOpts.headers === 'object'
+        ? { ...(gotOpts.headers as Record<string, string>) }
+        : {};
+    const hasUserAgent = Object.keys(currentHeaders).some(
+      (key) => key.toLowerCase() === 'user-agent'
+    );
+    if (!hasUserAgent) {
+      currentHeaders['User-Agent'] = DEFAULT_IMAGE_USER_AGENT;
+    }
+    gotOpts.headers = currentHeaders;
+
+    if (proxyUrl) {
+      await validateResolvedHostIps(String(gotOpts.url ?? ''));
+    }
+  }
 
   let redirectValidationError: unknown;
-  if (validateRedirectUrl) {
+  if (validateRedirectUrl || (enforcePublicIp && proxyUrl)) {
     const existingHooks =
       gotOpts.hooks && typeof gotOpts.hooks === 'object'
         ? (gotOpts.hooks as Record<string, unknown>)
@@ -392,10 +611,15 @@ const defaultGotScrapingRequester: HttpRequester = async (
       ...existingHooks,
       beforeRedirect: [
         ...existingBeforeRedirect,
-        (updatedOptions: { url?: URL }) => {
+        async (updatedOptions: { url?: URL }) => {
           const target = updatedOptions.url?.toString() ?? '';
           try {
-            validateRedirectUrl(target);
+            if (validateRedirectUrl) {
+              validateRedirectUrl(target);
+            }
+            if (enforcePublicIp && proxyUrl) {
+              await validateResolvedHostIps(target);
+            }
           } catch (error) {
             redirectValidationError = error;
             throw error;
@@ -417,10 +641,16 @@ const defaultGotScrapingRequester: HttpRequester = async (
   const request = executeGot(gotOpts);
   let sizeLimitExceeded = false;
   let observedBytes = 0;
+  let responseStatusCode: number | undefined;
 
   if (maxBytes !== undefined && typeof request.on === 'function') {
+    request.on('response', (res) => {
+      responseStatusCode = res.statusCode;
+    });
     request.on('downloadProgress', (progress) => {
-      const currentBytes = Math.max(progress.transferred ?? 0, progress.total ?? 0);
+      const transferred = progress.transferred ?? 0;
+      const declaredTotal = responseStatusCode === 304 ? 0 : (progress.total ?? 0);
+      const currentBytes = Math.max(transferred, declaredTotal);
       if (!sizeLimitExceeded && currentBytes > maxBytes) {
         sizeLimitExceeded = true;
         observedBytes = currentBytes;
@@ -442,8 +672,12 @@ const defaultGotScrapingRequester: HttpRequester = async (
     if (redirectValidationError) {
       throw redirectValidationError;
     }
+    const chainedOlxError = findOlxErrorInChain(error);
+    if (chainedOlxError) {
+      throw chainedOlxError;
+    }
     if (sizeLimitExceeded && maxBytes !== undefined) {
-      const targetUrl = String(gotOpts.url ?? '');
+      const targetUrl = redactSensitiveText(String(gotOpts.url ?? ''), proxyUrl);
       throw new OlxApiError(
         `Response from ${targetUrl} exceeded maximum allowed size (${observedBytes} > ${maxBytes} bytes)`,
         413,
@@ -611,6 +845,10 @@ export class OlxHttpClient {
       requestConfig.validateRedirectUrl = options.validateRedirectUrl;
     }
 
+    if (options.enforcePublicIp) {
+      requestConfig.enforcePublicIp = true;
+    }
+
     if (Object.keys(cleanSearchParams).length > 0) {
       requestConfig.searchParams = cleanSearchParams;
     }
@@ -639,8 +877,6 @@ export class OlxHttpClient {
         logger.debug(`HTTP ${method} ${safeUrl} (attempt ${attempt + 1})`);
         const response = await this.requester(requestConfig);
 
-        this.enforceResponseSizeLimit(response, maxBytes, safeUrl);
-
         if (TRANSIENT_STATUS_CODES.has(response.statusCode) && attempt < maxRetries) {
           attempt++;
           const retryAfterHeader =
@@ -653,6 +889,7 @@ export class OlxHttpClient {
           continue;
         }
 
+        this.enforceResponseSizeLimit(response, maxBytes, safeUrl);
         this.inspectForBlocksAndErrors(response, domain, safeUrl);
         return response;
       } catch (error) {
@@ -750,7 +987,7 @@ export class OlxHttpClient {
    * Downloads a listing image from OLX's CDN and returns its base64-encoded binary content
    * and resolved MIME type for inclusion in MCP `ImageContent` tool responses.
    *
-   * @param url - Full HTTP/HTTPS image URL.
+   * @param url - Full HTTPS image URL on the default port (`443`).
    * @param domain - Target OLX domain used for localized `Referer`/`Origin` headers.
    * @returns Base64-encoded image payload and MIME type.
    */
@@ -767,6 +1004,7 @@ export class OlxHttpClient {
       domain,
       maxBytes: this.maxImageBytes,
       validateRedirectUrl: validateImageUrl,
+      enforcePublicIp: true,
       headers: {
         Accept: 'image/jpeg,image/png,image/webp,image/*;q=0.9,*/*;q=0.8',
       },
@@ -849,17 +1087,19 @@ export class OlxHttpClient {
     maxBytes: number,
     safeUrl: string
   ): void {
-    const rawContentLength =
-      response.headers['content-length'] ?? response.headers['Content-Length'];
-    const headerVal = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
-    if (typeof headerVal === 'string' && /^\d+$/.test(headerVal.trim())) {
-      const declaredLength = Number.parseInt(headerVal.trim(), 10);
-      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-        throw new OlxApiError(
-          `Response Content-Length from ${safeUrl} (${declaredLength} bytes) exceeds maximum allowed limit of ${maxBytes} bytes`,
-          response.statusCode || 413,
-          safeUrl
-        );
+    if (response.statusCode !== 304) {
+      const rawContentLength =
+        response.headers['content-length'] ?? response.headers['Content-Length'];
+      const headerVal = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+      if (typeof headerVal === 'string' && /^\d+$/.test(headerVal.trim())) {
+        const declaredLength = Number.parseInt(headerVal.trim(), 10);
+        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+          throw new OlxApiError(
+            `Response Content-Length from ${safeUrl} (${declaredLength} bytes) exceeds maximum allowed limit of ${maxBytes} bytes`,
+            response.statusCode || 413,
+            safeUrl
+          );
+        }
       }
     }
 

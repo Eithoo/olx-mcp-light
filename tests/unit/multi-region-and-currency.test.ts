@@ -666,5 +666,87 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
       });
       expect(panameraResult.listings.map((l) => l.id)).toEqual(['in-1']);
     });
+
+    it('re-applies converted-price filter after includeDetails enrichment when detail price exceeds maxPrice', async () => {
+      // AtlasV1Adapter: search summary says 93 EUR (<= 400 PLN), detail endpoint returns 94 EUR (> 400 PLN)
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: 301,
+                title: 'Price changed in details',
+                url: 'https://www.olx.pt/d/anuncio/item-301.html',
+                params: [{ key: 'price', value: { value: 93, currency: 'EUR', label: '93 €' } }],
+              },
+            ],
+            metadata: { total_elements: 1 },
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: {
+              id: 301,
+              title: 'Price changed in details',
+              url: 'https://www.olx.pt/d/anuncio/item-301.html',
+              description: '<p>Full details</p>',
+              params: [{ key: 'price', value: { value: 94, currency: 'EUR', label: '94 €' } }],
+            },
+          }),
+        });
+
+      const atlasDetailed = await registry.getAdapter('olx.pt').searchListings({
+        domain: 'olx.pt',
+        query: 'ssd',
+        maxPrice: 400,
+        currency: 'PLN',
+        includeDetails: true,
+      });
+      expect(atlasDetailed.listings).toEqual([]);
+
+      // PanameraAdapter: search summary says 2130 INR (<= 100 PLN), detail endpoint returns 2131 INR (> 100 PLN)
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: 'in-301',
+                title: 'Panamera detail price bump',
+                price: { value: { raw: 2130, currency: { iso_4217: 'INR' }, display: '₹ 2130' } },
+              },
+            ],
+            metadata: { total_ads: 1 },
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: 'in-301',
+                title: 'Panamera detail price bump',
+                description: '<p>Full details</p>',
+                price: { value: { raw: 2131, currency: { iso_4217: 'INR' }, display: '₹ 2131' } },
+              },
+            ],
+          }),
+        });
+
+      const panameraDetailed = await registry.getAdapter('olx.in').searchListings({
+        domain: 'olx.in',
+        query: 'ssd',
+        maxPrice: 100,
+        currency: 'PLN',
+        includeDetails: true,
+      });
+      expect(panameraDetailed.listings).toEqual([]);
+    });
   });
 });

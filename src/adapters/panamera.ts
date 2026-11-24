@@ -65,13 +65,16 @@ export class PanameraAdapter implements OlxAdapter {
   /**
    * Searches listings on `olx.in` or `olx.co.id` via `/api/relevance/v4/search`,
    * supporting cross-currency price conversion and optional full detail enrichment (`includeDetails`).
+   *
+   * Note: When client-side filtering (`excludePromoted`, `titleOnly`, or exact converted-price bounds)
+   * is active, up to 50 candidates are fetched and aligned to the requested `offset` window; resulting
+   * pages may contain fewer than `limit` items (short pages) and callers should continue paging via `offset`.
    */
   public async searchListings(params: SearchListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
     const config = getDomainConfig(domain);
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
-    const page = Math.floor(offset / limit);
 
     const computedPriceFilter =
       params.currency?.trim() || params.minPrice !== undefined || params.maxPrice !== undefined
@@ -88,6 +91,8 @@ export class PanameraAdapter implements OlxAdapter {
       params.excludePromoted || params.titleOnly || needsPricePostFilter
     );
     const fetchSize = needsClientFiltering ? 50 : limit;
+    const page = Math.floor(offset / fetchSize);
+    const skipWithinPage = offset % fetchSize;
 
     const searchParams: Record<string, string | number | boolean | undefined> = {
       query: params.query?.trim() || undefined,
@@ -112,7 +117,8 @@ export class PanameraAdapter implements OlxAdapter {
     });
 
     const items = Array.isArray(response.data) ? response.data : [];
-    let pairedEntries = items.map((item) => ({
+    const windowItems = skipWithinPage > 0 ? items.slice(skipWithinPage) : items;
+    let pairedEntries = windowItems.map((item) => ({
       item,
       summary: this.normalizeItemSummary(item, domain),
     }));
@@ -163,6 +169,10 @@ export class PanameraAdapter implements OlxAdapter {
       listings = detailedResults;
     } else {
       listings = pairedEntries.map(({ summary }) => summary);
+    }
+
+    if (needsPricePostFilter) {
+      listings = filterListingsByConvertedPrice(listings, priceFilter);
     }
 
     if (priceFilter) {

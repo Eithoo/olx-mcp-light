@@ -187,6 +187,40 @@ describe('PanameraAdapter', () => {
       expect(searchParams.size).toBe(50);
     });
 
+    it('aligns Panamera pagination window with requested offset=10, limit=10 when client filtering sets fetchSize=50', async () => {
+      const items: PanameraItem[] = Array.from({ length: 25 }, (_, idx) => ({
+        ...mockPanameraItem,
+        id: String(5000 + idx),
+        title: `Swift Offer #${idx}`,
+        package_id: null,
+      }));
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: items,
+          metadata: { total_ads: 25 },
+        }),
+      });
+
+      const result = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Swift',
+        limit: 10,
+        offset: 10,
+        excludePromoted: true,
+      });
+
+      const searchParams = mockRequester.mock.calls[0]![0].searchParams as Record<string, unknown>;
+      expect(searchParams.page).toBe(0);
+      expect(searchParams.size).toBe(50);
+      expect(result.offset).toBe(10);
+      expect(result.listings).toHaveLength(10);
+      expect(result.listings[0]!.id).toBe('5010');
+      expect(result.listings[9]!.id).toBe('5019');
+    });
+
     it('falls back to /item/item-iid-{id} when title contains only non-Latin characters', () => {
       const hindiItem: PanameraItem = {
         ...mockPanameraItem,

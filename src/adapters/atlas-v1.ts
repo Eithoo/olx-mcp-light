@@ -607,7 +607,11 @@ export class AtlasV1Adapter implements OlxAdapter {
   /**
    * Searches listings on an Atlas v1 marketplace with automatic location/category slug resolution,
    * cross-currency price filter conversion, optional full detail enrichment (`includeDetails`),
-   * and client-side anti-spam filtering (`excludePromoted`, `titleOnly`).
+   * and client-side filtering (`excludePromoted`, `titleOnly`, exact converted-price bounds).
+   *
+   * Note: When client-side filtering is active, up to 50 candidates are fetched from `offset` and
+   * filtered locally; resulting pages may contain fewer than `limit` items (short pages) and
+   * callers should continue paging via `offset`.
    */
   public async searchListings(params: SearchListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
@@ -749,6 +753,10 @@ export class AtlasV1Adapter implements OlxAdapter {
       listings = detailedResults;
     } else {
       listings = pairedEntries.map(({ summary }) => summary);
+    }
+
+    if (needsPricePostFilter) {
+      listings = filterListingsByConvertedPrice(listings, priceFilter);
     }
 
     if (priceFilter) {
