@@ -48,22 +48,21 @@ import type { AtlasOffer, PanameraItem } from '../../src/types/api.js';
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 describe('Multi-Platform & Library Composability (PR 3)', () => {
+  let tempAuthDir: string;
   let tempAuthPath: string;
   let mockRequester: ReturnType<typeof vi.fn<HttpRequester>>;
 
-  beforeEach(() => {
-    tempAuthPath = path.join(
-      os.tmpdir(),
-      `olx-composability-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
-    );
+  beforeEach(async () => {
+    tempAuthDir = await fs.mkdtemp(path.join(os.tmpdir(), 'olx-composability-'));
+    tempAuthPath = path.join(tempAuthDir, 'auth.json');
     mockRequester = vi.fn<HttpRequester>();
   });
 
   afterEach(async () => {
     try {
-      await fs.unlink(tempAuthPath);
+      await fs.rm(tempAuthDir, { recursive: true, force: true });
     } catch {
-      // Ignore missing temp file
+      // Ignore cleanup errors
     }
   });
 
@@ -173,6 +172,17 @@ describe('Multi-Platform & Library Composability (PR 3)', () => {
           (vintedResult.content as Array<{ text: string }>)[0]!.text
         ) as { platform: string; query: string };
         expect(vintedPayload).toEqual({ platform: 'vinted', query: 'jacket' });
+
+        const loginStartResult = await client.callTool({
+          name: 'olx_login_start',
+          arguments: { domain: 'olx.pl' },
+        });
+        expect(loginStartResult.isError).toBeFalsy();
+        const loginStartPayload = JSON.parse(
+          (loginStartResult.content as Array<{ text: string }>)[0]!.text
+        ) as { instructions: string };
+        expect(loginStartPayload.instructions).toContain('olx_login_complete');
+        expect(loginStartPayload.instructions).not.toMatch(/(?<!olx_)login_complete/);
       } finally {
         await client.close().catch(() => undefined);
         await hostServer.close().catch(() => undefined);
@@ -509,7 +519,7 @@ describe('Multi-Platform & Library Composability (PR 3)', () => {
       const searchParams: SearchListingsParams<CustomDomain> = {
         query: 'jacket',
         domain: 'vinted.pl',
-        condition: 'refurbished',
+        condition: 'used',
       };
       const multiParams: MultiRegionSearchParams<CustomDomain> = {
         defaultDomain: 'vinted.de',

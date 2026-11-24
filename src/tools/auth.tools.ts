@@ -46,7 +46,16 @@ export function registerAuthTools(
       },
     },
     async ({ domain }) =>
-      executeToolHandler(() => authManager.startLogin(resolveSingleDomain(domain)))
+      executeToolHandler(async () => {
+        const result = await authManager.startLogin(resolveSingleDomain(domain));
+        if (!prefix) {
+          return result;
+        }
+        return {
+          ...result,
+          instructions: result.instructions.replaceAll('login_complete', `${prefix}login_complete`),
+        };
+      })
   );
 
   server.registerTool(

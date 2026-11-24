@@ -25,9 +25,14 @@ export type SortOption = (typeof SORT_OPTIONS)[number];
 export const ITEM_CONDITIONS = ['new', 'used', 'damaged'] as const;
 
 /**
+ * Search filter condition values accepted by OLX search endpoints.
+ */
+export type SearchCondition = (typeof ITEM_CONDITIONS)[number];
+
+/**
  * Normalized physical item condition values returned across marketplace listings.
  */
-export type ItemCondition = (typeof ITEM_CONDITIONS)[number] | 'refurbished';
+export type ItemCondition = SearchCondition | 'refurbished';
 
 /**
  * Seller account classification filters.
@@ -75,7 +80,7 @@ export interface SearchListingsParams<TDomain extends string = OlxDomain> {
   /** When `true`, restricts results to offers with integrated OLX Delivery / courier shipping. */
   deliveryOnly?: boolean;
   /** Item condition filter (`'new'`, `'used'`, or `'damaged'`). */
-  condition?: ItemCondition;
+  condition?: SearchCondition;
   /** Seller type filter (`'private'` or `'business'`). */
   sellerType?: SellerType;
   /** When `true`, strips paid/promoted/sponsored slots so only organic listings are returned. */
