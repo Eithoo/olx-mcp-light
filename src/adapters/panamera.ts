@@ -118,6 +118,26 @@ export class PanameraAdapter implements OlxAdapter {
 
     const items = Array.isArray(response.data) ? response.data : [];
     const windowItems = skipWithinPage > 0 ? items.slice(skipWithinPage) : items;
+
+    if (
+      !needsClientFiltering &&
+      skipWithinPage > 0 &&
+      items.length === fetchSize &&
+      windowItems.length < limit
+    ) {
+      const nextResponse = await this.httpClient.requestJson<PanameraSearchResponse>({
+        url: `${config.baseUrl}/api/relevance/v4/search`,
+        method: 'GET',
+        domain,
+        searchParams: {
+          ...searchParams,
+          page: page + 1,
+        },
+      });
+      const nextItems = Array.isArray(nextResponse.data) ? nextResponse.data : [];
+      windowItems.push(...nextItems.slice(0, limit - windowItems.length));
+    }
+
     let pairedEntries = windowItems.map((item) => ({
       item,
       summary: this.normalizeItemSummary(item, domain),

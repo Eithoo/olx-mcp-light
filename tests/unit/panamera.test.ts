@@ -221,6 +221,48 @@ describe('PanameraAdapter', () => {
       expect(result.listings[9]!.id).toBe('5019');
     });
 
+    it('fetches next page when unfiltered offset and limit cross a page boundary', async () => {
+      const makeItems = (start: number, count: number): PanameraItem[] =>
+        Array.from({ length: count }, (_, idx) => ({
+          ...mockPanameraItem,
+          id: String(6000 + start + idx),
+          title: `Car #${start + idx}`,
+          package_id: null,
+        }));
+
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: makeItems(0, 10),
+            metadata: { total_ads: 25 },
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: makeItems(10, 10),
+            metadata: { total_ads: 25 },
+          }),
+        });
+
+      const result = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Car',
+        limit: 10,
+        offset: 5,
+      });
+
+      expect(mockRequester).toHaveBeenCalledTimes(2);
+      expect(mockRequester.mock.calls[0]![0].searchParams).toMatchObject({ page: 0, size: 10 });
+      expect(mockRequester.mock.calls[1]![0].searchParams).toMatchObject({ page: 1, size: 10 });
+      expect(result.listings).toHaveLength(10);
+      expect(result.listings[0]!.id).toBe('6005');
+      expect(result.listings[9]!.id).toBe('6014');
+    });
+
     it('falls back to /item/item-iid-{id} when title contains only non-Latin characters', () => {
       const hindiItem: PanameraItem = {
         ...mockPanameraItem,

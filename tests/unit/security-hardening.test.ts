@@ -408,13 +408,14 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         'https://apollo-singapore.akamaized.net:443/v1/files/img/image',
         'https://93.184.216.34/cdn/photo.jpg',
         'https://[2606:4700:4700::1111]/cdn/photo.jpg',
+        'https://[2001:4860:4860::8888]/cdn/photo.jpg',
       ];
       for (const raw of validUrls) {
         expect(validateImageUrl(raw).protocol).toBe('https:');
       }
     });
 
-    it('rejects non-HTTPS, credentialed, custom-port, internal hostname, and private/reserved IP image URLs', () => {
+    it('rejects non-HTTPS, credentialed, custom-port, internal hostname, and non-global/reserved IP image URLs', () => {
       const unsafeUrls = [
         '',
         'not-a-url',
@@ -434,14 +435,24 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         'https://169.254.169.254/latest/meta-data/',
         'https://172.16.0.1/photo.jpg',
         'https://172.31.255.254/photo.jpg',
+        'https://192.0.0.1/photo.jpg',
+        'https://192.0.2.1/photo.jpg',
+        'https://192.88.99.1/photo.jpg',
         'https://192.168.1.10/photo.jpg',
+        'https://198.18.0.1/photo.jpg',
+        'https://198.51.100.1/photo.jpg',
+        'https://203.0.113.1/photo.jpg',
         'https://224.0.0.1/photo.jpg',
         'https://255.255.255.255/photo.jpg',
         'https://[::]/photo.jpg',
         'https://[::1]/photo.jpg',
+        'https://[64:ff9b::1]/photo.jpg',
+        'https://[100::1]/photo.jpg',
+        'https://[2001:db8::1]/photo.jpg',
         'https://[fc00::1]/photo.jpg',
         'https://[fd12:3456::1]/photo.jpg',
         'https://[fe80::1]/photo.jpg',
+        'https://[fec0::1]/photo.jpg',
         'https://[ff02::1]/photo.jpg',
         'https://[::ffff:127.0.0.1]/photo.jpg',
         'https://[::ffff:169.254.169.254]/photo.jpg',
@@ -576,7 +587,21 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
           }
         }) as unknown as DnsLookupFn;
 
-      const blockedIps = ['127.0.0.1', '10.0.0.5', '169.254.169.254', '192.168.1.1', '::1', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1'];
+      const blockedIps = [
+        '127.0.0.1',
+        '10.0.0.5',
+        '169.254.169.254',
+        '192.0.2.1',
+        '192.168.1.1',
+        '198.51.100.1',
+        '203.0.113.1',
+        '::1',
+        '100::1',
+        '2001:db8::1',
+        'fc00::1',
+        'fe80::1',
+        '::ffff:127.0.0.1',
+      ];
       for (const ip of blockedIps) {
         const safeSingle = createSafeDnsLookup(makeMockLookup(ip));
         await expect(
@@ -623,6 +648,7 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         makeMockLookup([
           { address: '93.184.216.34', family: 4 },
           { address: '2606:4700:4700::1111', family: 6 },
+          { address: '2001:4860:4860::8888', family: 6 },
         ])
       );
       const resolvedAll = await new Promise<unknown[]>((resolve, reject) => {
@@ -631,7 +657,7 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
           else resolve(addresses as unknown[]);
         });
       });
-      expect(resolvedAll).toHaveLength(2);
+      expect(resolvedAll).toHaveLength(3);
 
       await expect(
         validateResolvedHostIps('https://cdn.example.com/photo.jpg', async () => [
@@ -642,14 +668,22 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
       await expect(
         validateResolvedHostIps('https://cdn.example.com/photo.jpg', async () => [])
       ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+
+      // Enforces DNS preflight deadline
+      await expect(
+        validateResolvedHostIps(
+          'https://cdn.example.com/photo.jpg',
+          () => new Promise(() => undefined),
+          20
+        )
+      ).rejects.toMatchObject({ name: 'TimeoutError', code: 'ETIMEDOUT' });
     });
 
-    it('aborts oversized streaming downloads mid-stream, redacts URLs, and blocks unsafe redirects in defaultGotScrapingRequester', async () => {
-      const originalProxyEnv = process.env.OLX_PROXY_URL;
-      delete process.env.OLX_PROXY_URL;
-
+    it('enforces public-IP checks on literal IPs, handles 304/transient retries, and aborts streams mid-flight in defaultGotScrapingRequester', async () => {
       let abortedBeforeEnd = false;
       let serverCalledEnd = false;
+      let trapHitCount = 0;
+      let transientAttempts = 0;
       const openServerResponses = new Set<http.ServerResponse>();
       let resolveStreamClosed: (() => void) | undefined;
       const streamClosedPromise = new Promise<void>((resolve) => {
@@ -657,10 +691,36 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
       });
 
       const server = http.createServer((req, res) => {
+        if (req.url === '/ssrf-trap') {
+          trapHitCount++;
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('should never be requested');
+          return;
+        }
         if (req.url === '/redirect-ssrf') {
-          res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+          const port = (server.address() as { port: number }).port;
+          res.writeHead(302, { Location: `http://127.0.0.1:${port}/ssrf-trap` });
           res.end();
-          serverCalledEnd = true;
+          return;
+        }
+        if (req.url === '/not-modified-large') {
+          res.writeHead(304, { 'Content-Length': '5000' });
+          res.end();
+          return;
+        }
+        if (req.url === '/transient-oversized') {
+          transientAttempts++;
+          if (transientAttempts === 1) {
+            res.writeHead(503, {
+              'Content-Type': 'text/plain',
+              'Content-Length': '2048',
+              'Retry-After': '0',
+            });
+            res.end(Buffer.alloc(2048, 0x58));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"recovered":true}');
           return;
         }
         // Stream chunk exceeding maxResponseBytes (256) WITHOUT calling res.end()
@@ -692,28 +752,25 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         baseRetryDelayMs: 0,
         maxRetries: 0,
         maxResponseBytes: 256,
+        proxyUrl: '',
       });
 
+      let watchdogId: ReturnType<typeof setTimeout> | undefined;
       try {
+        const watchdogPromise = new Promise<never>((_resolve, reject) => {
+          watchdogId = setTimeout(() => {
+            reject(new Error('Timed out waiting for server response socket close'));
+          }, 2000);
+        });
+
         let sizeErr: unknown;
         try {
           await client.requestText({ url: `${credentialedBaseUrl}/stream-oversized` });
         } catch (err) {
           sizeErr = err;
         }
-        let timeoutId: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([
-            streamClosedPromise,
-            new Promise<void>((resolve) => {
-              timeoutId = setTimeout(resolve, 250);
-            }),
-          ]);
-        } finally {
-          if (timeoutId !== undefined) {
-            clearTimeout(timeoutId);
-          }
-        }
+        await Promise.race([streamClosedPromise, watchdogPromise]);
+
         expect(sizeErr).toBeInstanceOf(OlxApiError);
         expect((sizeErr as OlxApiError).statusCode).toBe(413);
         expect((sizeErr as OlxApiError).message).not.toContain('secretpass');
@@ -722,17 +779,41 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         expect(serverCalledEnd).toBe(false);
         expect(abortedBeforeEnd).toBe(true);
 
+        // Redirect hook intercepts loopback SSRF trap before issuing second request
         await expect(
           client.requestText({
             url: `${baseUrl}/redirect-ssrf`,
             validateRedirectUrl: validateImageUrl,
           })
         ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(trapHitCount).toBe(0);
+
+        // enforcePublicIp rejects literal loopback destinations even without validateRedirectUrl
+        await expect(
+          client.requestText({
+            url: `${baseUrl}/ssrf-trap`,
+            enforcePublicIp: true,
+          })
+        ).rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(trapHitCount).toBe(0);
+
+        // Bodyless 304 with Content-Length > maxBytes is permitted by defaultGotScrapingRequester
+        const notModifiedRes = await client.requestText({
+          url: `${baseUrl}/not-modified-large`,
+        });
+        expect(notModifiedRes.statusCode).toBe(304);
+
+        // Oversized transient 503 preserves status + Retry-After and recovers on retry
+        const recoveredRes = await client.requestText({
+          url: `${baseUrl}/transient-oversized`,
+          maxRetries: 1,
+        });
+        expect(recoveredRes.statusCode).toBe(200);
+        expect(JSON.parse(recoveredRes.body)).toEqual({ recovered: true });
+        expect(transientAttempts).toBe(2);
       } finally {
-        if (originalProxyEnv === undefined) {
-          delete process.env.OLX_PROXY_URL;
-        } else {
-          process.env.OLX_PROXY_URL = originalProxyEnv;
+        if (watchdogId !== undefined) {
+          clearTimeout(watchdogId);
         }
         for (const res of openServerResponses) {
           res.destroy();

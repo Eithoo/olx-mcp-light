@@ -230,7 +230,7 @@ function isDisallowedIpv4(hostname: string): boolean {
   if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
     return true;
   }
-  const [a, b] = octets as [number, number, number, number];
+  const [a, b, c] = octets as [number, number, number, number];
   return (
     a === 0 ||
     a === 10 ||
@@ -238,7 +238,13 @@ function isDisallowedIpv4(hostname: string): boolean {
     a === 127 ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 192 && b === 88 && c === 99) ||
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     a >= 224
   );
 }
@@ -274,14 +280,80 @@ function isDisallowedIpv6(hostname: string): boolean {
   ) {
     return true;
   }
+  // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (
+    hextets[0] === 0x0064 &&
+    hextets[1] === 0xff9b &&
+    ((hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0) ||
+      hextets[2] === 0x0001)
+  ) {
+    return true;
+  }
+  // Discard-only 100::/64
+  if (hextets[0] === 0x0100 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0) {
+    return true;
+  }
+  // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
+  if (
+    hextets[0] === 0x2001 &&
+    (hextets[1] === 0 ||
+      (hextets[1] === 0x0002 && hextets[2] === 0) ||
+      hextets[1] === 0x0db8)
+  ) {
+    return true;
+  }
   const first = hextets[0]!;
-  // fc00::/7 (unique local), fe80::/10 (link-local), ff00::/8 (multicast)
-  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00;
+  // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (deprecated site-local), ff00::/8 (multicast)
+  return (
+    (first & 0xfe00) === 0xfc00 ||
+    (first & 0xffc0) === 0xfe80 ||
+    (first & 0xffc0) === 0xfec0 ||
+    (first & 0xff00) === 0xff00
+  );
+}
+
+function normalizeBareHostname(rawHostname: string): string {
+  const lower = rawHostname.trim().toLowerCase();
+  const unwrapped = lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
+  return unwrapped.replace(/\.+$/, '');
+}
+
+function assertPublicHostnameAndLiteralIp(parsed: URL): void {
+  const hostname = normalizeBareHostname(parsed.hostname);
+
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new OlxError(
+      `Disallowed internal hostname "${parsed.hostname}".`,
+      'INVALID_PARAMETERS'
+    );
+  }
+
+  if (isIPv4(hostname)) {
+    if (isDisallowedIpv4(hostname)) {
+      throw new OlxError(
+        `Disallowed non-global or reserved IPv4 host "${parsed.hostname}".`,
+        'INVALID_PARAMETERS'
+      );
+    }
+  } else if (isIPv6(hostname) || hostname.includes(':')) {
+    if (isDisallowedIpv6(hostname)) {
+      throw new OlxError(
+        `Disallowed non-global or reserved IPv6 host "${parsed.hostname}".`,
+        'INVALID_PARAMETERS'
+      );
+    }
+  }
 }
 
 /**
  * Validates that an image URL uses HTTPS on default port without embedded credentials
- * and does not target localhost, internal hosts, or private/link-local/loopback IP ranges.
+ * and does not target localhost, internal hosts, or non-global/reserved IP ranges.
  *
  * @throws {OlxError} With code `INVALID_PARAMETERS` if the URL is invalid or unsafe.
  */
@@ -319,39 +391,7 @@ export function validateImageUrl(rawUrl: string): URL {
     );
   }
 
-  const rawHost = parsed.hostname.toLowerCase();
-  const unwrappedHost =
-    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-  const hostname = unwrappedHost.replace(/\.+$/, '');
-
-  if (
-    !hostname ||
-    hostname === 'localhost' ||
-    hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal')
-  ) {
-    throw new OlxError(
-      `Disallowed internal image hostname "${parsed.hostname}".`,
-      'INVALID_PARAMETERS'
-    );
-  }
-
-  if (isIPv4(hostname)) {
-    if (isDisallowedIpv4(hostname)) {
-      throw new OlxError(
-        `Disallowed private or reserved IPv4 image host "${parsed.hostname}".`,
-        'INVALID_PARAMETERS'
-      );
-    }
-  } else if (isIPv6(hostname) || hostname.includes(':')) {
-    if (isDisallowedIpv6(hostname)) {
-      throw new OlxError(
-        `Disallowed private or reserved IPv6 image host "${parsed.hostname}".`,
-        'INVALID_PARAMETERS'
-      );
-    }
-  }
+  assertPublicHostnameAndLiteralIp(parsed);
 
   return parsed;
 }
@@ -489,31 +529,70 @@ export function createSafeDnsLookup(baseLookup: DnsLookupFn = dns.lookup): Looku
  *
  * @throws {OlxError} With code `INVALID_PARAMETERS` if the URL or any resolved IP is disallowed.
  */
+function parseDestinationUrl(rawUrl: string | URL): URL {
+  if (rawUrl instanceof URL) {
+    return rawUrl;
+  }
+  try {
+    return new URL(rawUrl);
+  } catch {
+    throw new OlxError(`Invalid target URL: "${String(rawUrl)}"`, 'INVALID_PARAMETERS');
+  }
+}
+
+/**
+ * Resolves all DNS addresses for `rawUrl` and rejects if any resolved IP belongs to a
+ * non-global, private, loopback, link-local, unspecified, CGNAT, multicast, ULA, or IPv4-mapped range.
+ *
+ * @throws {OlxError} With code `INVALID_PARAMETERS` if the URL or any resolved IP is disallowed.
+ */
 export async function validateResolvedHostIps(
   rawUrl: string | URL,
-  lookupAll: DnsLookupAllFn = defaultDnsLookupAll
+  lookupAll: DnsLookupAllFn = defaultDnsLookupAll,
+  timeoutMs?: number
 ): Promise<void> {
-  const parsed = typeof rawUrl === 'string' ? validateImageUrl(rawUrl) : rawUrl;
-  const rawHost = parsed.hostname.toLowerCase();
-  const unwrapped =
-    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-  const hostname = unwrapped.replace(/\.+$/, '');
+  const parsed = parseDestinationUrl(rawUrl);
+  assertPublicHostnameAndLiteralIp(parsed);
 
+  const hostname = normalizeBareHostname(parsed.hostname);
   if (isIPv4(hostname) || isIPv6(hostname)) {
-    if (isDisallowedResolvedIp(hostname)) {
-      throw new OlxError(
-        `Disallowed private or reserved IP address "${parsed.hostname}".`,
-        'INVALID_PARAMETERS'
-      );
-    }
     return;
   }
 
+  const lookupPromise = lookupAll(hostname, { all: true });
   let resolved: Array<{ address: string; family: number }>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
   try {
-    resolved = await lookupAll(hostname, { all: true });
+    if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+      if (timeoutMs <= 0) {
+        throw Object.assign(new Error(`DNS resolution timed out for "${parsed.hostname}"`), {
+          name: 'TimeoutError',
+          code: 'ETIMEDOUT',
+        });
+      }
+      resolved = await Promise.race([
+        lookupPromise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              Object.assign(
+                new Error(`DNS resolution exceeded ${timeoutMs}ms timeout for "${parsed.hostname}"`),
+                { name: 'TimeoutError', code: 'ETIMEDOUT' }
+              )
+            );
+          }, timeoutMs);
+        }),
+      ]);
+    } else {
+      resolved = await lookupPromise;
+    }
   } catch (error) {
     if (error instanceof OlxError) {
+      throw error;
+    }
+    const errWithMeta = error as { name?: string; code?: string };
+    if (errWithMeta?.name === 'TimeoutError' || errWithMeta?.code === 'ETIMEDOUT') {
       throw error;
     }
     throw new OlxError(
@@ -523,6 +602,10 @@ export async function validateResolvedHostIps(
       'INVALID_PARAMETERS',
       { cause: error }
     );
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 
   if (!Array.isArray(resolved) || resolved.length === 0) {
@@ -542,12 +625,52 @@ export async function validateResolvedHostIps(
   }
 }
 
+class OversizedTransientResponseError extends OlxApiError {
+  public readonly headers?: Record<string, string | string[] | undefined>;
+
+  constructor(
+    message: string,
+    statusCode: number,
+    url: string,
+    headers?: Record<string, string | string[] | undefined>,
+    options?: ErrorOptions
+  ) {
+    super(message, statusCode, url, undefined, options);
+    this.headers = headers;
+  }
+}
+
 const DEFAULT_IMAGE_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 interface GotCancelableRequest<T> extends Promise<T> {
   cancel(reason?: string): void;
-  on(event: 'response', listener: (response: { statusCode?: number }) => void): this;
+  on(
+    event: 'request',
+    listener: (clientRequest: {
+      prependOnceListener?(
+        event: 'response',
+        listener: (response: {
+          statusCode?: number;
+          headers?: Record<string, string | string[] | undefined>;
+        }) => void
+      ): unknown;
+      once(
+        event: 'response',
+        listener: (response: {
+          statusCode?: number;
+          headers?: Record<string, string | string[] | undefined>;
+        }) => void
+      ): unknown;
+    }) => void
+  ): this;
+  on(
+    event: 'response',
+    listener: (response: {
+      statusCode?: number;
+      headers?: Record<string, string | string[] | undefined>;
+    }) => void
+  ): this;
   on(event: 'downloadProgress', listener: (progress: { transferred: number; total?: number }) => void): this;
 }
 
@@ -573,9 +696,21 @@ const defaultGotScrapingRequester: HttpRequester = async (
       ? (rawValidateRedirectUrl as (url: string) => void)
       : undefined;
   const enforcePublicIp = rawEnforcePublicIp === true;
-  const proxyUrl = typeof gotOpts.proxyUrl === 'string' ? gotOpts.proxyUrl : undefined;
+  const proxyUrl = typeof gotOpts.proxyUrl === 'string' && gotOpts.proxyUrl ? gotOpts.proxyUrl : undefined;
+  const timeoutConfig =
+    gotOpts.timeout && typeof gotOpts.timeout === 'object'
+      ? ({ ...(gotOpts.timeout as Record<string, unknown>) })
+      : undefined;
+  const rawTimeoutMs = timeoutConfig?.request;
+  const requestDeadlineAt =
+    typeof rawTimeoutMs === 'number' && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+      ? Date.now() + rawTimeoutMs
+      : undefined;
 
   if (enforcePublicIp) {
+    const initialTargetUrl = parseDestinationUrl(String(gotOpts.url ?? ''));
+    assertPublicHostnameAndLiteralIp(initialTargetUrl);
+
     // Bypass got-scraping's ALPN probe and http2-wrapper so Node's https.request uses dnsLookup directly
     gotOpts.http2 = false;
     gotOpts.useHeaderGenerator = false;
@@ -594,12 +729,27 @@ const defaultGotScrapingRequester: HttpRequester = async (
     gotOpts.headers = currentHeaders;
 
     if (proxyUrl) {
-      await validateResolvedHostIps(String(gotOpts.url ?? ''));
+      const remainingPreflightMs =
+        requestDeadlineAt !== undefined ? requestDeadlineAt - Date.now() : undefined;
+      await validateResolvedHostIps(initialTargetUrl, defaultDnsLookupAll, remainingPreflightMs);
+      if (requestDeadlineAt !== undefined) {
+        const remainingRequestMs = requestDeadlineAt - Date.now();
+        if (remainingRequestMs <= 0) {
+          throw Object.assign(
+            new Error(`Request timeout exceeded during DNS preflight for "${initialTargetUrl.hostname}"`),
+            { name: 'TimeoutError', code: 'ETIMEDOUT' }
+          );
+        }
+        gotOpts.timeout = {
+          ...timeoutConfig,
+          request: remainingRequestMs,
+        };
+      }
     }
   }
 
   let redirectValidationError: unknown;
-  if (validateRedirectUrl || (enforcePublicIp && proxyUrl)) {
+  if (validateRedirectUrl || enforcePublicIp) {
     const existingHooks =
       gotOpts.hooks && typeof gotOpts.hooks === 'object'
         ? (gotOpts.hooks as Record<string, unknown>)
@@ -617,8 +767,14 @@ const defaultGotScrapingRequester: HttpRequester = async (
             if (validateRedirectUrl) {
               validateRedirectUrl(target);
             }
-            if (enforcePublicIp && proxyUrl) {
-              await validateResolvedHostIps(target);
+            if (enforcePublicIp) {
+              const targetUrl = parseDestinationUrl(target);
+              assertPublicHostnameAndLiteralIp(targetUrl);
+              if (proxyUrl) {
+                const remainingMs =
+                  requestDeadlineAt !== undefined ? requestDeadlineAt - Date.now() : undefined;
+                await validateResolvedHostIps(targetUrl, defaultDnsLookupAll, remainingMs);
+              }
             }
           } catch (error) {
             redirectValidationError = error;
@@ -642,14 +798,36 @@ const defaultGotScrapingRequester: HttpRequester = async (
   let sizeLimitExceeded = false;
   let observedBytes = 0;
   let responseStatusCode: number | undefined;
+  let responseHeaders: Record<string, string | string[] | undefined> | undefined;
 
   if (maxBytes !== undefined && typeof request.on === 'function') {
+    request.on('request', (clientReq) => {
+      responseStatusCode = undefined;
+      responseHeaders = undefined;
+      const onNativeResponse = (res: {
+        statusCode?: number;
+        headers?: Record<string, string | string[] | undefined>;
+      }) => {
+        responseStatusCode = res.statusCode;
+        responseHeaders = res.headers;
+      };
+      if (typeof clientReq?.prependOnceListener === 'function') {
+        clientReq.prependOnceListener('response', onNativeResponse);
+      } else if (typeof clientReq?.once === 'function') {
+        clientReq.once('response', onNativeResponse);
+      }
+    });
     request.on('response', (res) => {
       responseStatusCode = res.statusCode;
+      responseHeaders = res.headers;
     });
     request.on('downloadProgress', (progress) => {
       const transferred = progress.transferred ?? 0;
-      const declaredTotal = responseStatusCode === 304 ? 0 : (progress.total ?? 0);
+      const canUseDeclaredTotal =
+        responseStatusCode !== undefined &&
+        responseStatusCode !== 204 &&
+        responseStatusCode !== 304;
+      const declaredTotal = canUseDeclaredTotal ? (progress.total ?? 0) : 0;
       const currentBytes = Math.max(transferred, declaredTotal);
       if (!sizeLimitExceeded && currentBytes > maxBytes) {
         sizeLimitExceeded = true;
@@ -677,14 +855,28 @@ const defaultGotScrapingRequester: HttpRequester = async (
       throw chainedOlxError;
     }
     if (sizeLimitExceeded && maxBytes !== undefined) {
+      const cancelResponse = (
+        error as {
+          response?: {
+            statusCode?: number;
+            headers?: Record<string, string | string[] | undefined>;
+          };
+        }
+      )?.response;
+      const effectiveStatus = responseStatusCode ?? cancelResponse?.statusCode;
+      const effectiveHeaders = responseHeaders ?? cancelResponse?.headers;
       const targetUrl = redactSensitiveText(String(gotOpts.url ?? ''), proxyUrl);
-      throw new OlxApiError(
-        `Response from ${targetUrl} exceeded maximum allowed size (${observedBytes} > ${maxBytes} bytes)`,
-        413,
-        targetUrl,
-        undefined,
-        { cause: error }
-      );
+      const message = `Response from ${targetUrl} exceeded maximum allowed size (${observedBytes} > ${maxBytes} bytes)`;
+      if (effectiveStatus !== undefined && TRANSIENT_STATUS_CODES.has(effectiveStatus)) {
+        throw new OversizedTransientResponseError(
+          message,
+          effectiveStatus,
+          targetUrl,
+          effectiveHeaders,
+          { cause: error }
+        );
+      }
+      throw new OlxApiError(message, 413, targetUrl, undefined, { cause: error });
     }
     throw error;
   }
@@ -893,6 +1085,21 @@ export class OlxHttpClient {
         this.inspectForBlocksAndErrors(response, domain, safeUrl);
         return response;
       } catch (error) {
+        if (error instanceof OversizedTransientResponseError) {
+          if (attempt < maxRetries) {
+            attempt++;
+            const retryAfterHeader =
+              error.headers?.['retry-after'] ?? error.headers?.['Retry-After'];
+            const delayMs = this.calculateBackoffDelay(attempt, retryAfterHeader);
+            logger.warn(
+              `Transient status ${error.statusCode} on ${safeUrl}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`
+            );
+            await this.sleep(delayMs);
+            continue;
+          }
+          throw new OlxApiError(error.message, 413, error.url, undefined, { cause: error });
+        }
+
         if (error instanceof OlxError) {
           throw error;
         }
@@ -1087,7 +1294,7 @@ export class OlxHttpClient {
     maxBytes: number,
     safeUrl: string
   ): void {
-    if (response.statusCode !== 304) {
+    if (response.statusCode !== 204 && response.statusCode !== 304) {
       const rawContentLength =
         response.headers['content-length'] ?? response.headers['Content-Length'];
       const headerVal = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
