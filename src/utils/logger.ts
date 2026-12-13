@@ -31,6 +31,27 @@ function getConfiguredLevel(): LogLevel {
 }
 
 /**
+ * Redacts embedded URL credentials, Bearer/JWT tokens, OAuth tokens, and Cookie headers from log text.
+ * Self-contained to avoid circular imports with `formatters.ts`.
+ */
+function redactLogText(text: string): string {
+  return text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s]+)@([^/\s@]+)/gi, '$1:***@$3')
+    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '$1: ***')
+    .replace(/\b(authorization)\s*:\s*(?:Bearer|Basic)\s+[^\s;"']+/gi, '$1: ***')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 ***')
+    .replace(
+      /\b(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)=[^&\s;"']+/gi,
+      '$1=***'
+    )
+    .replace(
+      /"(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)"\s*:\s*"[^"]*"/gi,
+      '"$1":"***"'
+    )
+    .replace(/eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, 'eyJ***.***');
+}
+
+/**
  * Safely serializes arbitrary metadata or Error instances without throwing on circular references.
  */
 function formatMetadata(meta: unknown): string {
@@ -38,12 +59,12 @@ function formatMetadata(meta: unknown): string {
     return '';
   }
   if (meta instanceof Error) {
-    return ` ${meta.name}: ${meta.message}`;
+    return ` ${redactLogText(`${meta.name}: ${meta.message}`)}`;
   }
   try {
-    return ` ${JSON.stringify(meta)}`;
+    return ` ${redactLogText(JSON.stringify(meta))}`;
   } catch {
-    return ` ${String(meta)}`;
+    return ` ${redactLogText(String(meta))}`;
   }
 }
 
@@ -57,9 +78,10 @@ function writeStderr(level: Exclude<LogLevel, 'silent'>, message: string, meta?:
   }
 
   const timestamp = new Date().toISOString();
+  const safeMessage = redactLogText(message);
   const suffix = formatMetadata(meta);
   process.stderr.write(
-    `[${timestamp}] [olx-mcp-light:${level.toUpperCase()}] ${message}${suffix}\n`
+    `[${timestamp}] [olx-mcp-light:${level.toUpperCase()}] ${safeMessage}${suffix}\n`
   );
 }
 

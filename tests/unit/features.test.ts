@@ -3010,7 +3010,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
               body: JSON.stringify({ error: 'expired access token' }),
             })
             .mockImplementationOnce(async (req) => {
-              expect(req.url).toContain('/oauth2/token');
+              expect(req.url).toContain('/oauth/token');
               vi.setSystemTime(baseTime + 301_000);
               return {
                 statusCode: 200,
@@ -3185,7 +3185,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
               body: JSON.stringify({ error: 'expired access token' }),
             })
             .mockImplementationOnce(async (req) => {
-              expect(req.url).toContain('/oauth2/token');
+              expect(req.url).toContain('/oauth/token');
               // Expire pendingCreateAttempts during the 401 token refresh
               vi.setSystemTime(baseTime + 301_000);
               return {
@@ -3796,7 +3796,7 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
             })
           ).rejects.toBeInstanceOf(OlxAuthError);
 
-          expect(mockRequester.mock.calls[4]![0].url).toContain('/oauth2/token');
+          expect(mockRequester.mock.calls[4]![0].url).toContain('/oauth/token');
           const secondAttemptFallbackMsgId = (
             JSON.parse(mockRequester.mock.calls[3]![0].body as string) as {
               message: { message_id: string };

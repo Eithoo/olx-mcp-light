@@ -386,7 +386,7 @@ describe('Empirical Challenger 2: HTTP Client Lifecycle & Adapter Robustness', (
         });
         const parsedPT = parseMcpPayload<{ domain: string; authorizationUrl: string }>(resPT);
         expect(parsedPT.domain).toBe('olx.pt');
-        expect(parsedPT.authorizationUrl).toContain('login.olx.pt');
+        expect(parsedPT.authorizationUrl).toContain('https://auth.olx.pt/authorize');
 
         // Romania
         const resRO = await mcpClient.callTool({
@@ -395,7 +395,7 @@ describe('Empirical Challenger 2: HTTP Client Lifecycle & Adapter Robustness', (
         });
         const parsedRO = parseMcpPayload<{ domain: string; authorizationUrl: string }>(resRO);
         expect(parsedRO.domain).toBe('olx.ro');
-        expect(parsedRO.authorizationUrl).toContain('login.olx.ro');
+        expect(parsedRO.authorizationUrl).toContain('https://auth.olx.ro/authorize');
 
         // Case/whitespace variant: " polska "
         const resPL = await mcpClient.callTool({
@@ -404,7 +404,16 @@ describe('Empirical Challenger 2: HTTP Client Lifecycle & Adapter Robustness', (
         });
         const parsedPL = parseMcpPayload<{ domain: string; authorizationUrl: string }>(resPL);
         expect(parsedPL.domain).toBe('olx.pl');
-        expect(parsedPL.authorizationUrl).toContain('login.olx.pl');
+        expect(parsedPL.authorizationUrl).toContain('https://auth.olx.pl/authorize');
+
+        // Kazakhstan (remains on AWS Cognito)
+        const resKZ = await mcpClient.callTool({
+          name: 'login_start',
+          arguments: { domain: 'KZ' },
+        });
+        const parsedKZ = parseMcpPayload<{ domain: string; authorizationUrl: string }>(resKZ);
+        expect(parsedKZ.domain).toBe('olx.kz');
+        expect(parsedKZ.authorizationUrl).toContain('https://login.olx.kz/oauth2/authorize');
       });
 
       it('get_auth_status resolves all 9 supported domains via ISO codes', async () => {

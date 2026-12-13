@@ -314,6 +314,22 @@ export function extractDomainFromUrl(input: string): OlxDomain | undefined {
   return undefined;
 }
 
+export const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
+/**
+ * Formats an epoch millisecond timestamp as an ISO-8601 string if it is finite
+ * and within JavaScript's valid `Date` range (`±8.64e15` ms), returning `undefined` otherwise.
+ */
+export function formatSafeIsoDate(epochMs: number | undefined): string | undefined {
+  if (typeof epochMs !== 'number' || !Number.isFinite(epochMs)) {
+    return undefined;
+  }
+  if (Math.abs(epochMs) > MAX_VALID_DATE_MS) {
+    return undefined;
+  }
+  return new Date(epochMs).toISOString();
+}
+
 /**
  * Safely sanitizes a proxy URL by replacing any plaintext password with `***`.
  *
@@ -321,19 +337,25 @@ export function extractDomainFromUrl(input: string): OlxDomain | undefined {
  * maskProxyUrl('http://admin:secret123@proxy:8080') // 'http://admin:***@proxy:8080/'
  */
 export function maskProxyUrl(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.password) {
-      parsed.password = '***';
+  if (rawUrl.includes('://')) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.password) {
+        parsed.password = '***';
+      }
+      return parsed.toString();
+    } catch {
+      // Fall back to regex below
     }
-    return parsed.toString();
-  } catch {
-    return rawUrl.replace(/(:\/\/[^:]+):([^@]+)@/, '$1:***@');
   }
+  return rawUrl
+    .replace(/(:\/\/[^/\s:@]+):(.+)@([^/\s@]+)/, '$1:***@$3')
+    .replace(/^([^/\s:@]+):(.+)@([^/\s@]+)$/, '$1:***@$3');
 }
 
 /**
- * Redacts embedded proxy URL credentials and passwords from arbitrary error or log strings.
+ * Redacts embedded proxy URL credentials, Bearer/Basic/JWT tokens, OAuth tokens, and Cookie headers
+ * from arbitrary error or log strings.
  */
 export function redactSensitiveText(text: string, proxyUrl?: string): string {
   let sanitized = text;
@@ -365,7 +387,20 @@ export function redactSensitiveText(text: string, proxyUrl?: string): string {
     }
   }
 
-  return sanitized.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s@]+)@/gi, '$1:***@');
+  return sanitized
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s]+)@([^/\s@]+)/gi, '$1:***@$3')
+    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '$1: ***')
+    .replace(/\b(authorization)\s*:\s*(?:Bearer|Basic)\s+[^\s;"']+/gi, '$1: ***')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 ***')
+    .replace(
+      /\b(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)=[^&\s;"']+/gi,
+      '$1=***'
+    )
+    .replace(
+      /"(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)"\s*:\s*"[^"]*"/gi,
+      '"$1":"***"'
+    )
+    .replace(/eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, 'eyJ***.***');
 }
 
 /**

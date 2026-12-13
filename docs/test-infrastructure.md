@@ -74,7 +74,7 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **694 tests across 26 test files** organized into unit and integration directories:
+The test suite encompasses **719 tests across 27 test files** organized into unit and integration directories:
 
 ```
 olx-mcp-light/
@@ -106,7 +106,8 @@ olx-mcp-light/
 │       ├── panamera.test.ts                    <-- Panamera South/Southeast Asian adapter tests
 │       ├── pkce.test.ts                        <-- RFC 7636 PKCE crypto & callback parser unit tests
 │       ├── production-readiness.test.ts        <-- Primary Tier 1-4 Production Readiness Suite
-│       └── security-hardening.test.ts          <-- SSRF, PKCE state, storage locks, proxy redaction & runtime checks
+│       ├── security-hardening.test.ts          <-- SSRF, PKCE state, storage locks, proxy redaction & runtime checks
+│       └── session-resilience.test.ts          <-- Auth0 migration, env bootstrap, mtime reload, fallback, alerts & keep-alive
 ```
 
 ---
@@ -157,9 +158,9 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 26 test files (694 tests passing, 0 failures).
+- [ ] `npm test` passes with 100% success rate across all 27 test files (719 tests passing, 0 failures).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.
-- [ ] No regression introduced into existing baseline tests across all 26 test files.
+- [ ] No regression introduced into existing baseline tests across all 27 test files.
 
