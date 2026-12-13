@@ -29,7 +29,7 @@ export function registerAuthTools(
     {
       title: 'Start OLX Login',
       description:
-        'Initiates the conversational OAuth 2.0 PKCE login flow for OLX and returns the authorization URL for the user to open in their browser.',
+        '[Auth setup — only for login-required tools] Initiates the conversational OAuth 2.0 PKCE login flow for OLX and returns the authorization URL for the user to open in their browser.',
       inputSchema: {
         domain: z
           .string()
@@ -63,7 +63,7 @@ export function registerAuthTools(
     {
       title: 'Complete OLX Login',
       description:
-        'Completes OLX login using a PKCE callback URL/code, or by importing an access_token / refresh_token (JSON bundle, Cookie string, or Bearer JWT).',
+        '[Auth setup — only for login-required tools] Completes OLX login using a PKCE callback URL/code, or by importing an access_token / refresh_token (JSON bundle, Cookie string, or Bearer JWT).',
       inputSchema: {
         redirect_url_or_code: z
           .string()
@@ -114,7 +114,7 @@ export function registerAuthTools(
     {
       title: 'Get Auth Status',
       description:
-        'Checks whether the user is currently authenticated on OLX and returns token expiration and refresh capability.',
+        '[No login required] Checks whether the user is currently authenticated on OLX and returns token expiration and refresh capability.',
       inputSchema: {
         domain: z
           .string()
@@ -138,7 +138,8 @@ export function registerAuthTools(
     `${prefix}logout`,
     {
       title: 'Log Out',
-      description: 'Clears stored OLX authentication tokens from ~/.olx/auth.json.',
+      description:
+        '[Auth setup — only for login-required tools] Clears stored OLX authentication tokens from ~/.olx/auth.json.',
       inputSchema: {
         domain: z
           .string()

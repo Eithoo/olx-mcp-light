@@ -27,7 +27,7 @@ export function registerFavoritesTools(
     `${prefix}list_favorites`,
     {
       title: 'List Favorites',
-      description: "List the authenticated user's observed/favorited OLX listings.",
+      description: "[Requires login] List the authenticated user's observed/favorited OLX listings.",
       inputSchema: {
         domain: z
           .string()
@@ -66,7 +66,8 @@ export function registerFavoritesTools(
     `${prefix}add_favorite`,
     {
       title: 'Add Favorite',
-      description: "Add an OLX listing to the authenticated user's favorites watchlist.",
+      description:
+        "[Requires login] Add an OLX listing to the authenticated user's favorites watchlist.",
       inputSchema: {
         listing_id: z
           .string()
@@ -96,7 +97,8 @@ export function registerFavoritesTools(
     `${prefix}remove_favorite`,
     {
       title: 'Remove Favorite',
-      description: "Remove an OLX listing from the authenticated user's favorites watchlist.",
+      description:
+        "[Requires login] Remove an OLX listing from the authenticated user's favorites watchlist.",
       inputSchema: {
         listing_id: z
           .string()

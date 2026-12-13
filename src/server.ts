@@ -56,6 +56,38 @@ export interface OlxMcpServerContext {
 }
 
 /**
+ * Builds MCP server instructions clearly separating public zero-auth tools
+ * from authenticated account and session-setup tools.
+ */
+export function buildServerInstructions(toolMode: OlxToolMode, toolPrefix = ''): string {
+  const prefix = normalizeToolPrefix(toolPrefix);
+
+  if (toolMode === 'basic') {
+    return [
+      'OLX MCP server (`basic` mode, 2 tools).',
+      'No login required: ALL 2 exposed tools work publicly without authentication by default — call them directly:',
+      `- ${prefix}search_listings_basic`,
+      `- ${prefix}get_listing_details`,
+    ].join('\n');
+  }
+
+  return [
+    'OLX MCP server (`full` mode, 15 tools).',
+    '',
+    '1. Public / No login required (default — call directly without `login_*`):',
+    `- ${prefix}search_listings_basic, ${prefix}search_listings, ${prefix}get_listing_details, ${prefix}get_seller_listings`,
+    `- ${prefix}check_health, ${prefix}get_auth_status`,
+    '',
+    `2. Account / Requires login (OAuth session via \`${prefix}login_start\` / \`${prefix}login_complete\` or \`~/.olx/auth.json\` — Atlas v1 markets only):`,
+    `- ${prefix}list_favorites, ${prefix}add_favorite, ${prefix}remove_favorite`,
+    `- ${prefix}list_messages, ${prefix}read_thread, ${prefix}send_message`,
+    '',
+    '3. Session setup (optional — only needed for account/login-required tools):',
+    `- ${prefix}login_start, ${prefix}login_complete, ${prefix}logout`,
+  ].join('\n');
+}
+
+/**
  * Constructs and configures a ready-to-connect `McpServer` instance, or composes OLX tools
  * onto an existing `options.server` instance with an optional `toolPrefix`.
  *
@@ -84,10 +116,15 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
 
   const server =
     options.server ??
-    new McpServer({
-      name: 'olx-mcp-light',
-      version: SERVER_VERSION,
-    });
+    new McpServer(
+      {
+        name: 'olx-mcp-light',
+        version: SERVER_VERSION,
+      },
+      {
+        instructions: buildServerInstructions(toolMode, toolPrefix),
+      }
+    );
 
   const registeredHandles: RegisteredTool[] = [];
   const registrationTarget = options.server

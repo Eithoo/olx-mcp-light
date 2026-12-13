@@ -7,7 +7,11 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HttpRequester } from '../../src/http/client.js';
-import { createOlxMcpServer, type OlxMcpServerContext } from '../../src/server.js';
+import {
+  buildServerInstructions,
+  createOlxMcpServer,
+  type OlxMcpServerContext,
+} from '../../src/server.js';
 import type {
   BasicSearchResult,
   NormalizedListingDetails,
@@ -80,6 +84,11 @@ describe('MCP Server Integration Tests', () => {
 
   describe('Tool Registration', () => {
     it('registers all 15 required tools with valid schemas and descriptions in default full mode', async () => {
+      const instructions = client.getInstructions() ?? '';
+      expect(instructions).toContain('Public / No login required');
+      expect(instructions).toContain('Requires login');
+      expect(instructions).toContain('Session setup');
+
       const response = await client.listTools();
       const toolNames = response.tools.map((tool) => tool.name);
 
@@ -88,12 +97,45 @@ describe('MCP Server Integration Tests', () => {
         expect(toolNames).toContain(expectedTool);
       }
 
+      const descriptionsByName = new Map(response.tools.map((t) => [t.name, t.description ?? '']));
+      const expectedPrefixes: Record<string, string> = {
+        search_listings_basic: '[No login required]',
+        search_listings: '[No login required]',
+        get_listing_details: '[No login required]',
+        get_seller_listings: '[No login required]',
+        check_health: '[No login required]',
+        get_auth_status: '[No login required]',
+        list_favorites: '[Requires login]',
+        add_favorite: '[Requires login]',
+        remove_favorite: '[Requires login]',
+        list_messages: '[Requires login]',
+        read_thread: '[Requires login]',
+        send_message: '[Requires login]',
+        login_start: '[Auth setup — only for login-required tools]',
+        login_complete: '[Auth setup — only for login-required tools]',
+        logout: '[Auth setup — only for login-required tools]',
+      };
+      expect([...descriptionsByName.keys()].sort()).toEqual(Object.keys(expectedPrefixes).sort());
+      for (const [name, prefix] of Object.entries(expectedPrefixes)) {
+        expect(descriptionsByName.get(name)?.startsWith(prefix)).toBe(true);
+      }
+
       for (const tool of response.tools) {
         expect(tool.description).toBeDefined();
         expect(tool.description?.length).toBeGreaterThan(10);
         expect(tool.inputSchema).toBeDefined();
         expect(tool.annotations).toBeDefined();
       }
+
+      const prefixedBasic = buildServerInstructions('basic', 'olx_');
+      expect(prefixedBasic).toContain('olx_search_listings_basic');
+      expect(prefixedBasic).toContain('olx_get_listing_details');
+      const prefixedNoUnderscore = buildServerInstructions('basic', 'olx');
+      expect(prefixedNoUnderscore).toContain('olxsearch_listings_basic');
+      const prefixedFull = buildServerInstructions('full', 'olx_');
+      expect(prefixedFull).toContain('olx_login_complete');
+      expect(prefixedFull).toContain('olx_list_favorites');
+      expect(prefixedFull).toContain('olx_send_message');
 
       const byName = new Map(response.tools.map((tool) => [tool.name, tool]));
       const readOnlyNetwork = {
@@ -173,9 +215,18 @@ describe('MCP Server Integration Tests', () => {
 
       try {
         expect(basicContext.toolMode).toBe('basic');
+        const instructions = basicClient.getInstructions() ?? '';
+        expect(instructions).toMatch(/no login required/i);
+        expect(instructions).toContain('search_listings_basic');
+        expect(instructions).toContain('get_listing_details');
+        expect(instructions).not.toMatch(/login_start|login_complete|list_favorites|send_message/i);
+
         const response = await basicClient.listTools();
         const toolNames = response.tools.map((tool) => tool.name);
         expect(toolNames).toEqual(['search_listings_basic', 'get_listing_details']);
+        for (const tool of response.tools) {
+          expect(tool.description?.startsWith('[No login required]')).toBe(true);
+        }
       } finally {
         await basicClient.close().catch(() => undefined);
         await basicContext.server.close().catch(() => undefined);

@@ -303,7 +303,7 @@ export function registerHealthTools(
     {
       title: 'Check Health',
       description:
-        'Inspects the operational health of olx-mcp-light, reporting server version, memory usage, uptime, proxy status, auth session availability across domains, and an optional live network reachability probe.',
+        '[No login required] Inspects the operational health of olx-mcp-light, reporting server version, memory usage, uptime, proxy status, auth session availability across domains, and an optional live network reachability probe.',
       inputSchema: checkHealthToolParameters,
       annotations: {
         readOnlyHint: true,
