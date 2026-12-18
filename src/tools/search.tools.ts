@@ -228,7 +228,7 @@ export function registerSearchTools(
     {
       title: 'Search Listings (Basic)',
       description:
-        'Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer this tool for standard searches; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
+        '[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer this tool for standard searches; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
       inputSchema: {
       query: z
         .string()
@@ -424,7 +424,7 @@ export function registerSearchTools(
       {
         title: 'Search Listings (Advanced)',
         description:
-          'Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response.',
+          '[No login required] Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response.',
         inputSchema: {
       query: z
         .string()
@@ -926,7 +926,7 @@ export function registerSearchTools(
     {
       title: 'Get Listing Details',
       description:
-        'Retrieve complete details for a specific OLX listing including full description, parameters, high-res photos, seller info, delivery options, and optional base64 images in the MCP response.',
+        '[No login required] Retrieve complete details for a specific OLX listing including full description, parameters, high-res photos, seller info, delivery options, and optional base64 images in the MCP response.',
       inputSchema: {
         listing_id: z
           .string()
@@ -984,7 +984,8 @@ export function registerSearchTools(
       `${prefix}get_seller_listings`,
       {
         title: 'Get Seller Listings',
-        description: 'Retrieve all active listings published by a specific seller on OLX.',
+        description:
+          '[No login required] Retrieve all active listings published by a specific seller on OLX.',
         inputSchema: {
           user_id: z
             .union([z.string().trim().min(1), z.number().int().positive()])

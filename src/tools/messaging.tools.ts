@@ -29,7 +29,7 @@ export function registerMessagingTools(
     {
       title: 'List Messages',
       description:
-        'List direct message conversation threads and unread counts for the authenticated OLX user. Note: on buyer-initiated threads where OLX Partner API does not expose seller metadata, interlocutorId/interlocutorName may be omitted (use listingId with get_listing_details to inspect seller info).',
+        '[Requires login] List direct message conversation threads and unread counts for the authenticated OLX user. Note: on buyer-initiated threads where OLX Partner API does not expose seller metadata, interlocutorId/interlocutorName may be omitted (use listingId with get_listing_details to inspect seller info).',
       inputSchema: {
         domain: z
           .string()
@@ -68,7 +68,8 @@ export function registerMessagingTools(
     `${prefix}read_thread`,
     {
       title: 'Read Thread',
-      description: 'Read chronological messages within a specific OLX chat conversation thread.',
+      description:
+        '[Requires login] Read chronological messages within a specific OLX chat conversation thread.',
       inputSchema: {
         thread_id: z
           .string()
@@ -114,7 +115,7 @@ export function registerMessagingTools(
     {
       title: 'Send Message',
       description:
-        'Send a direct message in an existing OLX conversation thread (thread_id) or initiate a new conversation on an offer (listing_id). Supports dry_run: true to validate and preview the send without executing any network call.',
+        '[Requires login] Send a direct message in an existing OLX conversation thread (thread_id) or initiate a new conversation on an offer (listing_id). Supports dry_run: true to validate and preview the send without executing any network call.',
       inputSchema: {
         thread_id: z
           .string()
