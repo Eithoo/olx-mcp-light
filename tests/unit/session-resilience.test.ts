@@ -1112,5 +1112,58 @@ describe('Session Resilience — Auth0 Migration, Env Bootstrap, mtime Reload, F
       expect(redacted).not.toContain('verif999');
       expect(redacted).toContain('code=ENOENT');
     });
+
+    it('refreshes cleanly on the first tick/call after an external auth.json update without spurious superseded errors', async () => {
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'initial-access-token',
+        refreshToken: 'initial-refresh-token',
+        tokenType: 'Bearer',
+        expiresAt: Date.now() + 3600_000,
+        obtainedAt: Date.now(),
+      });
+
+      const manager = new AuthManager(httpClient, authStorage);
+      // Seed lastKnownFileMtimeMs / fingerprint via getValidAccessToken
+      expect(await manager.getValidAccessToken('olx.pl')).toBe('initial-access-token');
+
+      // Simulate an external sidecar updating auth.json with a newer refresh token
+      const updatedPayload = {
+        version: 1,
+        activeDomain: 'olx.pl',
+        tokens: {
+          'olx.pl': {
+            domain: 'olx.pl',
+            accessToken: 'external-access-token',
+            refreshToken: 'external-refresh-token',
+            tokenType: 'Bearer',
+            expiresAt: Date.now() + 3600_000,
+            obtainedAt: Date.now(),
+          },
+        },
+        pendingPkce: {},
+      };
+      await fs.writeFile(tempAuthPath, JSON.stringify(updatedPayload, null, 2), 'utf8');
+      const futureTime = new Date(Date.now() + 5000);
+      await fs.utimes(tempAuthPath, futureTime, futureTime);
+
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          access_token: 'post-reload-access',
+          refresh_token: 'post-reload-refresh',
+          expires_in: 3600,
+        }),
+      });
+
+      const refreshed = await manager.refreshAccessToken('olx.pl');
+      expect(refreshed.accessToken).toBe('post-reload-access');
+      expect(refreshed.refreshToken).toBe('post-reload-refresh');
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+      expect(String(mockRequester.mock.calls[0]?.[0]?.body ?? '')).toContain(
+        'external-refresh-token'
+      );
+    });
   });
 });

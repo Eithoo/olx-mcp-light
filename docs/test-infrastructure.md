@@ -74,7 +74,7 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **719 tests across 27 test files** organized into unit and integration directories:
+The test suite encompasses **720 tests across 27 test files** organized into unit and integration directories:
 
 ```
 olx-mcp-light/
@@ -158,7 +158,7 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 27 test files (719 tests passing, 0 failures).
+- [ ] `npm test` passes with 100% success rate across all 27 test files (720 tests passing, 0 failures).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.

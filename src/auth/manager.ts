@@ -446,7 +446,7 @@ export class AuthManager {
               const envCreds = this.getEnvCredentials(target);
               const tokens = envCreds
                 ? this.resolveEnvTokenSet(target, envCreds)
-                : await this.storage.getTokens(target);
+                : await this.withCredentialLock(target, () => this.syncFromDiskIfChanged(target));
 
               if (!tokens) {
                 continue;
@@ -1012,8 +1012,8 @@ export class AuthManager {
       const remainingMs = hasAccessToken ? envTokens.expiresAt - now : 0;
       const isExpired = !hasAccessToken || remainingMs <= 0;
 
-        const envExpIso = hasAccessToken ? formatSafeIsoDate(envTokens.expiresAt) : undefined;
-        return {
+      const envExpIso = hasAccessToken ? formatSafeIsoDate(envTokens.expiresAt) : undefined;
+      return {
         domain,
         authenticated: (!isExpired && hasAccessToken) || Boolean(envTokens.refreshToken),
         source: 'env',
@@ -1265,19 +1265,26 @@ export class AuthManager {
   ): Promise<RefreshWithGenerationResult> {
     const { startGeneration, existing, envCreds } = await this.withCredentialLock(domain, async () => {
       const expectedQueuedGen = expectedGeneration ?? entry.queuedGeneration;
-      const currentEnvCreds = this.getEnvCredentials(domain);
-      const diskTokens = currentEnvCreds ? undefined : await this.syncFromDiskIfChanged(domain);
-
-      const startGen = this.getCredentialGeneration(domain);
-      if (
-        this.inFlightRefreshes.get(domain) !== entry ||
-        startGen !== expectedQueuedGen
-      ) {
+      const preSyncGen = this.getCredentialGeneration(domain);
+      if (this.inFlightRefreshes.get(domain) !== entry || preSyncGen !== expectedQueuedGen) {
         throw new OlxAuthError(
           expectedGeneration !== undefined
             ? `Credentials for ${domain} changed during the request; please repeat the operation.`
             : `Authentication session for ${domain} changed before token refresh started; please repeat the operation.`
         );
+      }
+
+      const currentEnvCreds = this.getEnvCredentials(domain);
+      const diskTokens = currentEnvCreds ? undefined : await this.syncFromDiskIfChanged(domain);
+
+      const startGen = this.getCredentialGeneration(domain);
+      if (expectedGeneration !== undefined && startGen !== expectedGeneration) {
+        throw new OlxAuthError(
+          `Credentials for ${domain} changed during the request; please repeat the operation.`
+        );
+      }
+      if (startGen !== entry.queuedGeneration) {
+        entry.queuedGeneration = startGen;
       }
       entry.snapshotTaken = true;
       return {

@@ -51,7 +51,7 @@ If you discover a security vulnerability or potential threat in `olx-mcp-light`,
    - Tokens are never synchronized to external servers, clouds, or analytics endpoints.
 3. **Sensitive Data Redaction & Diagnostics Masking**:
    - Health diagnostics (`check_health` tool and `--check-health` CLI flag), error messages, and `stderr` logs automatically mask HTTP proxy passwords, `Bearer`/`Basic`/JWT tokens, `access_token`/`refresh_token`/`id_token`/`client_secret`/`code_verifier` values, `Cookie`/`Set-Cookie` headers, webhook capability paths and query parameters (`origin/***`), and external refresh command paths/arguments.
-4. **SSRF-Safe Webhook Alerts & Commandless-Shell Refresh Hooks**:
+4. **SSRF-Safe Webhook Alerts & Shell-less Command Refresh Hooks**:
    - `OLX_ALERT_WEBHOOK_URL` permits `https://` or loopback `http://` (`localhost`, `127.0.0.1`, `::1`) only, blocks HTTP redirects, and pins socket-level DNS validation (`createAlertSafeDnsLookup` via `node:http`/`node:https`) against cloud metadata, link-local, and unspecified ranges to eliminate DNS rebinding TOCTOU.
    - `OLX_AUTH_REFRESH_CMD` runs strictly via `execFile` (`shell: false`), rejecting shell metacharacters upfront and bounding execution timeouts to 32-bit timer limits.
 5. **Strict Stdio Hygiene**:
