@@ -4,7 +4,7 @@
  * Defines the 9 supported OLX national domains across Europe, Central Asia,
  * South Asia, and Southeast Asia, routing each marketplace to its underlying
  * backend API architecture:
- * - `atlas-v1`: European & Central Asian OLX platform (`/api/v1/offers/`, AWS Cognito OAuth 2.0 PKCE)
+ * - `atlas-v1`: European & Central Asian OLX platform (`/api/v1/offers/`, Auth0 Universal Login & AWS Cognito OAuth 2.0 PKCE)
  * - `panamera`: Asian OLX platform (`/api/relevance/v4/search`, `/api/v2/items`)
  */
 
@@ -44,6 +44,50 @@ export const DEFAULT_DOMAIN: OlxDomain = 'olx.pl';
 export type AdapterType = 'atlas-v1' | 'panamera';
 
 /**
+ * OAuth 2.0 PKCE identity provider architecture used by an `atlas-v1` marketplace.
+ */
+export type AuthProviderType = 'auth0' | 'cognito';
+
+/**
+ * Legacy OAuth 2.0 provider descriptor preserved for backwards-compatible refresh
+ * of pre-migration AWS Cognito tokens on Auth0-migrated domains.
+ */
+export interface LegacyAuthConfig {
+  readonly provider: AuthProviderType;
+  readonly authBaseUrl: string;
+  readonly clientId: string;
+  readonly authorizePath: string;
+  readonly tokenPath: string;
+  readonly scope: string;
+  readonly issuer?: string;
+}
+
+/**
+ * Resolved OAuth 2.0 authorization & token endpoint configuration for a domain.
+ */
+export interface ResolvedOAuthEndpoints {
+  readonly provider: AuthProviderType;
+  readonly authBaseUrl: string;
+  readonly clientId: string;
+  readonly authorizePath: string;
+  readonly tokenPath: string;
+  readonly scope: string;
+  readonly audience?: string;
+  readonly redirectUri: string;
+}
+
+/**
+ * Default OAuth 2.0 scopes requested from Auth0 Universal Login (`auth.olx.*`) endpoints.
+ * Includes `offline_access` so Auth0 issues a refresh_token alongside access_token.
+ */
+export const AUTH0_DEFAULT_SCOPE = 'openid profile email offline_access';
+
+/**
+ * Default OAuth 2.0 scopes requested from legacy AWS Cognito (`login.olx.*`) endpoints.
+ */
+export const COGNITO_DEFAULT_SCOPE = 'openid profile email aws.cognito.signin.user.admin';
+
+/**
  * Per-country marketplace configuration descriptor.
  */
 export interface DomainConfig {
@@ -53,10 +97,24 @@ export interface DomainConfig {
   readonly countryName: string;
   /** Base HTTPS origin for web and API requests (no trailing slash). */
   readonly baseUrl: string;
-  /** OAuth 2.0 / AWS Cognito authorization server base URL (if supported). */
+  /** Active OAuth 2.0 identity provider (`'auth0'` or `'cognito'`). */
+  readonly authProvider?: AuthProviderType;
+  /** Primary OAuth 2.0 authorization server base URL (if supported). */
   readonly authBaseUrl?: string;
-  /** Public OAuth 2.0 PKCE client identifier used by the OLX web frontend. */
+  /** Primary public OAuth 2.0 PKCE client identifier used by the OLX web frontend. */
+  readonly oauthClientId?: string;
+  /** Legacy AWS Cognito public OAuth 2.0 client identifier (kept for backwards compatibility). */
   readonly cognitoClientId?: string;
+  /** Authorization endpoint path on `authBaseUrl` (e.g. `'/authorize'` or `'/oauth2/authorize'`). */
+  readonly authorizePath?: string;
+  /** Token exchange/refresh endpoint path on `authBaseUrl` (e.g. `'/oauth/token'` or `'/oauth2/token'`). */
+  readonly tokenPath?: string;
+  /** Default OAuth 2.0 scope string for PKCE authorization requests. */
+  readonly oauthScope?: string;
+  /** Optional OAuth 2.0 API audience parameter. */
+  readonly oauthAudience?: string;
+  /** Optional legacy AWS Cognito configuration for refreshing pre-migration tokens. */
+  readonly legacyAuth?: Readonly<LegacyAuthConfig>;
   /** Registered OAuth 2.0 redirect URI for authorization code callbacks. */
   readonly redirectUri?: string;
   /** Default ISO 4217 currency code for the country (e.g. `'PLN'`, `'EUR'`). */
@@ -72,11 +130,6 @@ export interface DomainConfig {
 }
 
 /**
- * Shared public AWS Cognito client ID used across European & Central Asian OLX web frontends.
- */
-const ATLAS_COGNITO_CLIENT_ID = '6j7elk01p32o648o1io8lvhhab';
-
-/**
  * Immutable registry mapping each supported OLX domain to its protocol and locale configuration.
  */
 export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>> = Object.freeze({
@@ -84,8 +137,22 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     domain: 'olx.pl',
     countryName: 'Poland',
     baseUrl: 'https://www.olx.pl',
-    authBaseUrl: 'https://login.olx.pl',
-    cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
+    authProvider: 'auth0',
+    authBaseUrl: 'https://auth.olx.pl',
+    oauthClientId: 'JkcMrs31dVPp7d6o6mribrVC26wZgbag',
+    cognitoClientId: '6j7elk01p32o648o1io8lvhhab',
+    authorizePath: '/authorize',
+    tokenPath: '/oauth/token',
+    oauthScope: AUTH0_DEFAULT_SCOPE,
+    legacyAuth: Object.freeze({
+      provider: 'cognito',
+      authBaseUrl: 'https://login.olx.pl',
+      clientId: '6j7elk01p32o648o1io8lvhhab',
+      authorizePath: '/oauth2/authorize',
+      tokenPath: '/oauth2/token',
+      scope: COGNITO_DEFAULT_SCOPE,
+      issuer: 'https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_dUjFuvTf4',
+    }),
     redirectUri: 'https://www.olx.pl/d/callback/',
     currency: 'PLN',
     acceptLanguage: 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7',
@@ -96,8 +163,22 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     domain: 'olx.pt',
     countryName: 'Portugal',
     baseUrl: 'https://www.olx.pt',
-    authBaseUrl: 'https://login.olx.pt',
-    cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
+    authProvider: 'auth0',
+    authBaseUrl: 'https://auth.olx.pt',
+    oauthClientId: '8nbjeeGtq5hNPpf7hLsEi8o5Y0uTLivP',
+    cognitoClientId: '3q2gr1va98i7rvd0l3kef2b6qg',
+    authorizePath: '/authorize',
+    tokenPath: '/oauth/token',
+    oauthScope: AUTH0_DEFAULT_SCOPE,
+    legacyAuth: Object.freeze({
+      provider: 'cognito',
+      authBaseUrl: 'https://login.olx.pt',
+      clientId: '3q2gr1va98i7rvd0l3kef2b6qg',
+      authorizePath: '/oauth2/authorize',
+      tokenPath: '/oauth2/token',
+      scope: COGNITO_DEFAULT_SCOPE,
+      issuer: 'https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_XzC0jaP3F',
+    }),
     redirectUri: 'https://www.olx.pt/d/callback/',
     currency: 'EUR',
     acceptLanguage: 'pt-PT,pt;q=0.9,en-US;q=0.8,en;q=0.7',
@@ -108,8 +189,22 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     domain: 'olx.ro',
     countryName: 'Romania',
     baseUrl: 'https://www.olx.ro',
-    authBaseUrl: 'https://login.olx.ro',
-    cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
+    authProvider: 'auth0',
+    authBaseUrl: 'https://auth.olx.ro',
+    oauthClientId: 'dw3D30a6jvixBTU9DbLG5zMEaXvsLBoO',
+    cognitoClientId: '7gantjdsv7233vniq4dthhm2hh',
+    authorizePath: '/authorize',
+    tokenPath: '/oauth/token',
+    oauthScope: AUTH0_DEFAULT_SCOPE,
+    legacyAuth: Object.freeze({
+      provider: 'cognito',
+      authBaseUrl: 'https://login.olx.ro',
+      clientId: '7gantjdsv7233vniq4dthhm2hh',
+      authorizePath: '/oauth2/authorize',
+      tokenPath: '/oauth2/token',
+      scope: COGNITO_DEFAULT_SCOPE,
+      issuer: 'https://cognito-idp.eu-central-1.amazonaws.com/eu-central-1_gS40BtT4p',
+    }),
     redirectUri: 'https://www.olx.ro/d/callback/',
     currency: 'RON',
     acceptLanguage: 'ro-RO,ro;q=0.9,en-US;q=0.8,en;q=0.7',
@@ -120,8 +215,22 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     domain: 'olx.bg',
     countryName: 'Bulgaria',
     baseUrl: 'https://www.olx.bg',
-    authBaseUrl: 'https://login.olx.bg',
-    cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
+    authProvider: 'auth0',
+    authBaseUrl: 'https://auth.olx.bg',
+    oauthClientId: 'hWkqXunVUGVP9N7yL0FcdWWevYfMfVU0',
+    cognitoClientId: '6hp5n9683mr20hp0rh7gianre1',
+    authorizePath: '/authorize',
+    tokenPath: '/oauth/token',
+    oauthScope: AUTH0_DEFAULT_SCOPE,
+    legacyAuth: Object.freeze({
+      provider: 'cognito',
+      authBaseUrl: 'https://login.olx.bg',
+      clientId: '6hp5n9683mr20hp0rh7gianre1',
+      authorizePath: '/oauth2/authorize',
+      tokenPath: '/oauth2/token',
+      scope: COGNITO_DEFAULT_SCOPE,
+      issuer: 'https://cognito-idp.eu-central-1.amazonaws.com/eu-central-1_c14rMxRw9',
+    }),
     redirectUri: 'https://www.olx.bg/d/callback/',
     currency: 'EUR',
     acceptLanguage: 'bg-BG,bg;q=0.9,en-US;q=0.8,en;q=0.7',
@@ -132,8 +241,22 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     domain: 'olx.ua',
     countryName: 'Ukraine',
     baseUrl: 'https://www.olx.ua',
-    authBaseUrl: 'https://login.olx.ua',
-    cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
+    authProvider: 'auth0',
+    authBaseUrl: 'https://auth.olx.ua',
+    oauthClientId: 'nmfsvRsnoqQCd2AWREGFS2i0ln3zecyN',
+    cognitoClientId: '309lsgh0deirlo2la9kmrmhe3v',
+    authorizePath: '/authorize',
+    tokenPath: '/oauth/token',
+    oauthScope: AUTH0_DEFAULT_SCOPE,
+    legacyAuth: Object.freeze({
+      provider: 'cognito',
+      authBaseUrl: 'https://login.olx.ua',
+      clientId: '309lsgh0deirlo2la9kmrmhe3v',
+      authorizePath: '/oauth2/authorize',
+      tokenPath: '/oauth2/token',
+      scope: COGNITO_DEFAULT_SCOPE,
+      issuer: 'https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_V2AJUX0XE',
+    }),
     redirectUri: 'https://www.olx.ua/d/callback/',
     currency: 'UAH',
     acceptLanguage: 'uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7',
@@ -144,8 +267,13 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     domain: 'olx.kz',
     countryName: 'Kazakhstan',
     baseUrl: 'https://www.olx.kz',
+    authProvider: 'cognito',
     authBaseUrl: 'https://login.olx.kz',
-    cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
+    oauthClientId: '7jl3ccvll42i5dp6gb1jj98hpg',
+    cognitoClientId: '7jl3ccvll42i5dp6gb1jj98hpg',
+    authorizePath: '/oauth2/authorize',
+    tokenPath: '/oauth2/token',
+    oauthScope: COGNITO_DEFAULT_SCOPE,
     redirectUri: 'https://www.olx.kz/d/callback/',
     currency: 'KZT',
     acceptLanguage: 'ru-KZ,ru;q=0.9,kk;q=0.8,en;q=0.7',
@@ -156,8 +284,13 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     domain: 'olx.uz',
     countryName: 'Uzbekistan',
     baseUrl: 'https://www.olx.uz',
+    authProvider: 'cognito',
     authBaseUrl: 'https://login.olx.uz',
-    cognitoClientId: ATLAS_COGNITO_CLIENT_ID,
+    oauthClientId: '4b7edpvrarh6co2rp6lhae0jva',
+    cognitoClientId: '4b7edpvrarh6co2rp6lhae0jva',
+    authorizePath: '/oauth2/authorize',
+    tokenPath: '/oauth2/token',
+    oauthScope: COGNITO_DEFAULT_SCOPE,
     redirectUri: 'https://www.olx.uz/d/callback/',
     currency: 'UZS',
     acceptLanguage: 'uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7',
@@ -185,6 +318,50 @@ export const DOMAIN_CONFIGS: Readonly<Record<OlxDomain, Readonly<DomainConfig>>>
     defaultLocationId: '2000001',
   }),
 });
+
+/**
+ * Resolves the effective OAuth 2.0 endpoints, client ID, paths, and scope for `config`,
+ * optionally preferring `legacyAuth` (AWS Cognito) when refreshing pre-migration tokens.
+ */
+export function resolveOAuthEndpoints(
+  config: Readonly<DomainConfig>,
+  preferLegacyCognito = false
+): ResolvedOAuthEndpoints | undefined {
+  if (!config.supportsAuth || !config.redirectUri) {
+    return undefined;
+  }
+
+  if (preferLegacyCognito && config.legacyAuth) {
+    return {
+      provider: config.legacyAuth.provider,
+      authBaseUrl: config.legacyAuth.authBaseUrl,
+      clientId: config.legacyAuth.clientId,
+      authorizePath: config.legacyAuth.authorizePath,
+      tokenPath: config.legacyAuth.tokenPath,
+      scope: config.legacyAuth.scope,
+      redirectUri: config.redirectUri,
+    };
+  }
+
+  const clientId = config.oauthClientId ?? config.cognitoClientId;
+  if (!config.authBaseUrl || !clientId) {
+    return undefined;
+  }
+
+  const provider: AuthProviderType = config.authProvider ?? 'cognito';
+  return {
+    provider,
+    authBaseUrl: config.authBaseUrl,
+    clientId,
+    authorizePath:
+      config.authorizePath ?? (provider === 'auth0' ? '/authorize' : '/oauth2/authorize'),
+    tokenPath: config.tokenPath ?? (provider === 'auth0' ? '/oauth/token' : '/oauth2/token'),
+    scope:
+      config.oauthScope ?? (provider === 'auth0' ? AUTH0_DEFAULT_SCOPE : COGNITO_DEFAULT_SCOPE),
+    ...(config.oauthAudience ? { audience: config.oauthAudience } : {}),
+    redirectUri: config.redirectUri,
+  };
+}
 
 /**
  * Type guard checking whether an arbitrary string is a valid `OlxDomain`.

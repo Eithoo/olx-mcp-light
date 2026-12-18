@@ -77,9 +77,11 @@ src/
 │   ├── client.ts           # HTTP/2 TLS-impersonating client with exponential backoff & WAF/Geo detection
 │   └── errors.ts           # Structured error hierarchy (OlxApiError, OlxAuthError, OlxWafError, OlxGeoBlockError)
 ├── auth/
-│   ├── pkce.ts             # RFC 7636 S256 PKCE verifier/challenge generator & callback parser (node:crypto)
-│   ├── storage.ts          # Atomic 0600 credential persistence in ~/.olx/auth.json
-│   └── manager.ts          # OAuth 2.0 PKCE lifecycle, single-flight refresh mutex & HTTP 401 auto-retry
+│   ├── pkce.ts             # RFC 7636 S256 PKCE verifier/challenge generator & JWT/callback parser (node:crypto)
+│   ├── storage.ts          # Atomic 0600 credential & auto-refresh state persistence in ~/.olx/auth.json
+│   ├── alerts.ts           # SSRF-safe, 6h rate-limited webhook notifier for session lifecycle alerts
+│   ├── refresh-providers.ts # shell:false ExecFileSessionRefreshProvider (OLX_AUTH_REFRESH_CMD)
+│   └── manager.ts          # Auth0/Cognito PKCE lifecycle, env bootstrap, mtime reload, fallback & keep-alive
 ├── adapters/
 │   ├── base.ts             # OlxAdapter strategy interface & domain-routing AdapterRegistry
 │   ├── atlas-v1.ts         # European & Central Asian adapter (/api/v1/offers/) + smart slug resolution
@@ -112,7 +114,7 @@ src/
 ## 🌍 Multi-Country Support
 
 `olx-mcp-light` unifies the two backend architectures used by OLX globally:
-1. **Atlas v1 Architecture**: Powers European and Central Asian marketplaces (`olx.pl`, `olx.pt`, `olx.ro`, `olx.bg`, `olx.ua`, `olx.kz`, `olx.uz`) with `/api/v1/offers/`, AWS Cognito OAuth 2.0 PKCE authentication, user watchlists, and `/api/partner/threads` v2.0 messaging.
+1. **Atlas v1 Architecture**: Powers European and Central Asian marketplaces (`olx.pl`, `olx.pt`, `olx.ro`, `olx.bg`, `olx.ua`, `olx.kz`, `olx.uz`) with `/api/v1/offers/`, Auth0 Universal Login (`auth.olx.*` for EU) & AWS Cognito (`login.olx.*` for KZ/UZ) OAuth 2.0 PKCE authentication, user watchlists, and `/api/partner/threads` v2.0 messaging.
 2. **Panamera Architecture**: Powers South Asian and Southeast Asian marketplaces (`olx.in`, `olx.co.id`) via `/api/relevance/v4/search` and `/api/v2/items`.
 
 | Domain | Country | Currency | Architecture | Auth (PKCE) | Watchlist | Messaging |
@@ -143,8 +145,8 @@ All **6 public tools** work immediately without logging in; use the default `ful
 | `search_listings` | — | `query` *(string, optional)*,<br>`queries` *(string[], max 10, optional)*,<br>`domain` *(string, default: `"olx.pl"`, supports `"all"`, `"europe"`, `"asia"`, country codes/names)*,<br>`domains` *(string \| string[], optional)*,<br>`min_price` *(number, optional)*,<br>`max_price` *(number, optional)*,<br>`currency` *(string, optional, e.g. `"PLN"`, `"EUR"`)*,<br>`exclude_terms` *(string[], optional)*,<br>`require_all_terms` *(string[], optional)*,<br>`include_details` *(boolean, optional)*,<br>`include_images` *(boolean, optional)*,<br>`max_images_per_listing` *(int: 1–10, default: 2)*,<br>`sort_by` *(enum: `"newest"`, `"relevance"`, `"price_asc"`, `"price_desc"`, default: `"newest"`)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)*,<br>`category` *(string \| number, optional)*,<br>`location` *(string \| number, optional)*,<br>`distance_km` *(number, optional)*,<br>`delivery_only` *(boolean, optional)*,<br>`condition` *(enum: `"new"`, `"used"`, `"damaged"`, optional)*,<br>`seller_type` *(enum: `"private"`, `"business"`, optional)*,<br>`exclude_promoted` *(boolean, optional)*,<br>`title_only` *(boolean, optional)* | **Advanced multi-market search** across one, multiple, or all 9 OLX markets concurrently with multi-query batching (up to 10 queries), cross-currency price conversion (rounded up via `Math.ceil`), post-query keyword filtering (`exclude_terms`, `require_all_terms`), smart city/category resolution, deep offer inspection (`include_details`), and base64 MCP image blocks (`include_images`). |
 | `get_listing_details` | Yes | `listing_id` *(string, required: numeric ID or full listing URL)*,<br>`domain` *(string, default: `"olx.pl"`, supports domain, country code/name, or auto-URL routing)*,<br>`include_images` *(boolean, optional)*,<br>`max_images` *(int: 1–20, default: 5)* | Retrieves full listing details: plain-text sanitized description, technical parameters, high-res gallery URLs (`1200x900`), seller profile, delivery options, and optional base64 MCP image blocks (`include_images`). |
 | `get_seller_listings` | — | `user_id` *(string \| number, required)*,<br>`domain` *(string, default: `"olx.pl"`, supports domain, country code/name, or auto-URL routing)*,<br>`limit` *(int: 1–50, default: 20)*,<br>`offset` *(int, default: 0)* | Retrieves all active listings published by a specific seller (`seller.id`). |
-| `check_health` | — | `probe_network` *(boolean, optional, default: `false`)*,<br>`domain` *(string, optional, default: `"olx.pl"`)* | Inspects the operational health of `olx-mcp-light` in standardized `camelCase`. Reports server version (`1.0.0`), process uptime (seconds), `nodeVersion`, `memory` usage (`heapUsed`, `heapTotal`, `rss` in MB), active `toolMode` (`full` or `basic`), `proxyConfigured`/`proxyUrl` (passwords masked with `***`), per-domain `authStatus` across all 9 markets (`authenticated`, `expiresAt`, `hasRefreshToken`), and an optional live upstream `probeResult` (`statusCode`, `latencyMs`, bounded by a strict 3-second timeout). |
-| `get_auth_status` | — | `domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Checks whether the user is authenticated on the target domain and reports token expiration timestamp, remaining seconds, refresh token availability, and pending PKCE login state. |
+| `check_health` | — | `probe_network` *(boolean, optional, default: `false`)*,<br>`domain` *(string, optional, default: `"olx.pl"`)* | Inspects the operational health of `olx-mcp-light` in standardized `camelCase`. Reports server version (`1.0.0`), process uptime (seconds), `nodeVersion`, `memory` usage (`heapUsed`, `heapTotal`, `rss` in MB), active `toolMode` (`full` or `basic`), `proxyConfigured`/`proxyUrl` (passwords masked with `***`), per-domain `authStatus` across all 9 markets (`authenticated`, `source`, `authProvider`, `expiresAt`, `hasRefreshToken`), non-secret `autoRefresh` telemetry, and an optional live upstream `probeResult` (`statusCode`, `latencyMs`, bounded by a strict 3-second timeout). |
+| `get_auth_status` | — | `domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Checks whether the user is authenticated on the target domain and reports credential `source` (`env`/`stored`/`none`), `authProvider`, expiration timestamp, refresh token availability, pending PKCE state, and non-secret `autoRefresh` telemetry. |
 
 ### 🔐 Account Tools — Login Required
 
@@ -166,7 +168,7 @@ Only needed if you want to log in or manage credentials for Account Tools above 
 | Tool Name | Parameters | Description |
 | :--- | :--- | :--- |
 | `login_start` | `domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Initiates an OAuth 2.0 PKCE flow. Generates a 32-byte cryptographic `code_verifier` and `S256` challenge, saves the pending session (`15 min` TTL), and returns `authorizationUrl` plus Option 1 / Option 2 login instructions. |
-| `login_complete` | `redirect_url_or_code` *(string, optional)*,<br>`access_token` *(string, optional)*,<br>`refresh_token` *(string, optional)*,<br>`domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Completes authentication via a PKCE callback URL/code exchange at `/oauth2/token` OR imports direct credentials (`access_token`/`refresh_token`, Cookie string, JSON token bundle, or `Bearer <jwt>`) and atomically persists them to `~/.olx/auth.json`. |
+| `login_complete` | `redirect_url_or_code` *(string, optional)*,<br>`access_token` *(string, optional)*,<br>`refresh_token` *(string, optional)*,<br>`domain` *(string, optional, default: `"olx.pl"`, supports country codes/names)* | Completes authentication via a PKCE callback URL/code exchange at `/oauth/token` (Auth0) or `/oauth2/token` (Cognito) OR imports direct credentials (`access_token`/`refresh_token`, Cookie string, JSON token bundle, or `Bearer <jwt>`) and atomically persists them to `~/.olx/auth.json`. |
 | `logout` | `domain` *(string, optional, supports country codes/names)* | Clears stored session tokens from `~/.olx/auth.json` for a specific domain or all domains if omitted. |
 
 ---
@@ -236,7 +238,7 @@ sequenceDiagram
     actor User
     participant Agent as AI Agent / MCP Client
     participant MCP as olx-mcp-light
-    participant Cognito as OLX AWS Cognito
+    participant OAuth as OLX Auth0 / Cognito
 
     User->>Agent: "Log into my OLX account"
     Agent->>MCP: login_start(domain: "olx.pl")
@@ -244,20 +246,23 @@ sequenceDiagram
     MCP->>MCP: Save pending PKCE session in ~/.olx/auth.json (TTL: 15 min)
     MCP-->>Agent: Return authorizationUrl + instructions
     Agent-->>User: "Open this link in your browser and paste the final callback URL"
-    User->>Cognito: Signs in naturally in browser
-    Cognito-->>User: Redirects to https://www.olx.pl/d/callback/?code=XYZ&state=...
+    User->>OAuth: Signs in naturally in browser (auth.olx.pl or login.olx.kz)
+    OAuth-->>User: Redirects to https://www.olx.pl/d/callback/?code=XYZ&state=...
     User->>Agent: Pastes redirect URL
     Agent->>MCP: login_complete(redirect_url_or_code: "https://...")
-    MCP->>Cognito: POST /oauth2/token (code + code_verifier)
-    Cognito-->>MCP: Returns { access_token, refresh_token, expires_in }
+    MCP->>OAuth: POST /oauth/token or /oauth2/token (code + code_verifier)
+    OAuth-->>MCP: Returns { access_token, refresh_token, expires_in }
     MCP->>MCP: Atomically save tokens to ~/.olx/auth.json (0600 permissions)
     MCP-->>Agent: { authenticated: true, expiresAt: "..." }
 ```
 
-### Automatic Background Token Refresh
-- **Proactive 60s Buffer**: `AuthManager.getValidAccessToken()` refreshes tokens automatically before they expire.
-- **Single-Flight Mutex**: Concurrent requests share a single in-flight refresh promise (`inFlightRefreshes`) to prevent duplicate refresh calls.
+### Automatic Background Token Refresh & 24/7 Homelab Session Resilience
+- **Proactive 60s Buffer & Single-Flight Mutex**: `AuthManager.getValidAccessToken()` refreshes tokens automatically before they expire, sharing a single in-flight promise (`inFlightRefreshes`) with generation-guarded locks (`credentialGenerations` + `credentialLocks`).
 - **Reactive 401 Recovery**: `AuthManager.withAuth()` catches unexpected `HTTP 401` responses, forces a token refresh, and transparently retries the request once.
+- **Zero-File Headless Env Bootstrap**: Set `OLX_REFRESH_TOKEN` (and optional `OLX_ACCESS_TOKEN`, `OLX_AUTH_DOMAIN`) for Linux/Docker daemons; refresh-token rotation stays in memory without writing disk files.
+- **Live `auth.json` `mtime` Hot-Reload**: Automatically detects external updates to `~/.olx/auth.json` (e.g., from a sidecar or sync script) without restarting long-lived MCP processes.
+- **Pluggable External Refresh & Cooldown Breaker**: Set `OLX_AUTH_REFRESH_CMD` (`execFile`, `shell: false`) as a fallback strictly when `refresh_token` is missing or rejected (`invalid_grant` / `400` / `401`), guarded by a persisted 30-min cooldown (`OLX_AUTH_REFRESH_COOLDOWN_MS`, cleared on `login_complete`).
+- **SSRF-Safe Webhook Alerts & Optional Keep-Alive**: Set `OLX_ALERT_WEBHOOK_URL` (`https://` or loopback `http://`, 6h rate limit, DNS IP & `redirect: 'manual'` checks) for `expiry_warning`, `session_revoked`, `refresh_failed`, and `refresh_recovered` events, and optionally enable `OLX_KEEPALIVE_INTERVAL_MS` (`>= 900000` ms) to proactively keep rolling refresh tokens alive.
 
 ---
 
@@ -545,7 +550,16 @@ npx -y olx-mcp-light --debug
 | Variable | Default | Description |
 | :--- | :---: | :--- |
 | `OLX_TOOL_MODE` | `full` | Tool registration profile (`full` exposes all 15 tools; `basic` or `lite` exposes only `search_listings_basic` and `get_listing_details` for a ~614-token base schema overhead in eager clients or ~15 tokens in lazy clients). |
-| `OLX_AUTH_PATH` | `~/.olx/auth.json` | Path to the JSON file storing OAuth tokens and pending PKCE sessions. |
+| `OLX_REFRESH_TOKEN` | *(unset)* | Pre-authenticated OAuth `refresh_token` for zero-file headless Linux/Docker daemons (takes precedence over `auth.json` for `OLX_AUTH_DOMAIN`). |
+| `OLX_ACCESS_TOKEN` | *(unset)* | Optional pre-authenticated OAuth `access_token` used alongside or independently of `OLX_REFRESH_TOKEN` for headless env bootstrap. |
+| `OLX_AUTH_DOMAIN` | `olx.pl` | Target OLX domain or country alias for `OLX_REFRESH_TOKEN` / `OLX_ACCESS_TOKEN`. |
+| `OLX_AUTH_PATH` | `~/.olx/auth.json` | Path to the JSON file storing OAuth tokens, pending PKCE sessions, and auto-refresh cooldown state. |
+| `OLX_AUTH_REFRESH_CMD` | *(unset)* | Optional executable path or JSON argv array executed via `execFile` (`shell: false`) when `refresh_token` is missing or rejected (`invalid_grant`/`400`/`401`). |
+| `OLX_AUTH_REFRESH_TIMEOUT_MS` | `30000` | Timeout in milliseconds for `OLX_AUTH_REFRESH_CMD` (clamped `[1000, 2147483647]`). |
+| `OLX_AUTH_REFRESH_COOLDOWN_MS` | `1800000` | Persisted cooldown duration in ms after an external refresh failure (`0` disables; positive values clamped `[1000, 2147483647]`). |
+| `OLX_ALERT_WEBHOOK_URL` | *(unset)* | Optional `https://` (or loopback `http://`) webhook URL for non-secret, 6h rate-limited session lifecycle alerts. |
+| `OLX_EXPIRY_ALERT_HOURS` | `48` | Hours before non-refreshable `access_token` expiration to emit an `expiry_warning` webhook alert. |
+| `OLX_KEEPALIVE_INTERVAL_MS` | *(unset)* | Optional proactive background refresh timer interval in ms (clamped `[900000, 2147483647]`). |
 | `OLX_PROXY_URL` | *(unset)* | Optional HTTP/HTTPS/SOCKS proxy URL passed to `got-scraping` (required when querying geo-fenced `olx.in` / `olx.co.id` from outside Asia). |
 | `OLX_EXCHANGE_RATES_JSON` | *(unset)* | Optional JSON object overriding reference exchange rates per `1 PLN` (e.g. `'{"EUR":0.235,"RON":1.17}'`). |
 | `OLX_LOG_LEVEL` | `info` | Logging verbosity (`debug`, `info`, `warn`, `error`, `silent`). Written strictly to `stderr`. |

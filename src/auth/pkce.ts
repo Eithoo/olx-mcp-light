@@ -320,6 +320,19 @@ export function decodeJwtExpiryMs(jwt: string): number | undefined {
 }
 
 /**
+ * Safely decodes a JWT's middle base64url JSON payload and returns its trimmed `iss` claim,
+ * or `undefined` if the JWT is malformed or lacks a non-empty string `iss` claim.
+ */
+export function decodeJwtIssuer(jwt: string): string | undefined {
+  const payload = parseJwtPayload(jwt.trim());
+  if (!payload) {
+    return undefined;
+  }
+
+  return nonEmptyString(payload.iss);
+}
+
+/**
  * Attempts to parse direct token/session input from:
  * - JSON token bundles (snake_case or camelCase)
  * - `Bearer <jwt>` or raw 3-segment JWTs

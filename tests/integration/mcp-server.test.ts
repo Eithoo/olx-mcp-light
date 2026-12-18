@@ -251,7 +251,7 @@ describe('MCP Server Integration Tests', () => {
         state: string;
       };
       expect(data.domain).toBe('olx.pl');
-      expect(data.authorizationUrl).toContain('https://login.olx.pl/oauth2/authorize');
+      expect(data.authorizationUrl).toContain('https://auth.olx.pl/authorize');
       expect(data.state).toBeDefined();
     });
 

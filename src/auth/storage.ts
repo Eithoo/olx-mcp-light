@@ -11,7 +11,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_DOMAIN, type OlxDomain } from '../config/domains.js';
+import { DEFAULT_DOMAIN, type AuthProviderType, type OlxDomain } from '../config/domains.js';
+import { decodeJwtExpiryMs } from './pkce.js';
+
+/**
+ * Persisted auto-refresh cooldown and diagnostic telemetry for a domain.
+ */
+export interface AutoRefreshState {
+  cooldownUntil?: number;
+  lastAttemptAt?: number;
+  lastSuccessAt?: number;
+  lastError?: string;
+  requiresManualIntervention?: boolean;
+}
 
 /**
  * OAuth 2.0 token set persisted for a specific OLX marketplace domain.
@@ -26,6 +38,8 @@ export interface StoredTokenSet {
   /** Epoch timestamp in milliseconds when the token set was acquired. */
   obtainedAt: number;
   scope?: string;
+  /** OAuth 2.0 identity provider that issued these credentials (`'auth0'` or `'cognito'`). */
+  authProvider?: AuthProviderType;
 }
 
 /**
@@ -38,6 +52,8 @@ export interface PendingPkceSession {
   redirectUri: string;
   /** Epoch timestamp in milliseconds when `login_start` was invoked. */
   createdAt: number;
+  /** OAuth 2.0 identity provider bound to this pending PKCE transaction. */
+  authProvider?: AuthProviderType;
 }
 
 /**
@@ -53,6 +69,7 @@ export interface AuthStoreData {
   expires_at?: number;
   tokens: Partial<Record<OlxDomain, StoredTokenSet>>;
   pendingPkce: Partial<Record<OlxDomain, PendingPkceSession>>;
+  autoRefresh?: Partial<Record<OlxDomain, AutoRefreshState>>;
 }
 
 /**
@@ -82,6 +99,21 @@ export class AuthStorage {
   }
 
   /**
+   * Returns the credential store file's modification timestamp in ms, or `undefined` when missing.
+   */
+  public async getFileMtimeMs(): Promise<number | undefined> {
+    try {
+      const stat = await fs.stat(this.filePath);
+      return stat.mtimeMs;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Loads the credential store from disk, returning an empty initialized store if the file
    * does not exist, is empty, or contains corrupted JSON.
    */
@@ -97,7 +129,16 @@ export class AuthStorage {
         };
       }
 
-      const parsed = JSON.parse(trimmed) as Partial<AuthStoreData> & {
+      const parsedUnknown: unknown = JSON.parse(trimmed);
+      if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+        return {
+          version: 1,
+          tokens: {},
+          pendingPkce: {},
+        };
+      }
+
+      const parsed = parsedUnknown as Partial<AuthStoreData> & {
         domain?: OlxDomain;
         token_type?: string;
       };
@@ -108,20 +149,54 @@ export class AuthStorage {
         access_token: parsed.access_token,
         refresh_token: parsed.refresh_token,
         expires_at: parsed.expires_at,
-        tokens: parsed.tokens ? { ...parsed.tokens } : {},
-        pendingPkce: parsed.pendingPkce ? { ...parsed.pendingPkce } : {},
+        tokens:
+          parsed.tokens && typeof parsed.tokens === 'object' && !Array.isArray(parsed.tokens)
+            ? { ...parsed.tokens }
+            : {},
+        pendingPkce:
+          parsed.pendingPkce &&
+          typeof parsed.pendingPkce === 'object' &&
+          !Array.isArray(parsed.pendingPkce)
+            ? { ...parsed.pendingPkce }
+            : {},
       };
 
-      // Backwards compatibility when ~/.olx/auth.json contains only flat top-level fields
+      if (
+        parsed.autoRefresh &&
+        typeof parsed.autoRefresh === 'object' &&
+        !Array.isArray(parsed.autoRefresh)
+      ) {
+        data.autoRefresh = { ...parsed.autoRefresh };
+      }
+
+      // Backwards compatibility when ~/.olx/auth.json contains only flat top-level fields.
+      // Derive deterministic timestamps (JWT exp -> file mtime + 1h -> 0) so repeated loads
+      // without disk writes do not synthesize changing expiresAt or bump credentialGenerations.
       const fallbackDomain = data.activeDomain ?? DEFAULT_DOMAIN;
-      if (parsed.access_token && !data.tokens[fallbackDomain]) {
+      if ((parsed.access_token || parsed.refresh_token) && !data.tokens[fallbackDomain]) {
+        const fileStat = await fs.stat(this.filePath).catch(() => undefined);
+        const fileMtimeMs = fileStat ? Math.floor(fileStat.mtimeMs) : 0;
+        const explicitExpiresAt =
+          typeof parsed.expires_at === 'number' && Number.isFinite(parsed.expires_at)
+            ? parsed.expires_at
+            : undefined;
+        const decodedJwtExp = parsed.access_token
+          ? decodeJwtExpiryMs(parsed.access_token)
+          : undefined;
+        const validJwtExp =
+          decodedJwtExp !== undefined && decodedJwtExp <= 8_640_000_000_000_000
+            ? decodedJwtExp
+            : undefined;
+        const fallbackAccessExpiresAt = parsed.access_token
+          ? (explicitExpiresAt ?? validJwtExp ?? (fileMtimeMs > 0 ? fileMtimeMs + 3600_000 : 0))
+          : 0;
         data.tokens[fallbackDomain] = {
           domain: fallbackDomain,
-          accessToken: parsed.access_token,
+          accessToken: parsed.access_token ?? '',
           refreshToken: parsed.refresh_token,
           tokenType: parsed.token_type ?? 'Bearer',
-          expiresAt: parsed.expires_at ?? Date.now() + 3600_000,
-          obtainedAt: Date.now(),
+          expiresAt: fallbackAccessExpiresAt,
+          obtainedAt: fileMtimeMs,
         };
       }
 
@@ -159,7 +234,13 @@ export class AuthStorage {
       access_token: activeToken?.accessToken,
       refresh_token: activeToken?.refreshToken,
       expires_at: activeToken?.expiresAt,
+      ...(data.autoRefresh && Object.keys(data.autoRefresh).length > 0
+        ? { autoRefresh: data.autoRefresh }
+        : {}),
     };
+    if (!data.autoRefresh || Object.keys(data.autoRefresh).length === 0) {
+      delete payload.autoRefresh;
+    }
 
     const serialized = JSON.stringify(payload, null, 2);
     const randomSuffix = crypto.randomBytes(6).toString('hex');
@@ -254,9 +335,14 @@ export class AuthStorage {
   public async clearDomain(domain: OlxDomain = DEFAULT_DOMAIN): Promise<boolean> {
     return this.withMutationLock(async () => {
       const store = await this.load();
-      const hadData = Boolean(store.tokens[domain] || store.pendingPkce[domain]);
+      const hadData = Boolean(
+        store.tokens[domain] || store.pendingPkce[domain] || store.autoRefresh?.[domain]
+      );
       delete store.tokens[domain];
       delete store.pendingPkce[domain];
+      if (store.autoRefresh) {
+        delete store.autoRefresh[domain];
+      }
       await this.save(store);
       return hadData;
     });
@@ -272,6 +358,46 @@ export class AuthStorage {
         tokens: {},
         pendingPkce: {},
       });
+    });
+  }
+
+  /**
+   * Reads persisted auto-refresh state for `domain`.
+   */
+  public async getAutoRefreshState(
+    domain: OlxDomain = DEFAULT_DOMAIN
+  ): Promise<AutoRefreshState | undefined> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      return store.autoRefresh?.[domain];
+    });
+  }
+
+  /**
+   * Persists auto-refresh state for `domain` atomically.
+   */
+  public async saveAutoRefreshState(domain: OlxDomain, state: AutoRefreshState): Promise<void> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      store.autoRefresh = {
+        ...(store.autoRefresh ?? {}),
+        [domain]: { ...state },
+      };
+      await this.save(store);
+    });
+  }
+
+  /**
+   * Removes persisted auto-refresh state for `domain`.
+   */
+  public async clearAutoRefreshState(domain: OlxDomain = DEFAULT_DOMAIN): Promise<void> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      if (!store.autoRefresh?.[domain]) {
+        return;
+      }
+      delete store.autoRefresh[domain];
+      await this.save(store);
     });
   }
 

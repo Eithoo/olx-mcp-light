@@ -77,6 +77,35 @@ export interface FetchedImageResult {
 }
 
 /**
+ * Reason code passed to a {@link SessionRefreshProvider} when automatic refresh is triggered.
+ */
+export type SessionRefreshReason = 'missing' | 'expired' | 'unauthorized' | 'revoked';
+
+/**
+ * Structured credential payload returned by a pull-style {@link SessionRefreshProvider}.
+ */
+export interface SessionRefreshResult {
+  readonly accessToken?: string;
+  readonly refreshToken?: string;
+  readonly credential?: string;
+  readonly tokenType?: string;
+  readonly scope?: string;
+  readonly expiresAtMs?: number;
+}
+
+/**
+ * Pluggable extension seam for unattended external session/token refresh.
+ * Implementations may return new credentials directly or update `~/.olx/auth.json`
+ * out-of-band and return `undefined`.
+ */
+export interface SessionRefreshProvider {
+  refreshSession(context: {
+    domain: OlxDomain;
+    reason: SessionRefreshReason;
+  }): Promise<string | SessionRefreshResult | undefined>;
+}
+
+/**
  * Pluggable transport function signature (defaults to `got-scraping`, injectable for unit tests).
  */
 export type HttpRequester = (options: Record<string, unknown>) => Promise<RawHttpResponse>;
@@ -103,6 +132,8 @@ export interface OlxHttpClientConfig {
   maxResponseBytes?: number;
   /** Maximum image payload size in bytes for `fetchImageAsBase64` (default: 5 MiB). */
   maxImageBytes?: number;
+  /** Optional external session refresh provider hook. */
+  sessionRefreshProvider?: SessionRefreshProvider;
   /** Custom transport requester function (used for deterministic mocking in tests). */
   requester?: HttpRequester;
 }
@@ -948,6 +979,7 @@ export class OlxHttpClient {
   private readonly maxResponseBytes: number;
   private readonly maxImageBytes: number;
   private readonly requester: HttpRequester;
+  private sessionRefreshProvider?: SessionRefreshProvider;
   private readonly sessionTokens = new Map<OlxDomain, Record<string, never>>();
 
   public readonly maxSockets: number;
@@ -970,6 +1002,7 @@ export class OlxHttpClient {
       throw new OlxError('maxImageBytes must be a positive finite number.', 'INVALID_PARAMETERS');
     }
     this.requester = config.requester ?? defaultGotScrapingRequester;
+    this.sessionRefreshProvider = config.sessionRefreshProvider;
 
     this.maxSockets = config.maxSockets ?? 4;
     this.maxFreeSockets = config.maxFreeSockets ?? 2;
@@ -1009,6 +1042,20 @@ export class OlxHttpClient {
    */
   public getProxyUrl(): string | undefined {
     return this.proxyUrl;
+  }
+
+  /**
+   * Returns the registered external session refresh provider, if any.
+   */
+  public getSessionRefreshProvider(): SessionRefreshProvider | undefined {
+    return this.sessionRefreshProvider;
+  }
+
+  /**
+   * Registers or clears the external session refresh provider hook.
+   */
+  public setSessionRefreshProvider(provider?: SessionRefreshProvider): void {
+    this.sessionRefreshProvider = provider;
   }
 
   /**

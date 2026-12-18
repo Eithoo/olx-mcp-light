@@ -243,6 +243,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       // Domain 1: olx.pl
       expect(report.authStatus['olx.pl']).toEqual({
         authenticated: true,
+        source: 'stored',
+        authProvider: 'auth0',
         expiresAt: new Date(future1h).toISOString(),
         hasRefreshToken: true,
       });
@@ -250,6 +252,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       // Domain 2: olx.pt
       expect(report.authStatus['olx.pt']).toEqual({
         authenticated: true,
+        source: 'stored',
+        authProvider: 'auth0',
         expiresAt: new Date(future1h).toISOString(),
         hasRefreshToken: false,
       });
@@ -257,6 +261,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       // Domain 3: olx.ro
       expect(report.authStatus['olx.ro']).toEqual({
         authenticated: true,
+        source: 'stored',
+        authProvider: 'auth0',
         expiresAt: new Date(past1h).toISOString(),
         hasRefreshToken: true,
       });
@@ -264,6 +270,8 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       // Domain 4: olx.bg
       expect(report.authStatus['olx.bg']).toEqual({
         authenticated: false,
+        source: 'stored',
+        authProvider: 'auth0',
         expiresAt: new Date(past1h).toISOString(),
         hasRefreshToken: false,
       });
@@ -280,10 +288,12 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
       expect(DOMAIN_CONFIGS['olx.co.id'].supportsAuth).toBe(false);
       expect(report.authStatus['olx.in']).toEqual({
         authenticated: false,
+        source: 'none',
         hasRefreshToken: false,
       });
       expect(report.authStatus['olx.co.id']).toEqual({
         authenticated: false,
+        source: 'none',
         hasRefreshToken: false,
       });
     });
