@@ -42,6 +42,7 @@ describe('Release & MCP Registry Manifest Parity', () => {
     name: string;
     version: string;
     mcpName?: string;
+    bin?: Record<string, string>;
     publishConfig?: { access?: string };
   };
   const serverJson = JSON.parse(
@@ -61,9 +62,10 @@ describe('Release & MCP Registry Manifest Parity', () => {
     });
   });
 
-  it('matches mcpName, package name, and version between package.json and server.json', () => {
+  it('matches mcpName, package name, bin path, and version between package.json and server.json', () => {
     expect(pkg.mcpName).toBe('io.github.Eithoo/olx-mcp-light');
     expect(pkg.publishConfig?.access).toBe('public');
+    expect(pkg.bin?.['olx-mcp-light']).toBe('dist/index.js');
     expect(serverJson.name).toBe(pkg.mcpName);
     expect(serverJson.version).toBe(pkg.version);
 

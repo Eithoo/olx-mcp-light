@@ -148,6 +148,9 @@ jobs:
           name: dist-artifacts
           path: dist
 
+      - name: Restore CLI executable bit
+        run: chmod +x dist/index.js
+
       - name: Publish to NPM (Real Run)
         if: ${{ !inputs.dry_run }}
         env:
@@ -365,6 +368,9 @@ jobs:
         with:
           name: dist-artifacts
           path: dist
+
+      - name: Restore CLI executable bit
+        run: chmod +x dist/index.js
 
       - name: Generate release tarball
         id: pack
