@@ -37,18 +37,20 @@ describe('AuthManager & AuthStorage', () => {
   });
 
   describe('startLogin', () => {
-    it('returns login.olx.pl URL with client_id, code_challenge_method=S256, and stores pending PKCE', async () => {
+    it('returns auth.olx.pl URL with client_id, offline_access scope, code_challenge_method=S256, and stores pending PKCE', async () => {
       const result = await authManager.startLogin('olx.pl');
 
       expect(result.domain).toBe('olx.pl');
+      expect(result.authProvider).toBe('auth0');
       expect(result.redirectUri).toBe('https://www.olx.pl/d/callback/');
       expect(result.expiresInMinutes).toBe(15);
       expect(result.state).toBeDefined();
 
       const parsedUrl = new URL(result.authorizationUrl);
-      expect(parsedUrl.origin).toBe('https://login.olx.pl');
-      expect(parsedUrl.pathname).toBe('/oauth2/authorize');
-      expect(parsedUrl.searchParams.get('client_id')).toBe('6j7elk01p32o648o1io8lvhhab');
+      expect(parsedUrl.origin).toBe('https://auth.olx.pl');
+      expect(parsedUrl.pathname).toBe('/authorize');
+      expect(parsedUrl.searchParams.get('client_id')).toBe('JkcMrs31dVPp7d6o6mribrVC26wZgbag');
+      expect(parsedUrl.searchParams.get('scope')).toContain('offline_access');
       expect(parsedUrl.searchParams.get('response_type')).toBe('code');
       expect(parsedUrl.searchParams.get('code_challenge_method')).toBe('S256');
       expect(parsedUrl.searchParams.get('code_challenge')).toBeDefined();
@@ -60,6 +62,7 @@ describe('AuthManager & AuthStorage', () => {
       expect(pending?.state).toBe(result.state);
       expect(pending?.codeVerifier).toBeDefined();
       expect(pending?.domain).toBe('olx.pl');
+      expect(pending?.authProvider).toBe('auth0');
     });
 
     it('throws OlxAuthError when domain does not support auth', async () => {
@@ -96,10 +99,10 @@ describe('AuthManager & AuthStorage', () => {
 
       expect(mockRequester).toHaveBeenCalledTimes(1);
       const callArgs = mockRequester.mock.calls[0]![0];
-      expect(callArgs.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(callArgs.url).toBe('https://auth.olx.pl/oauth/token');
       expect(callArgs.method).toBe('POST');
       expect(callArgs.body).toContain('grant_type=authorization_code');
-      expect(callArgs.body).toContain('client_id=6j7elk01p32o648o1io8lvhhab');
+      expect(callArgs.body).toContain('client_id=JkcMrs31dVPp7d6o6mribrVC26wZgbag');
       expect(callArgs.body).toContain('code=test-auth-code');
 
       const stored = await authStorage.getTokens('olx.pl');
@@ -185,7 +188,7 @@ describe('AuthManager & AuthStorage', () => {
       expect(mockRequester).toHaveBeenCalledTimes(1);
 
       const callArgs = mockRequester.mock.calls[0]![0];
-      expect(callArgs.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(callArgs.url).toBe('https://auth.olx.pl/oauth/token');
       expect(callArgs.body).toContain('grant_type=refresh_token');
       expect(callArgs.body).toContain('refresh_token=valid-refresh-token');
 
@@ -433,7 +436,7 @@ describe('AuthManager & AuthStorage', () => {
       expect(refreshedB.accessToken).toBe('account-b-refreshed-token');
       expect(mockRequester).toHaveBeenCalledTimes(1);
       const tokenReq = mockRequester.mock.calls[0]![0];
-      expect(tokenReq.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(tokenReq.url).toBe('https://auth.olx.pl/oauth/token');
       expect(tokenReq.body).toContain('refresh_token=account-b-refresh');
       expect(tokenReq.body).not.toContain('account-a-refresh');
 
@@ -507,7 +510,7 @@ describe('AuthManager & AuthStorage', () => {
       expect(refreshedB.accessToken).toBe('account-b-refreshed-token');
       expect(mockRequester).toHaveBeenCalledTimes(1);
       const tokenReq = mockRequester.mock.calls[0]![0];
-      expect(tokenReq.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(tokenReq.url).toBe('https://auth.olx.pl/oauth/token');
       expect(tokenReq.body).toContain('refresh_token=account-b-refresh');
       expect(tokenReq.body).not.toContain('account-a-refresh');
 

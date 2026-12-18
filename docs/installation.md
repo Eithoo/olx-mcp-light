@@ -36,7 +36,7 @@ npm install
 # Step 2: Compile TypeScript into self-contained ESM bundle (dist/index.js)
 npm run build
 
-# Step 3: Run full automated test suite (641 unit & integration tests)
+# Step 3: Run full automated test suite (720 unit & integration tests)
 npm test
 
 # Step 4: Verify live smoke test with real network call (zero-browser)
@@ -45,7 +45,7 @@ npm run demo:scanner
 
 ### Verification Criteria:
 * `dist/index.js` exists and is non-empty.
-* `npm test` reports all 25 test files and 641 tests passing (100% pass rate).
+* `npm test` reports all 27 test files and 720 tests passing (100% pass rate).
 * `npm run demo:scanner` successfully outputs organic matches from `olx.pl` with < 1s latency.
 
 ---
@@ -207,7 +207,7 @@ docker build -t olx-mcp-light .
 docker run -i --rm -v ~/.olx:/home/node/.olx olx-mcp-light
 ```
 
-### Docker MCP Configuration Block:
+### Docker MCP Configuration Block (with Optional 24/7 Headless Session Resilience):
 
 ```json
 {
@@ -221,7 +221,12 @@ docker run -i --rm -v ~/.olx:/home/node/.olx olx-mcp-light
         "-v",
         "<USER_HOME_DIR>/.olx:/home/node/.olx",
         "olx-mcp-light"
-      ]
+      ],
+      "env": {
+        "OLX_REFRESH_TOKEN": "<OPTIONAL_HEADLESS_REFRESH_TOKEN>",
+        "OLX_ALERT_WEBHOOK_URL": "<OPTIONAL_HTTPS_ALERT_WEBHOOK>",
+        "OLX_KEEPALIVE_INTERVAL_MS": "3600000"
+      }
     }
   }
 }

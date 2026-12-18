@@ -336,7 +336,7 @@ describe('Direct Token / Session Import Flow', () => {
       expect(result.hasRefreshToken).toBe(true);
       expect(mockRequester).toHaveBeenCalledTimes(1);
       const req = mockRequester.mock.calls[0]![0];
-      expect(req.url).toBe('https://login.olx.pl/oauth2/token');
+      expect(req.url).toBe('https://auth.olx.pl/oauth/token');
       expect(req.body).toContain('grant_type=refresh_token');
       expect(req.body).toContain('refresh_token=only-refresh-token-abc');
 

@@ -13,17 +13,22 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { SessionAlertNotifier } from '../auth/alerts.js';
+import type { AuthManager } from '../auth/manager.js';
+import { decodeJwtExpiryMs, decodeJwtIssuer, validateTokenValue } from '../auth/pkce.js';
+import { ExecFileSessionRefreshProvider } from '../auth/refresh-providers.js';
 import { AuthStorage, type AuthStoreData } from '../auth/storage.js';
 import {
   DEFAULT_DOMAIN,
   getDomainConfig,
   resolveSingleDomain,
   SUPPORTED_DOMAINS,
+  type AuthProviderType,
   type OlxDomain,
 } from '../config/domains.js';
 import { resolveToolMode, type OlxToolMode } from '../config/tool-mode.js';
 import { OlxHttpClient } from '../http/client.js';
-import { maskProxyUrl } from '../utils/formatters.js';
+import { formatSafeIsoDate, maskProxyUrl, redactSensitiveText } from '../utils/formatters.js';
 import { SERVER_VERSION } from '../version.js';
 import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
 
@@ -87,8 +92,24 @@ export interface HealthProbeResult {
  */
 export interface DomainAuthHealth {
   readonly authenticated: boolean;
+  readonly source: 'env' | 'stored' | 'none';
+  readonly authProvider?: AuthProviderType;
   readonly expiresAt?: string;
   readonly hasRefreshToken: boolean;
+}
+
+/**
+ * Non-secret auto-refresh and webhook alert telemetry summary.
+ */
+export interface HealthAutoRefreshSummary {
+  readonly configuredMode: 'custom' | 'cmd' | 'disabled';
+  readonly webhookConfigured: boolean;
+  readonly webhookUrl: string | null;
+  readonly keepAliveEnabled: boolean;
+  readonly cooldownActive: boolean;
+  readonly cooldownUntil?: string;
+  readonly requiresManualIntervention: boolean;
+  readonly lastError?: string;
 }
 
 /**
@@ -104,6 +125,7 @@ export interface HealthCheckReport {
   readonly proxyConfigured: boolean;
   readonly proxyUrl?: string | null;
   readonly authStatus: Record<string, DomainAuthHealth>;
+  readonly autoRefresh: HealthAutoRefreshSummary;
   readonly probeResult?: HealthProbeResult;
 }
 
@@ -121,6 +143,10 @@ export interface HealthCheckOptions {
   readonly httpClient?: OlxHttpClient;
   /** Optional auth credential store instance (used for custom test paths). */
   readonly authStorage?: AuthStorage;
+  /** Optional auth manager instance (for live keep-alive and notifier state). */
+  readonly authManager?: AuthManager;
+  /** Optional alert notifier override for health inspection. */
+  readonly alertNotifier?: SessionAlertNotifier;
 }
 
 /**
@@ -130,6 +156,7 @@ export interface HealthToolsContext {
   readonly httpClient: OlxHttpClient;
   readonly authStorage: AuthStorage;
   readonly toolMode: OlxToolMode;
+  readonly authManager?: AuthManager;
 }
 
 /**
@@ -170,12 +197,54 @@ export async function performHealthCheck(
     const authStatus: Record<string, DomainAuthHealth> = {};
     const now = Date.now();
 
+    let envAuthDomain: OlxDomain = DEFAULT_DOMAIN;
+    const rawEnvAuthDomain = process.env.OLX_AUTH_DOMAIN?.trim();
+    if (rawEnvAuthDomain) {
+      try {
+        envAuthDomain = resolveSingleDomain(rawEnvAuthDomain);
+      } catch {
+        envAuthDomain = DEFAULT_DOMAIN;
+      }
+    }
+
+    let envAccessToken: string | undefined;
+    let envRefreshToken: string | undefined;
+    try {
+      const rawAccess = process.env.OLX_ACCESS_TOKEN?.trim();
+      const rawRefresh = process.env.OLX_REFRESH_TOKEN?.trim();
+      envAccessToken = rawAccess ? validateTokenValue(rawAccess, 'access_token') : undefined;
+      envRefreshToken = rawRefresh ? validateTokenValue(rawRefresh, 'refresh_token') : undefined;
+    } catch {
+      envAccessToken = undefined;
+      envRefreshToken = undefined;
+    }
+
     for (const domain of SUPPORTED_DOMAINS) {
       const config = getDomainConfig(domain);
       if (!config.supportsAuth) {
         authStatus[domain] = {
           authenticated: false,
+          source: 'none',
           hasRefreshToken: false,
+        };
+        continue;
+      }
+
+      if (domain === envAuthDomain && (envAccessToken || envRefreshToken)) {
+        const envExpMs = envAccessToken ? decodeJwtExpiryMs(envAccessToken) : undefined;
+        const accessValid = Boolean(envAccessToken) && (envExpMs === undefined || envExpMs > now);
+        const envIssuer = envAccessToken ? decodeJwtIssuer(envAccessToken) : undefined;
+        const envProvider: AuthProviderType =
+          envIssuer && envIssuer.startsWith('https://cognito-idp.')
+            ? 'cognito'
+            : (config.authProvider ?? 'cognito');
+        const envExpIso = formatSafeIsoDate(envExpMs);
+        authStatus[domain] = {
+          authenticated: accessValid || Boolean(envRefreshToken),
+          source: 'env',
+          authProvider: envProvider,
+          ...(envExpIso ? { expiresAt: envExpIso } : {}),
+          hasRefreshToken: Boolean(envRefreshToken),
         };
         continue;
       }
@@ -185,14 +254,15 @@ export async function performHealthCheck(
       const isExpired = !token || token.expiresAt <= now;
       const hasRefreshToken = Boolean(token?.refreshToken);
       const authenticated = hasToken && (!isExpired || hasRefreshToken);
+      const storedExpIso = token && token.accessToken ? formatSafeIsoDate(token.expiresAt) : undefined;
 
       authStatus[domain] = {
         authenticated,
-        ...(token
-          ? {
-              expiresAt: new Date(token.expiresAt).toISOString(),
-            }
+        source: token ? 'stored' : 'none',
+        ...(token?.authProvider || config.authProvider
+          ? { authProvider: token?.authProvider ?? config.authProvider }
           : {}),
+        ...(storedExpIso ? { expiresAt: storedExpIso } : {}),
         hasRefreshToken,
       };
     }
@@ -221,6 +291,7 @@ export async function performHealthCheck(
           timeoutMs: PROBE_TIMEOUT_MS,
           maxRetries: 0,
         });
+        probePromise.catch(() => undefined);
 
         const timeoutPromise = new Promise<never>((_, reject) => {
           probeTimer = setTimeout(() => {
@@ -252,12 +323,13 @@ export async function performHealthCheck(
           (error as { response?: { statusCode?: number } })?.response?.statusCode ??
           0;
 
+        const rawErrMsg = error instanceof Error ? error.message : String(error);
         probeResult = {
           success: false,
           statusCode,
           latencyMs,
           domain: targetDomain,
-          error: error instanceof Error ? error.message : String(error),
+          error: redactSensitiveText(rawErrMsg, rawProxy),
         };
         overallStatus = 'degraded';
       } finally {
@@ -266,6 +338,49 @@ export async function performHealthCheck(
         }
       }
     }
+
+    let targetHealthDomain: OlxDomain = DEFAULT_DOMAIN;
+    try {
+      targetHealthDomain = resolveSingleDomain(options.domain ?? DEFAULT_DOMAIN);
+    } catch {
+      targetHealthDomain = DEFAULT_DOMAIN;
+    }
+
+    const provider = httpClient.getSessionRefreshProvider();
+    const configuredMode: HealthAutoRefreshSummary['configuredMode'] =
+      provider instanceof ExecFileSessionRefreshProvider
+        ? 'cmd'
+        : provider
+          ? 'custom'
+          : process.env.OLX_AUTH_REFRESH_CMD?.trim()
+            ? 'cmd'
+            : 'disabled';
+
+    const alertNotifier =
+      options.alertNotifier ?? options.authManager?.getAlertNotifier() ?? new SessionAlertNotifier();
+    const rawKeepAlive = process.env.OLX_KEEPALIVE_INTERVAL_MS?.trim();
+    const keepAliveEnvActive = Boolean(
+      rawKeepAlive && /^\d+$/.test(rawKeepAlive) && Number.parseInt(rawKeepAlive, 10) > 0
+    );
+    const keepAliveEnabled = options.authManager
+      ? options.authManager.isKeepAliveEnabled()
+      : keepAliveEnvActive;
+
+    const arState = storeData.autoRefresh?.[targetHealthDomain];
+    const cooldownActive = Boolean(arState?.cooldownUntil && arState.cooldownUntil > now);
+    const cooldownUntilIso = formatSafeIsoDate(arState?.cooldownUntil);
+    const autoRefresh: HealthAutoRefreshSummary = {
+      configuredMode,
+      webhookConfigured: alertNotifier.isEnabled(),
+      webhookUrl: alertNotifier.getMaskedWebhookUrl() ?? null,
+      keepAliveEnabled,
+      cooldownActive,
+      ...(cooldownUntilIso ? { cooldownUntil: cooldownUntilIso } : {}),
+      requiresManualIntervention: Boolean(arState?.requiresManualIntervention),
+      ...(arState?.lastError
+        ? { lastError: redactSensitiveText(arState.lastError, rawProxy) }
+        : {}),
+    };
 
     const uptimeSeconds = Number(process.uptime().toFixed(2));
 
@@ -279,6 +394,7 @@ export async function performHealthCheck(
       proxyConfigured,
       ...(proxyConfigured ? { proxyUrl: maskedProxy } : {}),
       authStatus,
+      autoRefresh,
       ...(probeResult !== undefined ? { probeResult } : {}),
     };
   } finally {
@@ -320,6 +436,7 @@ export function registerHealthTools(
           toolMode: context.toolMode,
           httpClient: context.httpClient,
           authStorage: context.authStorage,
+          authManager: context.authManager,
         })
       )
   );

@@ -8,12 +8,18 @@
 
 import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AdapterRegistry } from './adapters/base.js';
+import { SessionAlertNotifier } from './auth/alerts.js';
 import { AuthManager } from './auth/manager.js';
+import { createDefaultRefreshProviderFromEnv } from './auth/refresh-providers.js';
 import { AuthStorage } from './auth/storage.js';
 import { resolveToolMode, type OlxToolMode } from './config/tool-mode.js';
 import { FavoritesService } from './features/favorites.js';
 import { MessagingService } from './features/messaging.js';
-import { OlxHttpClient, type OlxHttpClientConfig } from './http/client.js';
+import {
+  OlxHttpClient,
+  type OlxHttpClientConfig,
+  type SessionRefreshProvider,
+} from './http/client.js';
 import { OlxError } from './http/errors.js';
 import { registerAuthTools } from './tools/auth.tools.js';
 import { registerFavoritesTools } from './tools/favorites.tools.js';
@@ -39,6 +45,16 @@ export interface OlxMcpServerOptions {
   server?: McpServer;
   /** Optional prefix prepended to every registered OLX tool name (e.g. `'olx_'`). */
   toolPrefix?: string;
+  /** Optional external session refresh provider hook (defaults to `OLX_AUTH_REFRESH_CMD` when configured). */
+  sessionRefreshProvider?: SessionRefreshProvider;
+  /** Optional webhook alert notifier override. */
+  alertNotifier?: SessionAlertNotifier;
+  /** Set `false` to disable automatic `OLX_KEEPALIVE_INTERVAL_MS` timer startup. */
+  enableKeepAlive?: boolean;
+  /** Optional cooldown override in ms after external refresh failure. */
+  refreshCooldownMs?: number;
+  /** Optional threshold in hours before non-refreshable expiry to emit alert. */
+  expiryAlertHours?: number;
 }
 
 /**
@@ -53,6 +69,7 @@ export interface OlxMcpServerContext {
   readonly adapterRegistry: AdapterRegistry;
   readonly favoritesService: FavoritesService;
   readonly messagingService: MessagingService;
+  destroy(): void;
 }
 
 /**
@@ -75,9 +92,32 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
       'INVALID_PARAMETERS'
     );
   }
-  const httpClient = new OlxHttpClient(options.httpClientConfig);
+  const resolvedSessionRefreshProvider =
+    options.sessionRefreshProvider ??
+    options.httpClientConfig?.sessionRefreshProvider ??
+    createDefaultRefreshProviderFromEnv();
+
+  const httpClient = new OlxHttpClient({
+    ...options.httpClientConfig,
+    ...(resolvedSessionRefreshProvider
+      ? { sessionRefreshProvider: resolvedSessionRefreshProvider }
+      : {}),
+  });
   const authStorage = new AuthStorage(options.authFilePath);
-  const authManager = new AuthManager(httpClient, authStorage);
+  const alertNotifier = options.alertNotifier ?? new SessionAlertNotifier();
+  const authManager = new AuthManager(httpClient, {
+    storage: authStorage,
+    alertNotifier,
+    ...(resolvedSessionRefreshProvider
+      ? { sessionRefreshProvider: resolvedSessionRefreshProvider }
+      : {}),
+    ...(options.refreshCooldownMs !== undefined
+      ? { refreshCooldownMs: options.refreshCooldownMs }
+      : {}),
+    ...(options.expiryAlertHours !== undefined
+      ? { expiryAlertHours: options.expiryAlertHours }
+      : {}),
+  });
   const adapterRegistry = new AdapterRegistry(httpClient);
   const favoritesService = new FavoritesService(httpClient, authManager, adapterRegistry);
   const messagingService = new MessagingService(httpClient, authManager, adapterRegistry);
@@ -114,14 +154,26 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
       registerSearchTools(registrationTarget, adapterRegistry, { mode: 'full', toolPrefix });
       registerFavoritesTools(registrationTarget, favoritesService, { toolPrefix });
       registerMessagingTools(registrationTarget, messagingService, { toolPrefix });
-      registerHealthTools(registrationTarget, { httpClient, authStorage, toolMode }, { toolPrefix });
+      registerHealthTools(
+        registrationTarget,
+        { httpClient, authStorage, toolMode, authManager },
+        { toolPrefix }
+      );
     }
   } catch (error) {
-    for (let i = registeredHandles.length - 1; i >= 0; i--) {
-      registeredHandles[i]!.remove();
+    try {
+      for (let i = registeredHandles.length - 1; i >= 0; i--) {
+        registeredHandles[i]!.remove();
+      }
+    } finally {
+      authManager.stopKeepAlive();
+      httpClient.destroy();
     }
-    httpClient.destroy();
     throw error;
+  }
+
+  if (options.enableKeepAlive !== false) {
+    authManager.startKeepAlive();
   }
 
   return {
@@ -133,5 +185,9 @@ export function createOlxMcpServer(options: OlxMcpServerOptions = {}): OlxMcpSer
     adapterRegistry,
     favoritesService,
     messagingService,
+    destroy: () => {
+      authManager.stopKeepAlive();
+      httpClient.destroy();
+    },
   };
 }

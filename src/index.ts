@@ -31,6 +31,8 @@ export * from './http/errors.js';
 export * from './http/client.js';
 export * from './auth/pkce.js';
 export * from './auth/storage.js';
+export * from './auth/alerts.js';
+export * from './auth/refresh-providers.js';
 export * from './auth/manager.js';
 export * from './adapters/base.js';
 export * from './adapters/atlas-v1.js';
@@ -231,11 +233,20 @@ export function formatHelpText(): string {
     '  --probe-network           Enable live upstream reachability ping with --check-health',
     '',
     'ENVIRONMENT VARIABLES:',
-    '  OLX_TOOL_MODE             Tool registration mode (\'full\' or \'basic\', default: full)',
-    '  OLX_PROXY_URL             HTTP/HTTPS/SOCKS proxy URL (e.g. http://127.0.0.1:8080)',
-    '  OLX_LOG_LEVEL             Logging verbosity (\'debug\', \'info\', \'warn\', \'error\', \'silent\')',
-    '  OLX_AUTH_PATH             Custom filesystem path to OAuth token store (~/.olx/auth.json)',
-    '  OLX_HTTP_TIMEOUT_MS       HTTP request timeout in milliseconds (default: 15000)',
+    '  OLX_TOOL_MODE                 Tool registration mode (\'full\' or \'basic\', default: full)',
+    '  OLX_REFRESH_TOKEN             Pre-authenticated OAuth refresh_token for zero-file headless daemons',
+    '  OLX_ACCESS_TOKEN              Optional pre-authenticated OAuth access_token for headless bootstrap',
+    '  OLX_AUTH_DOMAIN               Target domain for env-bootstrapped tokens (default: olx.pl)',
+    '  OLX_AUTH_PATH                 Custom filesystem path to OAuth token store (~/.olx/auth.json)',
+    '  OLX_AUTH_REFRESH_CMD          Optional local refresh command/JSON argv for unattended re-auth',
+    '  OLX_AUTH_REFRESH_TIMEOUT_MS   Refresh command timeout in ms (default: 30000)',
+    '  OLX_AUTH_REFRESH_COOLDOWN_MS  Cooldown after failed refresh in ms (default: 1800000)',
+    '  OLX_ALERT_WEBHOOK_URL         Optional HTTPS (or loopback HTTP) webhook URL for session alerts',
+    '  OLX_EXPIRY_ALERT_HOURS        Hours before non-refreshable expiry to emit alert (default: 48)',
+    '  OLX_KEEPALIVE_INTERVAL_MS     Optional proactive refresh timer interval in ms (min: 900000)',
+    '  OLX_PROXY_URL                 HTTP/HTTPS/SOCKS proxy URL (e.g. http://127.0.0.1:8080)',
+    '  OLX_LOG_LEVEL                 Logging verbosity (\'debug\', \'info\', \'warn\', \'error\', \'silent\')',
+    '  OLX_HTTP_TIMEOUT_MS           HTTP request timeout in milliseconds (default: 15000)',
     '',
     'AVAILABLE MCP TOOLS:',
     '  Full mode (15 tools):',
@@ -307,7 +318,7 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
     process.env.OLX_TOOL_MODE = args.toolMode;
   }
 
-  const { server, toolMode, httpClient } = createOlxMcpServer({ toolMode: args.toolMode });
+  const { server, toolMode, destroy } = createOlxMcpServer({ toolMode: args.toolMode });
   const transport = new StdioServerTransport();
 
   let shuttingDown = false;
@@ -332,7 +343,7 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
     } catch (error) {
       logger.warn('Error closing MCP server during shutdown', error);
     }
-    httpClient.destroy();
+    destroy();
 
     if (exitProcess) {
       process.exit(0);
@@ -352,7 +363,7 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
   } catch (error) {
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
-    httpClient.destroy();
+    destroy();
     throw error;
   }
 

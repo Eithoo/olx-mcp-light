@@ -50,10 +50,13 @@ If you discover a security vulnerability or potential threat in `olx-mcp-light`,
    - File permissions are atomically enforced at `0600` (readable and writable only by the current OS user).
    - Tokens are never synchronized to external servers, clouds, or analytics endpoints.
 3. **Sensitive Data Redaction & Diagnostics Masking**:
-   - Health diagnostics (`check_health` tool and `--check-health` CLI flag) automatically mask HTTP proxy passwords (replacing credentials with `***`).
-4. **Strict Stdio Hygiene**:
+   - Health diagnostics (`check_health` tool and `--check-health` CLI flag), error messages, and `stderr` logs automatically mask HTTP proxy passwords, `Bearer`/`Basic`/JWT tokens, `access_token`/`refresh_token`/`id_token`/`client_secret`/`code_verifier` values, `Cookie`/`Set-Cookie` headers, webhook capability paths and query parameters (`origin/***`), and external refresh command paths/arguments.
+4. **SSRF-Safe Webhook Alerts & Shell-less Command Refresh Hooks**:
+   - `OLX_ALERT_WEBHOOK_URL` permits `https://` or loopback `http://` (`localhost`, `127.0.0.1`, `::1`) only, blocks HTTP redirects, and pins socket-level DNS validation (`createAlertSafeDnsLookup` via `node:http`/`node:https`) against cloud metadata, link-local, and unspecified ranges to eliminate DNS rebinding TOCTOU.
+   - `OLX_AUTH_REFRESH_CMD` runs strictly via `execFile` (`shell: false`), rejecting shell metacharacters upfront and bounding execution timeouts to 32-bit timer limits.
+5. **Strict Stdio Hygiene**:
    - All diagnostic logging writes strictly to `process.stderr`. `process.stdout` is exclusively reserved for validated JSON-RPC 2.0 protocol frames.
-5. **No Telemetry or Tracking**:
+6. **No Telemetry or Tracking**:
    - The server contains zero analytical telemetry, usage counters, crash reporters, or external tracking SDKs.
-6. **Bounded Resource Consumption**:
+7. **Bounded Resource Consumption**:
    - Built-in LRU caches (`LruCache`) enforce maximum entry bounds and optional TTL expiration, preventing memory exhaustion (DoS) in 24/7 background daemon processes.

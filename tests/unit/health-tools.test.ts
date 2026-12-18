@@ -43,12 +43,19 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
   });
 
   afterEach(async () => {
+    httpClient.destroy();
     try {
       await fs.unlink(tempAuthPath);
     } catch {
       // Ignore
     }
     delete process.env.OLX_PROXY_URL;
+    delete process.env.OLX_ALERT_WEBHOOK_URL;
+    delete process.env.OLX_AUTH_REFRESH_CMD;
+    delete process.env.OLX_KEEPALIVE_INTERVAL_MS;
+    delete process.env.OLX_REFRESH_TOKEN;
+    delete process.env.OLX_ACCESS_TOKEN;
+    delete process.env.OLX_AUTH_DOMAIN;
   });
 
   describe('Zod Parameter Schema', () => {
@@ -426,6 +433,45 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       expect(report.proxyUrl).toContain('***');
       expect(report.probeResult?.statusCode).toBe(200);
       expect(report.authStatus['olx.pl']?.hasRefreshToken).toBe(true);
+      expect(report.autoRefresh).toEqual({
+        configuredMode: 'disabled',
+        webhookConfigured: false,
+        webhookUrl: null,
+        keepAliveEnabled: false,
+        cooldownActive: false,
+        requiresManualIntervention: false,
+      });
+    });
+
+    it('reports autoRefresh webhookUrl without query strings and active cooldown state', async () => {
+      process.env.OLX_ALERT_WEBHOOK_URL = 'https://alerts.homelab.local/hook?secret=top-secret-token';
+      process.env.OLX_AUTH_REFRESH_CMD = '/usr/local/bin/olx-refresh.sh';
+      process.env.OLX_KEEPALIVE_INTERVAL_MS = '900000';
+      const futureCooldown = Date.now() + 600_000;
+      await authStorage.saveAutoRefreshState('olx.pl', {
+        cooldownUntil: futureCooldown,
+        lastAttemptAt: Date.now() - 1000,
+        lastError: 'Bearer secret-jwt-12345678 failed',
+        requiresManualIntervention: true,
+      });
+
+      const report = await performHealthCheck({
+        domain: 'olx.pl',
+        httpClient,
+        authStorage,
+      });
+
+      expect(report.autoRefresh.configuredMode).toBe('cmd');
+      expect(report.autoRefresh.webhookConfigured).toBe(true);
+      expect(report.autoRefresh.webhookUrl).toBe('https://alerts.homelab.local/***');
+      expect(report.autoRefresh.webhookUrl).not.toContain('/hook');
+      expect(report.autoRefresh.webhookUrl).not.toContain('top-secret-token');
+      expect(report.autoRefresh.keepAliveEnabled).toBe(true);
+      expect(report.autoRefresh.cooldownActive).toBe(true);
+      expect(report.autoRefresh.cooldownUntil).toBe(new Date(futureCooldown).toISOString());
+      expect(report.autoRefresh.requiresManualIntervention).toBe(true);
+      expect(report.autoRefresh.lastError).not.toContain('secret-jwt-12345678');
+      expect(report.autoRefresh.lastError).toContain('Bearer ***');
     });
   });
 
