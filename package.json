@@ -1,6 +1,7 @@
 {
   "name": "olx-mcp-light",
   "version": "1.0.0",
+  "mcpName": "io.github.Eithoo/olx-mcp-light",
   "description": "Ultra-lightweight, zero-browser Model Context Protocol (MCP) server for OLX marketplaces using HTTP/2 TLS fingerprint impersonation",
   "type": "module",
   "main": "./dist/index.js",
