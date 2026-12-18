@@ -18,6 +18,9 @@ RUN npm ci --ignore-scripts \
 # Stage 2: runner
 FROM node:24-alpine AS runner
 
+LABEL org.opencontainers.image.source="https://github.com/Eithoo/olx-mcp-light" \
+      io.modelcontextprotocol.server.name="io.github.Eithoo/olx-mcp-light"
+
 WORKDIR /app
 
 # Configure production environment variables

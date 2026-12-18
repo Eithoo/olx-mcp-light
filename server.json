@@ -1,0 +1,49 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Eithoo/olx-mcp-light",
+  "title": "OLX MCP Light",
+  "description": "Zero-browser MCP server for OLX marketplaces across 9 countries (search, favorites, chat).",
+  "version": "1.0.0",
+  "websiteUrl": "https://github.com/Eithoo/olx-mcp-light#readme",
+  "repository": {
+    "url": "https://github.com/Eithoo/olx-mcp-light",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "olx-mcp-light",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OLX_TOOL_MODE",
+          "description": "Tool registration mode: 'full' (15 tools, default) or 'basic' (2 zero-auth tools).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "OLX_PROXY_URL",
+          "description": "Optional HTTP/HTTPS/SOCKS proxy URL (required for olx.in / olx.co.id outside Asia).",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "OLX_REFRESH_TOKEN",
+          "description": "Optional pre-authenticated OAuth refresh token for headless Linux/Docker daemons.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "OLX_AUTH_DOMAIN",
+          "description": "Optional target OLX domain for env-bootstrapped tokens (default: olx.pl).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

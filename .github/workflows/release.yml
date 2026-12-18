@@ -11,7 +11,7 @@ on:
         required: true
         default: 'latest'
       dry_run:
-        description: 'Dry run (validate build and package without publishing to npm or GHCR)'
+        description: 'Dry run (validate build, package, and server.json without publishing)'
         type: boolean
         required: false
         default: false
@@ -23,9 +23,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  MCP_PUBLISHER_VERSION: v1.8.37
+
 jobs:
   verify:
-    name: Verify Quality Gate (Test & Build)
+    name: Verify Quality Gate (Test, Build & Manifest)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,6 +41,64 @@ jobs:
         with:
           node-version: 24.x
           cache: 'npm'
+
+      - name: Verify Package & MCP Manifest Version Parity
+        env:
+          GITHUB_REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          const srv = JSON.parse(readFileSync('server.json', 'utf8'));
+
+          if (!pkg.mcpName || pkg.mcpName !== srv.name) {
+            throw new Error(`package.json mcpName ("${pkg.mcpName}") must match server.json name ("${srv.name}")`);
+          }
+          if (pkg.version !== srv.version) {
+            throw new Error(`package.json version ("${pkg.version}") must match server.json version ("${srv.version}")`);
+          }
+
+          const npmPkg = (srv.packages ?? []).find((p) => p.registryType === 'npm');
+          if (!npmPkg || npmPkg.identifier !== pkg.name || npmPkg.version !== pkg.version) {
+            throw new Error(`server.json npm package entry must match ${pkg.name}@${pkg.version}`);
+          }
+
+          const refFull = process.env.GITHUB_REF_FULL ?? '';
+          const refName = process.env.REF_NAME ?? '';
+          if (refFull.startsWith('refs/tags/v')) {
+            const tagVersion = refName.slice(1);
+            if (tagVersion !== pkg.version) {
+              throw new Error(`Git tag "${refName}" does not match package.json version "${pkg.version}"`);
+            }
+          }
+
+          console.log(`Manifest parity OK: ${srv.name} (${pkg.name}@${pkg.version})`);
+          JS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Validate server.json with Verified mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+          ./mcp-publisher validate
+          rm -f mcp-publisher
 
       - name: Install dependencies
         run: npm ci
@@ -72,11 +133,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Node.js 24.x with NPM Registry
+      - name: Setup Node.js 24.x
         uses: actions/setup-node@v7
         with:
           node-version: 24.x
-          registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
 
       - name: Install dependencies
@@ -91,16 +151,13 @@ jobs:
       - name: Publish to NPM (Real Run)
         if: ${{ !inputs.dry_run }}
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
           IS_PRIVATE: ${{ github.event.repository.private }}
           REF_NAME: ${{ github.ref_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::NPM_TOKEN secret is not configured in repository secrets. Cannot publish to npm registry. Please add NPM_TOKEN in repository Settings -> Secrets and variables -> Actions."
-            exit 1
-          fi
+          set -euo pipefail
 
           DIST_TAG="latest"
           if [ -n "$INPUT_TAG" ]; then
@@ -118,23 +175,38 @@ jobs:
             exit 1
           fi
 
-          # Determine whether to use cryptographic provenance attestation (--provenance)
-          # Note: npm registry requires public repository visibility for provenance attestations.
-          # If the repository is currently private, we publish without --provenance.
-          EXTRA_ARGS=""
+          EXTRA_ARGS=()
           if [ "$IS_PRIVATE" != "true" ]; then
             echo "Public repository detected: publishing with verifiable npm provenance attestation (--provenance)"
-            EXTRA_ARGS="--provenance"
+            EXTRA_ARGS+=(--provenance)
           else
             echo "Private repository detected: publishing without --provenance (npm registry requires public source repo for provenance attestations)"
           fi
 
-          npm publish $EXTRA_ARGS --access public --tag "$DIST_TAG" --ignore-scripts
+          TMP_NPMRC=""
+          cleanup() {
+            if [ -n "$TMP_NPMRC" ] && [ -f "$TMP_NPMRC" ]; then
+              rm -f "$TMP_NPMRC"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "Publishing with NPM_TOKEN secret"
+            TMP_NPMRC="$(mktemp)"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_authToken=%s\nregistry=https://registry.npmjs.org/\n' "$NPM_TOKEN" > "$TMP_NPMRC"
+            EXTRA_ARGS+=(--userconfig "$TMP_NPMRC")
+          else
+            echo "NPM_TOKEN not set: attempting tokenless npm Trusted Publishing (OIDC)"
+          fi
+
+          npm publish "${EXTRA_ARGS[@]}" --access public --tag "$DIST_TAG" --ignore-scripts
 
       - name: Dry Run Notice
         if: ${{ inputs.dry_run }}
         run: |
-          echo "Dry run enabled: Tarball generated and validated without publishing to registry."
+          echo "Dry run enabled: Tarball and server.json validated without publishing."
 
   publish-docker:
     name: Build & Push Docker Image to GHCR
@@ -186,10 +258,96 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    runs-on: ubuntu-latest
+    needs: [verify, publish-npm]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and Verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Wait for npm Package Propagation
+        timeout-minutes: 10
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { setTimeout as sleep } from 'node:timers/promises';
+
+          const { packages = [] } = JSON.parse(readFileSync('server.json', 'utf8'));
+          const npm = 'https://registry.npmjs.org';
+          for (const { registryType, identifier, version, registryBaseUrl } of packages) {
+            if (registryType !== 'npm') continue;
+            if (registryBaseUrl && registryBaseUrl !== npm) {
+              throw new Error(`Expected public npm registry, got ${registryBaseUrl}`);
+            }
+            if (!identifier || !version) {
+              throw new Error('Missing npm package identifier or version in server.json');
+            }
+            const url = `${npm}/${encodeURIComponent(identifier)}/${encodeURIComponent(version)}`;
+            console.log(`Waiting for npm propagation: ${url}`);
+            while (true) {
+              const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+              if (res.status === 404) {
+                await res.body?.cancel();
+                await sleep(15000);
+                continue;
+              }
+              if (!res.ok) {
+                throw new Error(`npm registry returned HTTP ${res.status} for ${url}`);
+              }
+              const meta = await res.json();
+              if (meta.name !== identifier || meta.version !== version) {
+                throw new Error(`Unexpected npm metadata: ${meta.name}@${meta.version}`);
+              }
+              console.log(`Confirmed on npm: ${meta.name}@${meta.version} (mcpName=${meta.mcpName})`);
+              break;
+            }
+          }
+          JS
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate
+
+      - name: Authenticate via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to Official MCP Registry
+        run: ./mcp-publisher publish
+
   github-release:
     name: Create GitHub Release & Upload Tarball
     runs-on: ubuntu-latest
-    needs: [verify, publish-npm]
+    needs: [verify, publish-npm, publish-docker, publish-mcp-registry]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
     permissions:
       contents: write
