@@ -1,10 +1,12 @@
 # olx-mcp-light
 
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![npm version](https://img.shields.io/npm/v/olx-mcp-light.svg)](https://www.npmjs.com/package/olx-mcp-light)
+[![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-io.github.Eithoo%2Folx--mcp--light-6f42c1.svg)](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/olx-mcp-light)
+[![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~53MB%20pull-blue.svg)](https://github.com/Eithoo/olx-mcp-light/pkgs/container/olx-mcp-light)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-1.23.0-purple.svg)](https://modelcontextprotocol.io/)
 [![Zero Browser](https://img.shields.io/badge/Chromium-Zero%20Overhead-success.svg)]()
-[![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~53MB%20pull-blue.svg)](Dockerfile)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
 > **Ultra-lightweight, zero-browser Model Context Protocol (MCP) server for OLX marketplaces.**  
 > Powered by multiplexed HTTP/2 TLS fingerprint impersonation (`got-scraping`) with native 9-country support, conversational OAuth 2.0 PKCE authentication, watchlist management, and direct buyer/seller chat.  
@@ -344,58 +346,22 @@ When an AI assistant executes an OLX tool, the response payload is returned into
 
 ---
 
-## 🚀 Installation & Configuration
+## 🚀 Quick Start & Installation
 
-> 🤖 **Automated Setup for AI Agents**:  
-> If you are using an AI coding assistant (Cursor, Devin, Claude Code, Antigravity, Windsurf), you can simply instruct it:  
-> **"Read https://github.com/Eithoo/olx-mcp-light/blob/main/docs/installation.md and set up `olx-mcp-light` for my machine."**  
-> [`docs/installation.md`](https://github.com/Eithoo/olx-mcp-light/blob/main/docs/installation.md) contains machine-optimized pre-flight checks, automated JSON configuration injection recipes, and stdio handshake smoke tests.
+### 🏪 Official MCP Registry / IDE Store (Recommended)
 
----
+`olx-mcp-light` is published on the **Official MCP Registry** as **`io.github.Eithoo/olx-mcp-light`** (**`OLX MCP Light`**) with verified `npm` (`olx-mcp-light`) and Docker (`ghcr.io/eithoo/olx-mcp-light`) packages.
 
-### 🌟 Method 1: NPX (Quickest & Recommended — Zero Installation)
+- In MCP Registry-backed stores (such as **VS Code / GitHub Copilot** and compatible MCP galleries), search for **`OLX MCP Light`** or **`io.github.Eithoo/olx-mcp-light`** for one-click installation over `npm` or `ghcr.io`.
+- **AI Agent automated setup:** Tell your assistant *"Read https://github.com/Eithoo/olx-mcp-light/blob/main/docs/installation.md and set up `olx-mcp-light` for my machine."*
 
-The fastest way to use `olx-mcp-light` requires **no cloning and no build steps**. It runs on-the-fly and works identically on **Windows, macOS, and Linux**.
+<details>
+<summary><strong>Install via <code>npx</code> (Antigravity, Cursor, Windsurf, VS Code, Claude Desktop, Claude Code)</strong></summary>
 
-**Prerequisite**: Ensure you have [Node.js](https://nodejs.org/) (version 24 or higher) installed (`node -v`).
+Requires **[Node.js](https://nodejs.org/) version 24 or higher** (`node -v`).
 
-#### 1. Claude Desktop Setup
-Open your Claude Desktop configuration file:
-- **Windows**: Press `Win + R`, paste `%APPDATA%\Claude\claude_desktop_config.json`, and press Enter.
-- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Linux**: `~/.config/Claude/claude_desktop_config.json`
-
-Add `olx-mcp-light` under `"mcpServers"`:
-
-```json
-{
-  "mcpServers": {
-    "olx-mcp-light": {
-      "command": "npx",
-      "args": ["-y", "olx-mcp-light"],
-      "env": {
-        "OLX_TOOL_MODE": "full",
-        "OLX_LOG_LEVEL": "info"
-      }
-    }
-  }
-}
-```
-*(Tip: Set `"OLX_TOOL_MODE": "basic"` if you only need `search_listings_basic` and `get_listing_details` with a minimal ~614-token context schema).*
-
-Restart Claude Desktop, and the OLX tools will appear immediately!
-
-#### 2. Cursor IDE Setup
-1. Open Cursor Settings (`Ctrl + ,` on Windows/Linux, `Cmd + ,` on macOS).
-2. Navigate to **Features** → **MCP Servers** → click **Add New MCP Server**.
-3. Enter:
-   - **Name**: `olx-mcp-light`
-   - **Type**: `command`
-   - **Command**: `npx -y olx-mcp-light`
-4. Click **Save**.
-
-#### 3. Antigravity / Gemini CLI Setup
-Add to your `~/.gemini/config/mcp_config.json`:
+- **Antigravity:** Open **Additional Options (`...`) → MCP Servers**, or edit `~/.gemini/config/mcp_config.json`.
+- **Cursor / Windsurf / VS Code / Claude Desktop:** Add the block below to `~/.cursor/mcp.json`, `~/.codeium/windsurf/mcp_config.json`, `.vscode/mcp.json`, or `claude_desktop_config.json` (`%APPDATA%\Claude\claude_desktop_config.json` on Windows, `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `~/.config/Claude/claude_desktop_config.json` on Linux).
 
 ```json
 {
@@ -408,75 +374,22 @@ Add to your `~/.gemini/config/mcp_config.json`:
 }
 ```
 
----
+- **Minimal 2-tool zero-auth profile (~614 tokens):** pass `"args": ["-y", "olx-mcp-light", "--tool-mode", "basic"]` (or `"env": { "OLX_TOOL_MODE": "basic" }`).
+- **Claude Code CLI:** `claude mcp add olx-mcp-light -- npx -y olx-mcp-light`
+- **Verify connectivity:** `npx -y olx-mcp-light --check-health --probe-network`
 
-### 🛠️ Method 2: Running from Local Source (For Developers)
+</details>
 
-If you cloned this repository or want to develop and run the local build:
+<details>
+<summary><strong>Pre-built Docker image (<code>ghcr.io</code>)</strong></summary>
 
-#### Step 1: Install & Build
-```bash
-# 1. Navigate to the project root
-cd olx-mcp-light
-
-# 2. Install dependencies
-npm install
-
-# 3. Build the single-file executable bundle (dist/index.js)
-npm run build
-
-# 4. (Optional) Run tests to verify
-npm test
-```
-
-*(💡 **Windows PowerShell Tip**: If PowerShell blocks script execution with `PSSecurityException`, use `npm.cmd install` and `npm.cmd run build`).*
-
-#### Step 2: Configure Your MCP Client
-Add the local build path to your client configuration:
-
-**Cross-Platform Configuration (`claude_desktop_config.json` / `mcp_config.json`):**
-
-```json
-{
-  "mcpServers": {
-    "olx-mcp-light": {
-      "command": "node",
-      "args": ["<PATH_TO_PROJECT>/dist/index.js"],
-      "env": {
-        "OLX_TOOL_MODE": "full",
-        "OLX_LOG_LEVEL": "info"
-      }
-    }
-  }
-}
-```
-
-**How to set `<PATH_TO_PROJECT>`:**
-- **Windows**: Use forward slashes `/`, for example:  
-  `"args": ["C:/Projects/olx-mcp-light/dist/index.js"]`  
-  *(Tip: in PowerShell inside the project folder, run `((Get-Item dist/index.js).FullName -replace '\\', '/')` to copy your exact path).*
-- **Linux & macOS**: Use the absolute UNIX path, for example:  
-  `"args": ["/home/username/projects/olx-mcp-light/dist/index.js"]`  
-  *(Tip: in bash/zsh inside the project folder, run `echo "$PWD/dist/index.js"`).*
-
----
-
-### 🐳 Method 3: Docker Container
-
-If you prefer full container isolation on Alpine Linux (~53 MB pull), run from your cloned repository root (clone it first via Method 2 if you have not already). Create `~/.olx` beforehand with `mkdir -p ~/.olx` so Docker does not create it as `root` on Linux. On Linux, if `id -u` is not `1000` (the container's `node` UID), pass `--user "$(id -u):$(id -g)"` so the container writes `auth.json` as your host user (do not make `~/.olx` owned by or writable for UID `1000`):
+Pull and run the pre-built multi-stage `node:24-alpine` image (~53 MB pull) directly from GitHub Container Registry. Create `~/.olx` beforehand (`mkdir -p ~/.olx`) so Docker does not create it as `root` on Linux (if `id -u` is not `1000`, pass `--user "$(id -u):$(id -g)"`):
 
 ```bash
-# Create host token directory before first run
 mkdir -p ~/.olx
-
-# Build the container
-docker build -t olx-mcp-light .
-
-# Run with persistent volume for OAuth tokens
-docker run -i --rm -v ~/.olx:/home/node/.olx olx-mcp-light
+docker run -i --rm -v ~/.olx:/home/node/.olx ghcr.io/eithoo/olx-mcp-light:latest
 ```
 
-**Docker MCP Client Config:**
 ```json
 {
   "mcpServers": {
@@ -488,14 +401,38 @@ docker run -i --rm -v ~/.olx:/home/node/.olx olx-mcp-light
         "--rm",
         "-v",
         "<USER_HOME_DIR>/.olx:/home/node/.olx",
-        "olx-mcp-light"
+        "ghcr.io/eithoo/olx-mcp-light:latest"
       ]
     }
   }
 }
 ```
 
----
+</details>
+
+<details>
+<summary><strong>Programmatic Multi-MCP Composition (<code>npm</code> library)</strong></summary>
+
+Install as an ESM library (`Node.js >=24.0.0`) to mount OLX tools alongside other marketplace MCPs (e.g. `allegro-lokalnie-mcp`) onto a single `McpServer`:
+
+```bash
+npm install olx-mcp-light
+```
+
+```ts
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { createOlxMcpServer } from 'olx-mcp-light';
+
+const server = new McpServer({ name: 'marketplace-hub', version: '1.0.0' });
+const olx = createOlxMcpServer({ server, toolPrefix: 'olx_', toolMode: 'full' });
+
+// Clean up keep-alive timers and HTTP sockets on shutdown:
+// olx.destroy();
+```
+
+*(For cloning and building from source, see [docs/installation.md](docs/installation.md).)*
+
+</details>
 
 ### 🎯 Test Your Setup!
 
@@ -516,7 +453,7 @@ Once connected, verify your setup by asking your AI assistant:
 # Display help synopsis and available options
 npx -y olx-mcp-light --help
 
-# Display server version (1.0.0)
+# Display server version
 npx -y olx-mcp-light --version
 
 # Run system health diagnostics (process memory, uptime, proxy, auth status)
@@ -536,7 +473,7 @@ npx -y olx-mcp-light --debug
 | Flag | Short | Description |
 | :--- | :---: | :--- |
 | `--help` | `-h` | Display usage synopsis, available options, environment variables, and tool catalogs. |
-| `--version` | `-v` | Display server version (`1.0.0`) and exit. |
+| `--version` | `-v` | Display server version and exit. |
 | `--check-health` | | Run operational health check, print formatted `camelCase` JSON to `stdout`, and exit `0` (or `1` if degraded). |
 | `--tool-mode <basic\|full>` | | Configure tool registration profile (`basic` exposes 2 tools; `full` exposes all 15 tools). |
 | `--debug` | | Enable verbose debug logging written strictly to `stderr`. |
