@@ -12,6 +12,7 @@ import {
   createOlxMcpServer,
   type OlxMcpServerContext,
 } from '../../src/server.js';
+import { SERVER_VERSION } from '../../src/version.js';
 import type {
   BasicSearchResult,
   NormalizedListingDetails,
@@ -436,7 +437,7 @@ describe('MCP Server Integration Tests', () => {
       };
 
       expect(data.status).toBe('ok');
-      expect(data.version).toBe('1.0.0');
+      expect(data.version).toBe(SERVER_VERSION);
       expect(typeof data.uptime).toBe('number');
       expect(data.nodeVersion).toBe(process.version);
       expect(data.memory.heapUsed).toBeGreaterThan(0);

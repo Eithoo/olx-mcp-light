@@ -65,6 +65,14 @@ jobs:
             throw new Error(`server.json npm package entry must match ${pkg.name}@${pkg.version}`);
           }
 
+          for (const ociPkg of (srv.packages ?? []).filter((p) => p.registryType === 'oci')) {
+            if (!ociPkg.identifier || !ociPkg.identifier.endsWith(`:${pkg.version}`)) {
+              throw new Error(
+                `server.json oci package entry "${ociPkg.identifier}" must end with ":${pkg.version}"`
+              );
+            }
+          }
+
           const refFull = process.env.GITHUB_REF_FULL ?? '';
           const refName = process.env.REF_NAME ?? '';
           if (refFull.startsWith('refs/tags/v')) {
@@ -264,7 +272,7 @@ jobs:
   publish-mcp-registry:
     name: Publish to Official MCP Registry
     runs-on: ubuntu-latest
-    needs: [verify, publish-npm]
+    needs: [verify, publish-npm, publish-docker]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
     permissions:
       contents: read
