@@ -14,7 +14,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "olx-mcp-light": "./dist/index.js"
+    "olx-mcp-light": "dist/index.js"
   },
   "files": [
     "dist",
