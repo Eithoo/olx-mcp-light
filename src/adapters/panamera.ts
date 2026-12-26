@@ -13,7 +13,7 @@
 
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import type { OlxHttpClient } from '../http/client.js';
-import { OlxApiError } from '../http/errors.js';
+import { OlxApiError, OlxAuthError, OlxGeoBlockError, OlxWafError } from '../http/errors.js';
 import type { PanameraItem, PanameraSearchResponse } from '../types/api.js';
 import type {
   NormalizedListingDetails,
@@ -23,6 +23,7 @@ import type {
   NormalizedSearchResult,
   SearchListingsParams,
   SortOption,
+  TotalCountScope,
 } from '../types/domain.js';
 import {
   convertPriceFilter,
@@ -36,6 +37,7 @@ import {
   parseListingIdOrUrl,
   stripHtml,
 } from '../utils/formatters.js';
+import { logger } from '../utils/logger.js';
 import {
   normalizeSellerUserId,
   type OlxAdapter,
@@ -163,37 +165,93 @@ export class PanameraAdapter implements OlxAdapter {
       pairedEntries = pairedEntries.filter(({ summary }) => allowedSummaries.has(summary));
     }
 
+    const matchedAfterFilterCount = pairedEntries.length;
+
     if (needsClientFiltering && pairedEntries.length > limit) {
       pairedEntries = pairedEntries.slice(0, limit);
     }
+    const slicedCount = pairedEntries.length;
 
+    let partial = false;
+    let wafError: Record<string, unknown> | undefined = undefined;
     let listings: Array<NormalizedListingSummary | NormalizedListingDetails>;
+
     if (params.includeDetails) {
-      const detailedResults: NormalizedListingDetails[] = [];
+      const resolvedByIndex: Array<NormalizedListingDetails | undefined> = new Array(
+        pairedEntries.length
+      );
+
+      const resolveEntry = async (
+        entry: (typeof pairedEntries)[number]
+      ): Promise<
+        | { status: 'ok'; details: NormalizedListingDetails }
+        | { status: 'waf'; error: OlxWafError }
+      > => {
+        const { item } = entry;
+        if (item.description !== undefined) {
+          return {
+            status: 'ok',
+            details: this.normalizeItemDetails(item, domain),
+          };
+        }
+        try {
+          const detailed = await this.getListingDetails(String(item.id), domain);
+          return { status: 'ok', details: detailed };
+        } catch (error) {
+          if (error instanceof OlxAuthError || error instanceof OlxGeoBlockError) {
+            throw error;
+          }
+          if (error instanceof OlxWafError) {
+            return { status: 'waf', error };
+          }
+          logger.warn(
+            `Failed to enrich Panamera item ${item.id} on ${domain}: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
+          return {
+            status: 'ok',
+            details: this.normalizeItemDetails(item, domain),
+          };
+        }
+      };
+
       const batchSize = 5;
       for (let i = 0; i < pairedEntries.length; i += batchSize) {
         const batch = pairedEntries.slice(i, i + batchSize);
-        const resolvedBatch = await Promise.all(
-          batch.map(async ({ item }) => {
-            if (item.description !== undefined) {
-              return this.normalizeItemDetails(item, domain);
-            }
-            try {
-              return await this.getListingDetails(String(item.id), domain);
-            } catch {
-              return this.normalizeItemDetails(item, domain);
-            }
-          })
+        const batchOutcomes = await Promise.all(
+          batch.map(async (entry, offsetInBatch) => ({
+            entryIdx: i + offsetInBatch,
+            outcome: await resolveEntry(entry),
+          }))
         );
-        detailedResults.push(...resolvedBatch);
+
+        for (const { entryIdx, outcome } of batchOutcomes) {
+          if (outcome.status === 'ok') {
+            resolvedByIndex[entryIdx] = outcome.details;
+          } else if (!wafError) {
+            partial = true;
+            wafError = outcome.error.toJSON();
+          }
+        }
+
+        if (partial) {
+          break;
+        }
       }
-      listings = detailedResults;
+
+      listings = pairedEntries.map(
+        ({ item }, idx) => resolvedByIndex[idx] ?? this.normalizeItemDetails(item, domain)
+      );
     } else {
       listings = pairedEntries.map(({ summary }) => summary);
     }
 
+    let postEnrichmentDropped = 0;
     if (needsPricePostFilter) {
+      const prePostEnrichmentCount = listings.length;
       listings = filterListingsByConvertedPrice(listings, priceFilter);
+      postEnrichmentDropped = prePostEnrichmentCount - listings.length;
     }
 
     if (priceFilter) {
@@ -213,17 +271,44 @@ export class PanameraAdapter implements OlxAdapter {
       }));
     }
 
-    const totalCount = response.metadata?.total_ads ?? listings.length;
+    const clientSideFiltered = Boolean(
+      params.excludePromoted ||
+        (params.titleOnly && params.query?.trim()) ||
+        needsPricePostFilter
+    );
+    const rawUpstreamTotalCount = response.metadata?.total_ads ?? items.length;
+    const hasMoreUpstream =
+      rawUpstreamTotalCount > offset + windowItems.length && windowItems.length > 0;
+    const upstreamTotalCount = Math.max(rawUpstreamTotalCount, windowItems.length);
+    const totalCount = clientSideFiltered
+      ? Math.max(listings.length, matchedAfterFilterCount - postEnrichmentDropped)
+      : response.metadata?.total_ads ?? listings.length;
+    const totalCountScope: TotalCountScope | undefined = clientSideFiltered
+      ? !partial &&
+        offset === 0 &&
+        !hasMoreUpstream &&
+        !(postEnrichmentDropped > 0 && matchedAfterFilterCount > slicedCount)
+        ? 'filtered_exact'
+        : 'filtered_window'
+      : undefined;
 
     return {
       platform: 'olx',
       domain,
       query: params.query,
       totalCount,
+      ...(clientSideFiltered
+        ? {
+            upstreamTotalCount,
+            totalCountScope,
+          }
+        : {}),
       returnedCount: listings.length,
       offset,
       limit,
       ...(priceFilter ? { priceFilter } : {}),
+      ...(partial ? { partial: true } : {}),
+      ...(wafError ? { wafError } : {}),
       listings,
     };
   }

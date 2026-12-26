@@ -17,16 +17,24 @@ import {
   isMultiDomainSelector,
   type OlxDomain,
   resolveSingleDomain,
+  resolveTargetDomains,
 } from '../config/domains.js';
+import { OlxWafError } from '../http/errors.js';
 import {
   type BasicSearchResult,
+  type BatchQueryBreakdown,
+  type DomainSearchError,
   type DomainSearchSummary,
   ITEM_CONDITIONS,
+  type NormalizedListingDetails,
+  type NormalizedListingSummary,
   type NormalizedMultiSearchResult,
   type NormalizedPrice,
   type NormalizedSearchResult,
+  type SearchListingsParams,
   SELLER_TYPES,
   SORT_OPTIONS,
+  type TotalCountScope,
 } from '../types/domain.js';
 import { safeConvertPrice } from '../utils/currency.js';
 import {
@@ -142,7 +150,17 @@ export function toBasicSearchResult<TDomain extends string = OlxDomain>(
     domain: result.domain,
     ...(result.query !== undefined ? { query: result.query } : {}),
     totalCount: result.totalCount,
+    ...(result.upstreamTotalCount !== undefined
+      ? { upstreamTotalCount: result.upstreamTotalCount }
+      : {}),
+    ...(result.totalCountScope !== undefined ? { totalCountScope: result.totalCountScope } : {}),
     returnedCount: result.returnedCount,
+    ...(result.partial !== undefined ? { partial: result.partial } : {}),
+    ...(result.completedQueries !== undefined ? { completedQueries: result.completedQueries } : {}),
+    ...(result.failedQuery !== undefined ? { failedQuery: result.failedQuery } : {}),
+    ...(result.skippedQueries !== undefined ? { skippedQueries: result.skippedQueries } : {}),
+    ...(result.wafError !== undefined ? { wafError: result.wafError } : {}),
+    ...(result.queryBreakdown !== undefined ? { queryBreakdown: result.queryBreakdown } : {}),
     listings: result.listings.map((item) => ({
       platform: 'olx',
       domain: item.domain ?? result.domain,
@@ -212,6 +230,919 @@ export function applyCurrencyNormalizationToListings<T extends { price: Normaliz
   });
 }
 
+type SearchListingEntry =
+  | NormalizedListingSummary<OlxDomain>
+  | NormalizedListingDetails<OlxDomain>;
+
+interface BucketMergeEntry {
+  queryIndex: number;
+  cappedItems: SearchListingEntry[];
+}
+
+function mergeAndDeduplicateQueryBuckets(
+  entries: ReadonlyArray<BucketMergeEntry>,
+  sortBy: SearchListingsParams['sortBy'],
+  fallbackDomain: OlxDomain
+): {
+  deduplicated: SearchListingEntry[];
+  listingOriginQueryIndex: Map<string, number>;
+} {
+  const candidates: Array<{ queryIndex: number; listing: SearchListingEntry }> = [];
+
+  if (sortBy === 'relevance') {
+    let maxBucketLen = 0;
+    for (const entry of entries) {
+      if (entry.cappedItems.length > maxBucketLen) {
+        maxBucketLen = entry.cappedItems.length;
+      }
+    }
+    for (let rank = 0; rank < maxBucketLen; rank++) {
+      for (const entry of entries) {
+        const listing = entry.cappedItems[rank];
+        if (listing !== undefined) {
+          candidates.push({ queryIndex: entry.queryIndex, listing });
+        }
+      }
+    }
+  } else {
+    for (const entry of entries) {
+      for (const listing of entry.cappedItems) {
+        candidates.push({ queryIndex: entry.queryIndex, listing });
+      }
+    }
+  }
+
+  const seenKeys = new Set<string>();
+  const listingOriginQueryIndex = new Map<string, number>();
+  const deduplicated: SearchListingEntry[] = [];
+
+  for (const candidate of candidates) {
+    const key = getListingCompositeKey(candidate.listing, fallbackDomain);
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      listingOriginQueryIndex.set(key, candidate.queryIndex);
+      deduplicated.push(candidate.listing);
+    }
+  }
+
+  return { deduplicated, listingOriginQueryIndex };
+}
+
+function isSubQueryResultExact(
+  sub: {
+    partial?: boolean;
+    totalCount: number;
+    totalCountScope?: TotalCountScope;
+    listings: ReadonlyArray<unknown>;
+    limit?: number;
+  },
+  offset: number,
+  effectiveLimitFallback: number
+): boolean {
+  if (sub.partial) {
+    return false;
+  }
+  const effectiveSubLimit = Math.min(
+    effectiveLimitFallback,
+    sub.limit && sub.limit > 0 ? sub.limit : effectiveLimitFallback
+  );
+  if (sub.totalCountScope === 'filtered_exact') {
+    return sub.listings.length >= sub.totalCount;
+  }
+  if (sub.totalCountScope === 'filtered_window') {
+    return false;
+  }
+  return (
+    offset === 0 &&
+    sub.totalCount <= effectiveSubLimit &&
+    sub.listings.length < effectiveSubLimit
+  );
+}
+
+interface SingleDomainPipelineOptions {
+  resolvedDomain: OlxDomain;
+  rawQuery?: string;
+  searchQueries: string[];
+  baseParams: Omit<SearchListingsParams<OlxDomain>, 'domain' | 'query' | 'limit' | 'offset' | 'sortBy'>;
+  limit: number;
+  perQueryLimit?: number;
+  offset: number;
+  sortBy: SearchListingsParams['sortBy'];
+  currency?: string;
+  excludeTerms?: string[];
+  requireAllTerms?: string[];
+}
+
+async function executeSingleDomainSearchPipeline(
+  adapterRegistry: AdapterRegistry,
+  options: SingleDomainPipelineOptions
+): Promise<NormalizedSearchResult<OlxDomain>> {
+  const {
+    resolvedDomain,
+    rawQuery,
+    searchQueries,
+    baseParams,
+    limit,
+    perQueryLimit,
+    offset,
+    sortBy,
+    currency,
+    excludeTerms,
+    requireAllTerms,
+  } = options;
+
+  const adapter = adapterRegistry.getAdapter(resolvedDomain);
+  const hasKeywordFilters = Boolean(
+    excludeTerms?.some((t) => t.trim().length > 0) ||
+      requireAllTerms?.some((t) => t.trim().length > 0)
+  );
+  const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
+
+  if (searchQueries.length <= 1) {
+    const single = await adapter.searchListings({
+      ...baseParams,
+      query: searchQueries[0] ?? rawQuery,
+      domain: resolvedDomain,
+      offset,
+      sortBy,
+      limit: fetchLimit,
+    });
+
+    let filtered = filterListingKeywords(single.listings, {
+      excludeTerms,
+      requireAllTerms,
+    });
+    filtered = applyCurrencyNormalizationToListings(filtered, currency);
+    const sliced = filtered.slice(0, limit);
+
+    if (!hasKeywordFilters) {
+      return {
+        ...single,
+        listings: sliced,
+        returnedCount: sliced.length,
+        limit,
+      };
+    }
+
+    const totalCountScope: TotalCountScope = isSubQueryResultExact(single, offset, fetchLimit)
+      ? 'filtered_exact'
+      : 'filtered_window';
+
+    return {
+      ...single,
+      upstreamTotalCount: single.upstreamTotalCount ?? single.totalCount,
+      totalCount: filtered.length,
+      totalCountScope,
+      listings: sliced,
+      returnedCount: sliced.length,
+      limit,
+    };
+  }
+
+  const subQueryFetchLimit =
+    baseParams.includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
+      ? Math.min(fetchLimit, perQueryLimit)
+      : fetchLimit;
+
+  interface CompletedSingleSubQuery extends BucketMergeEntry {
+    query: string;
+    result: NormalizedSearchResult<OlxDomain>;
+    matchedItems: SearchListingEntry[];
+  }
+
+  const completedEntries: CompletedSingleSubQuery[] = [];
+  const breakdownByIndex = new Map<number, BatchQueryBreakdown>();
+  let partial = false;
+  let failedQuery: string | undefined;
+  let skippedQueries: string[] | undefined;
+  let wafError: Record<string, unknown> | undefined;
+  let anyTruncatedByPerQueryLimit = false;
+
+  for (let i = 0; i < searchQueries.length; i++) {
+    const currentQuery = searchQueries[i]!;
+    if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
+      await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
+    }
+
+    try {
+      const subResult = await adapter.searchListings({
+        ...baseParams,
+        query: currentQuery,
+        domain: resolvedDomain,
+        offset,
+        sortBy,
+        limit: subQueryFetchLimit,
+      });
+
+      const keywordFiltered = filterListingKeywords(subResult.listings, {
+        excludeTerms,
+        requireAllTerms,
+      });
+      const normalized = applyCurrencyNormalizationToListings(keywordFiltered, currency);
+      const bucketSorted =
+        perQueryLimit !== undefined
+          ? sortListingItems(normalized, sortBy, currency)
+          : normalized;
+      const cappedItems =
+        perQueryLimit !== undefined ? bucketSorted.slice(0, perQueryLimit) : bucketSorted;
+
+      if (perQueryLimit !== undefined && normalized.length > cappedItems.length) {
+        anyTruncatedByPerQueryLimit = true;
+      }
+
+      completedEntries.push({
+        queryIndex: i,
+        query: currentQuery,
+        result: subResult,
+        matchedItems: normalized,
+        cappedItems,
+      });
+
+      breakdownByIndex.set(i, {
+        query: currentQuery,
+        status: 'ok',
+        upstreamTotalCount: subResult.upstreamTotalCount ?? subResult.totalCount,
+        matchedCount:
+          !hasKeywordFilters && subResult.totalCountScope !== undefined
+            ? subResult.totalCount
+            : normalized.length,
+        returnedCount: 0,
+      });
+
+      if (subResult.partial) {
+        partial = true;
+        if (subResult.wafError) {
+          wafError = subResult.wafError;
+        }
+        skippedQueries = searchQueries.slice(i + 1);
+        for (let j = i + 1; j < searchQueries.length; j++) {
+          breakdownByIndex.set(j, {
+            query: searchQueries[j]!,
+            status: 'skipped',
+            matchedCount: 0,
+            returnedCount: 0,
+          });
+        }
+        break;
+      }
+    } catch (error) {
+      if (error instanceof OlxWafError) {
+        if (completedEntries.length === 0) {
+          throw error;
+        }
+        partial = true;
+        failedQuery = currentQuery;
+        skippedQueries = searchQueries.slice(i + 1);
+        wafError = error.toJSON();
+        breakdownByIndex.set(i, {
+          query: currentQuery,
+          status: 'waf_blocked',
+          matchedCount: 0,
+          returnedCount: 0,
+        });
+        for (let j = i + 1; j < searchQueries.length; j++) {
+          breakdownByIndex.set(j, {
+            query: searchQueries[j]!,
+            status: 'skipped',
+            matchedCount: 0,
+            returnedCount: 0,
+          });
+        }
+        break;
+      }
+      throw error;
+    }
+  }
+
+  const { deduplicated, listingOriginQueryIndex } = mergeAndDeduplicateQueryBuckets(
+    completedEntries,
+    sortBy,
+    resolvedDomain
+  );
+  const sorted = sortListingItems(deduplicated, sortBy, currency);
+  const sliced = sorted.slice(0, limit);
+
+  for (const item of sliced) {
+    const key = getListingCompositeKey(item, resolvedDomain);
+    const originIdx = listingOriginQueryIndex.get(key);
+    if (originIdx !== undefined) {
+      const entry = breakdownByIndex.get(originIdx);
+      if (entry) {
+        entry.returnedCount += 1;
+      }
+    }
+  }
+
+  const queryBreakdown: BatchQueryBreakdown[] = searchQueries.map(
+    (q, idx) =>
+      breakdownByIndex.get(idx) ?? {
+        query: q,
+        status: 'skipped',
+        matchedCount: 0,
+        returnedCount: 0,
+      }
+  );
+
+  const anyClientSideFiltered =
+    hasKeywordFilters || completedEntries.some((e) => e.result.totalCountScope !== undefined);
+
+  const allMatchedDeduplicatedCount =
+    perQueryLimit !== undefined
+      ? deduplicateListings(
+          completedEntries.flatMap((e) => e.matchedItems),
+          resolvedDomain
+        ).length
+      : deduplicated.length;
+
+  const maxSubMatchedCount = completedEntries.reduce((max, entry) => {
+    const breakdown = breakdownByIndex.get(entry.queryIndex);
+    return Math.max(max, breakdown?.matchedCount ?? entry.matchedItems.length);
+  }, 0);
+
+  const resolvedTotalCount = anyClientSideFiltered
+    ? Math.max(allMatchedDeduplicatedCount, maxSubMatchedCount)
+    : Math.max(
+        completedEntries.reduce((acc, e) => acc + (e.result.totalCount ?? 0), 0),
+        deduplicated.length
+      );
+
+  const sumUpstreamTotalCount = completedEntries.reduce(
+    (sum, e) => sum + (e.result.upstreamTotalCount ?? e.result.totalCount),
+    0
+  );
+
+  const allSubQueriesExact =
+    !partial &&
+    !anyTruncatedByPerQueryLimit &&
+    completedEntries.every((entry) => isSubQueryResultExact(entry.result, offset, subQueryFetchLimit));
+
+  const resolvedCategoryId = completedEntries.find(
+    (e) => e.result.resolvedCategoryId !== undefined
+  )?.result.resolvedCategoryId;
+  const resolvedCityId = completedEntries.find(
+    (e) => e.result.resolvedCityId !== undefined
+  )?.result.resolvedCityId;
+  const resolvedRegionId = completedEntries.find(
+    (e) => e.result.resolvedRegionId !== undefined
+  )?.result.resolvedRegionId;
+  const priceFilter = completedEntries.find(
+    (e) => e.result.priceFilter !== undefined
+  )?.result.priceFilter;
+
+  return {
+    platform: 'olx',
+    domain: resolvedDomain,
+    query: searchQueries.join(', '),
+    totalCount: resolvedTotalCount,
+    ...(anyClientSideFiltered
+      ? {
+          upstreamTotalCount: Math.max(sumUpstreamTotalCount, resolvedTotalCount),
+          totalCountScope: allSubQueriesExact ? 'filtered_exact' : 'filtered_window',
+        }
+      : {}),
+    returnedCount: sliced.length,
+    offset,
+    limit,
+    ...(resolvedCategoryId !== undefined ? { resolvedCategoryId } : {}),
+    ...(resolvedCityId !== undefined ? { resolvedCityId } : {}),
+    ...(resolvedRegionId !== undefined ? { resolvedRegionId } : {}),
+    ...(priceFilter !== undefined ? { priceFilter } : {}),
+    ...(partial
+      ? {
+          partial: true,
+          completedQueries: completedEntries.map((e) => e.query),
+          ...(failedQuery !== undefined ? { failedQuery } : {}),
+          skippedQueries: skippedQueries ?? [],
+          ...(wafError !== undefined ? { wafError } : {}),
+        }
+      : {}),
+    queryBreakdown,
+    listings: sliced,
+  };
+}
+
+interface MultiDomainPipelineOptions {
+  domainInput: string;
+  domainsInput?: string | string[];
+  rawQuery?: string;
+  searchQueries: string[];
+  baseParams: Omit<SearchListingsParams<OlxDomain>, 'domain' | 'query' | 'limit' | 'offset' | 'sortBy'>;
+  limit: number;
+  perQueryLimit?: number;
+  offset: number;
+  sortBy: SearchListingsParams['sortBy'];
+  currency?: string;
+  minPrice?: number;
+  maxPrice?: number;
+  excludeTerms?: string[];
+  requireAllTerms?: string[];
+}
+
+async function executeMultiDomainSearchPipeline(
+  adapterRegistry: AdapterRegistry,
+  options: MultiDomainPipelineOptions
+): Promise<NormalizedMultiSearchResult<OlxDomain>> {
+  const {
+    domainInput,
+    domainsInput,
+    rawQuery,
+    searchQueries,
+    baseParams,
+    limit,
+    perQueryLimit,
+    offset,
+    sortBy,
+    currency,
+    minPrice,
+    maxPrice,
+    excludeTerms,
+    requireAllTerms,
+  } = options;
+
+  const fallbackDomain =
+    !isMultiDomainSelector(domainInput, undefined) && domainInput
+      ? resolveSingleDomain(domainInput)
+      : DEFAULT_DOMAIN;
+
+  const hasKeywordFilters = Boolean(
+    excludeTerms?.some((t) => t.trim().length > 0) ||
+      requireAllTerms?.some((t) => t.trim().length > 0)
+  );
+  const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
+
+  if (searchQueries.length <= 1) {
+    const multiResult = await adapterRegistry.searchMultiRegion({
+      ...baseParams,
+      domains: domainsInput ?? domainInput,
+      defaultDomain: fallbackDomain,
+      query: searchQueries[0] ?? rawQuery,
+      limit: fetchLimit,
+      offset,
+      sortBy,
+      currency,
+    });
+
+    let filteredListings = filterListingKeywords(multiResult.listings, {
+      excludeTerms,
+      requireAllTerms,
+    });
+    filteredListings = applyCurrencyNormalizationToListings(filteredListings, currency);
+    const finalMultiListings = filteredListings.slice(0, limit);
+
+    multiResult.listings = finalMultiListings;
+    multiResult.returnedCount = finalMultiListings.length;
+
+    if (multiResult.resultsByDomain) {
+      for (const d of Object.keys(multiResult.resultsByDomain)) {
+        const domSummary = multiResult.resultsByDomain[d as OlxDomain];
+        if (!domSummary) {
+          continue;
+        }
+        const rawDomainCount = domSummary.listings.length;
+        const origTotalCount = domSummary.totalCount;
+        const origUpstreamTotalCount = domSummary.upstreamTotalCount ?? origTotalCount;
+        const origScope = domSummary.totalCountScope;
+
+        let dListings = filterListingKeywords(domSummary.listings, {
+          excludeTerms,
+          requireAllTerms,
+        });
+        dListings = applyCurrencyNormalizationToListings(dListings, currency);
+        domSummary.listings = dListings.slice(0, limit);
+        domSummary.returnedCount = domSummary.listings.length;
+
+        if (hasKeywordFilters) {
+          domSummary.upstreamTotalCount = origUpstreamTotalCount;
+          domSummary.totalCount = dListings.length;
+          domSummary.totalCountScope =
+            !domSummary.partial &&
+            ((origScope === 'filtered_exact' && rawDomainCount >= origTotalCount) ||
+              (origScope === undefined &&
+                offset === 0 &&
+                origTotalCount <= fetchLimit &&
+                rawDomainCount < fetchLimit))
+              ? 'filtered_exact'
+              : 'filtered_window';
+        }
+      }
+    }
+
+    if (hasKeywordFilters) {
+      const domainSummaries = multiResult.succeededDomains
+        .map((d) => multiResult.resultsByDomain[d])
+        .filter((s): s is DomainSearchSummary<OlxDomain> => s !== undefined);
+      const sumUpstream = domainSummaries.reduce(
+        (acc, s) => acc + (s.upstreamTotalCount ?? s.totalCount),
+        0
+      );
+      const allDomainsExact =
+        !multiResult.partial &&
+        domainSummaries.length > 0 &&
+        domainSummaries.every((s) => s.totalCountScope === 'filtered_exact');
+
+      multiResult.totalCount = filteredListings.length;
+      multiResult.upstreamTotalCount = Math.max(
+        multiResult.upstreamTotalCount ?? sumUpstream,
+        filteredListings.length
+      );
+      multiResult.totalCountScope = allDomainsExact ? 'filtered_exact' : 'filtered_window';
+    }
+
+    return multiResult;
+  }
+
+  // Multi-domain multi-query batch execution
+  const targetDomains = resolveTargetDomains(domainsInput ?? domainInput);
+  const subQueryFetchLimit =
+    baseParams.includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
+      ? Math.min(fetchLimit, perQueryLimit)
+      : fetchLimit;
+
+  interface CompletedMergedSubQuery extends BucketMergeEntry {
+    query: string;
+    subResult: NormalizedMultiSearchResult<OlxDomain>;
+    matchedItems: SearchListingEntry[];
+  }
+
+  interface CompletedDomainSubQuery extends BucketMergeEntry {
+    subSummary: DomainSearchSummary<OlxDomain>;
+    matchedItems: SearchListingEntry[];
+    truncatedByPerQueryLimit: boolean;
+  }
+
+  let activeDomains: OlxDomain[] = [...targetDomains];
+  const persistentErrorsByDomain: Partial<Record<OlxDomain, DomainSearchError<OlxDomain>>> = {};
+  const domainSubEntries = new Map<OlxDomain, CompletedDomainSubQuery[]>();
+  const domainHitWaf = new Set<OlxDomain>();
+  const domainWafErrorObj = new Map<OlxDomain, Record<string, unknown>>();
+  const succeededDomainSet = new Set<OlxDomain>();
+
+  const completedMergedEntries: CompletedMergedSubQuery[] = [];
+  const breakdownByIndex = new Map<number, BatchQueryBreakdown>();
+
+  let anyDomainHitWaf = false;
+  let partial = false;
+  let failedQuery: string | undefined;
+  let skippedQueries: string[] | undefined;
+  let topWafError: Record<string, unknown> | undefined;
+  let anyMergedTruncatedByPerQueryLimit = false;
+  let requestedCurrency: string | undefined = currency?.trim()
+    ? currency.trim().toUpperCase()
+    : undefined;
+
+  for (let i = 0; i < searchQueries.length; i++) {
+    if (activeDomains.length === 0) {
+      break;
+    }
+
+    const currentQuery = searchQueries[i]!;
+    if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
+      await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
+    }
+
+    const subResult = await adapterRegistry.searchMultiRegion({
+      ...baseParams,
+      domains: activeDomains,
+      defaultDomain: fallbackDomain,
+      query: currentQuery,
+      limit: subQueryFetchLimit,
+      offset,
+      sortBy,
+      currency,
+    });
+
+    if (!requestedCurrency && subResult.requestedCurrency) {
+      requestedCurrency = subResult.requestedCurrency;
+    }
+    if (subResult.partial && subResult.wafError && !topWafError) {
+      topWafError = subResult.wafError;
+    }
+
+    let queryHadWaf = false;
+    const nextActiveDomains: OlxDomain[] = [];
+
+    for (const d of activeDomains) {
+      const err = subResult.errorsByDomain[d];
+      const domSummary = subResult.resultsByDomain[d];
+
+      if (err) {
+        const prevErr = persistentErrorsByDomain[d];
+        if (!prevErr || (prevErr.code !== 'OLX_WAF_BLOCKED' && err.code === 'OLX_WAF_BLOCKED')) {
+          persistentErrorsByDomain[d] = err;
+        }
+        if (err.code === 'OLX_WAF_BLOCKED') {
+          queryHadWaf = true;
+          domainHitWaf.add(d);
+          if (subResult.wafError && !domainWafErrorObj.has(d)) {
+            domainWafErrorObj.set(d, subResult.wafError);
+          }
+          continue;
+        }
+        nextActiveDomains.push(d);
+        continue;
+      }
+
+      if (domSummary?.partial) {
+        queryHadWaf = true;
+        domainHitWaf.add(d);
+        if (domSummary.wafError && !domainWafErrorObj.has(d)) {
+          domainWafErrorObj.set(d, domSummary.wafError);
+        }
+        continue;
+      }
+
+      nextActiveDomains.push(d);
+    }
+
+    if (queryHadWaf) {
+      anyDomainHitWaf = true;
+    }
+    activeDomains = nextActiveDomains;
+
+    for (const d of subResult.succeededDomains) {
+      succeededDomainSet.add(d);
+      const domSummary = subResult.resultsByDomain[d];
+      if (!domSummary) {
+        continue;
+      }
+      const dFiltered = filterListingKeywords(domSummary.listings, {
+        excludeTerms,
+        requireAllTerms,
+      });
+      const dNormalized = applyCurrencyNormalizationToListings(dFiltered, currency);
+      const dBucketSorted =
+        perQueryLimit !== undefined
+          ? sortListingItems(dNormalized, sortBy, currency)
+          : dNormalized;
+      const dCapped =
+        perQueryLimit !== undefined ? dBucketSorted.slice(0, perQueryLimit) : dBucketSorted;
+      const dTruncated = perQueryLimit !== undefined && dNormalized.length > dCapped.length;
+
+      const list = domainSubEntries.get(d) ?? [];
+      list.push({
+        queryIndex: i,
+        subSummary: domSummary,
+        matchedItems: dNormalized,
+        cappedItems: dCapped,
+        truncatedByPerQueryLimit: dTruncated,
+      });
+      domainSubEntries.set(d, list);
+    }
+
+    const subFiltered = filterListingKeywords(subResult.listings, {
+      excludeTerms,
+      requireAllTerms,
+    });
+    const subNormalized = applyCurrencyNormalizationToListings(subFiltered, currency);
+    const subBucketSorted =
+      perQueryLimit !== undefined
+        ? sortListingItems(subNormalized, sortBy, currency)
+        : subNormalized;
+    const subCapped =
+      perQueryLimit !== undefined ? subBucketSorted.slice(0, perQueryLimit) : subBucketSorted;
+
+    if (perQueryLimit !== undefined && subNormalized.length > subCapped.length) {
+      anyMergedTruncatedByPerQueryLimit = true;
+    }
+
+    if (subResult.succeededDomains.length > 0 || !queryHadWaf) {
+      completedMergedEntries.push({
+        queryIndex: i,
+        query: currentQuery,
+        subResult,
+        matchedItems: subNormalized,
+        cappedItems: subCapped,
+      });
+      breakdownByIndex.set(i, {
+        query: currentQuery,
+        status: 'ok',
+        upstreamTotalCount: subResult.upstreamTotalCount ?? subResult.totalCount,
+        matchedCount:
+          !hasKeywordFilters && subResult.totalCountScope !== undefined
+            ? subResult.totalCount
+            : subNormalized.length,
+        returnedCount: 0,
+      });
+    } else {
+      breakdownByIndex.set(i, {
+        query: currentQuery,
+        status: 'waf_blocked',
+        matchedCount: 0,
+        returnedCount: 0,
+      });
+    }
+
+    if (activeDomains.length === 0 && anyDomainHitWaf) {
+      partial = true;
+      if (subResult.succeededDomains.length === 0) {
+        failedQuery = currentQuery;
+      }
+      skippedQueries = searchQueries.slice(i + 1);
+      for (let j = i + 1; j < searchQueries.length; j++) {
+        breakdownByIndex.set(j, {
+          query: searchQueries[j]!,
+          status: 'skipped',
+          matchedCount: 0,
+          returnedCount: 0,
+        });
+      }
+      break;
+    }
+  }
+
+  if (anyDomainHitWaf) {
+    partial = true;
+  }
+
+  const { deduplicated, listingOriginQueryIndex } = mergeAndDeduplicateQueryBuckets(
+    completedMergedEntries,
+    sortBy,
+    fallbackDomain
+  );
+  const sortedListings = sortListingItems(deduplicated, sortBy, currency);
+  const consolidatedListings = sortedListings.slice(0, limit);
+
+  for (const item of consolidatedListings) {
+    const key = getListingCompositeKey(item, fallbackDomain);
+    const originIdx = listingOriginQueryIndex.get(key);
+    if (originIdx !== undefined) {
+      const entry = breakdownByIndex.get(originIdx);
+      if (entry) {
+        entry.returnedCount += 1;
+      }
+    }
+  }
+
+  const queryBreakdown: BatchQueryBreakdown[] = searchQueries.map(
+    (q, idx) =>
+      breakdownByIndex.get(idx) ?? {
+        query: q,
+        status: 'skipped',
+        matchedCount: 0,
+        returnedCount: 0,
+      }
+  );
+
+  const allSucceededDomains = targetDomains.filter((d) => succeededDomainSet.has(d));
+  const resultsByDomain: Partial<Record<OlxDomain, DomainSearchSummary<OlxDomain>>> = {};
+
+  for (const d of allSucceededDomains) {
+    const config = getDomainConfig(d);
+    const entries = domainSubEntries.get(d) ?? [];
+    const { deduplicated: domDedup } = mergeAndDeduplicateQueryBuckets(entries, sortBy, d);
+    const domSorted = sortListingItems(domDedup, sortBy, currency);
+    const domFinalListings = domSorted.slice(0, limit);
+
+    const domClientFiltered =
+      hasKeywordFilters || entries.some((e) => e.subSummary.totalCountScope !== undefined);
+    const domTruncatedByPerQuery = entries.some((e) => e.truncatedByPerQueryLimit);
+    const domIsPartial = domainHitWaf.has(d) || entries.some((e) => Boolean(e.subSummary.partial));
+    const domWafErr =
+      entries.find((e) => e.subSummary.wafError)?.subSummary.wafError ?? domainWafErrorObj.get(d);
+
+    const domAllMatchedDedup =
+      perQueryLimit !== undefined
+        ? deduplicateListings(
+            entries.flatMap((e) => e.matchedItems),
+            d
+          ).length
+        : domDedup.length;
+
+    const domMaxSubMatched = entries.reduce((max, e) => {
+      const count =
+        !hasKeywordFilters && e.subSummary.totalCountScope !== undefined
+          ? e.subSummary.totalCount
+          : e.matchedItems.length;
+      return Math.max(max, count);
+    }, 0);
+
+    const domTotalCount = domClientFiltered
+      ? Math.max(domAllMatchedDedup, domMaxSubMatched)
+      : Math.max(
+          entries.reduce((acc, e) => acc + (e.subSummary.totalCount ?? 0), 0),
+          domDedup.length
+        );
+
+    const domUpstreamTotalCount = entries.reduce(
+      (acc, e) => acc + (e.subSummary.upstreamTotalCount ?? e.subSummary.totalCount),
+      0
+    );
+
+    const domAllExact =
+      !domIsPartial &&
+      !domTruncatedByPerQuery &&
+      entries.every((e) =>
+        isSubQueryResultExact(
+          {
+            partial: e.subSummary.partial,
+            totalCount: e.subSummary.totalCount,
+            totalCountScope: e.subSummary.totalCountScope,
+            listings: e.subSummary.listings,
+            limit: subQueryFetchLimit,
+          },
+          offset,
+          subQueryFetchLimit
+        )
+      );
+
+    const domainPriceFilter = entries.find((e) => e.subSummary.priceFilter)?.subSummary.priceFilter;
+
+    resultsByDomain[d] = {
+      platform: 'olx',
+      domain: d,
+      countryName: config.countryName,
+      currency: config.currency,
+      totalCount: domTotalCount,
+      ...(domClientFiltered
+        ? {
+            upstreamTotalCount: Math.max(domUpstreamTotalCount, domTotalCount),
+            totalCountScope: domAllExact ? 'filtered_exact' : 'filtered_window',
+          }
+        : {}),
+      returnedCount: domFinalListings.length,
+      ...(domainPriceFilter ? { priceFilter: domainPriceFilter } : {}),
+      ...(domIsPartial ? { partial: true } : {}),
+      ...(domIsPartial && domWafErr ? { wafError: domWafErr } : {}),
+      listings: domFinalListings,
+    };
+  }
+
+  const dedupedFailedDomains: DomainSearchError<OlxDomain>[] = [];
+  for (const d of targetDomains) {
+    const err = persistentErrorsByDomain[d];
+    if (err) {
+      dedupedFailedDomains.push(err);
+    }
+  }
+
+  const anyClientFiltered =
+    hasKeywordFilters ||
+    completedMergedEntries.some((e) => e.subResult.totalCountScope !== undefined);
+
+  const allMatchedDeduplicatedCount =
+    perQueryLimit !== undefined
+      ? deduplicateListings(
+          completedMergedEntries.flatMap((e) => e.matchedItems),
+          fallbackDomain
+        ).length
+      : deduplicated.length;
+
+  const maxSubMatchedCount = completedMergedEntries.reduce((max, entry) => {
+    const breakdown = breakdownByIndex.get(entry.queryIndex);
+    return Math.max(max, breakdown?.matchedCount ?? entry.matchedItems.length);
+  }, 0);
+
+  const resolvedTotalCount = anyClientFiltered
+    ? Math.max(allMatchedDeduplicatedCount, maxSubMatchedCount)
+    : Math.max(
+        completedMergedEntries.reduce((acc, e) => acc + (e.subResult.totalCount ?? 0), 0),
+        deduplicated.length
+      );
+
+  const sumUpstreamTotalCount = completedMergedEntries.reduce(
+    (sum, e) => sum + (e.subResult.upstreamTotalCount ?? e.subResult.totalCount),
+    0
+  );
+
+  const allDomainsExact =
+    !partial &&
+    !anyMergedTruncatedByPerQueryLimit &&
+    allSucceededDomains.length > 0 &&
+    allSucceededDomains.every((d) => resultsByDomain[d]?.totalCountScope === 'filtered_exact');
+
+  return {
+    platform: 'olx',
+    domains: targetDomains,
+    succeededDomains: allSucceededDomains,
+    failedDomains: dedupedFailedDomains,
+    errorsByDomain: persistentErrorsByDomain,
+    query: searchQueries.join(', '),
+    ...(requestedCurrency ? { requestedCurrency } : {}),
+    ...(minPrice !== undefined ? { requestedMinPrice: minPrice } : {}),
+    ...(maxPrice !== undefined ? { requestedMaxPrice: maxPrice } : {}),
+    totalCount: resolvedTotalCount,
+    ...(anyClientFiltered
+      ? {
+          upstreamTotalCount: Math.max(sumUpstreamTotalCount, resolvedTotalCount),
+          totalCountScope: allDomainsExact ? 'filtered_exact' : 'filtered_window',
+        }
+      : {}),
+    returnedCount: consolidatedListings.length,
+    ...(partial
+      ? {
+          partial: true,
+          completedQueries: completedMergedEntries.map((e) => e.query),
+          ...(failedQuery !== undefined ? { failedQuery } : {}),
+          skippedQueries: skippedQueries ?? [],
+          ...(topWafError !== undefined ? { wafError: topWafError } : {}),
+        }
+      : {}),
+    queryBreakdown,
+    resultsByDomain,
+    listings: consolidatedListings,
+  };
+}
+
 /**
  * Registers public search and browse tools on the MCP server instance.
  */
@@ -228,7 +1159,7 @@ export function registerSearchTools(
     {
       title: 'Search Listings (Basic)',
       description:
-        '[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer this tool for standard searches; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
+        '[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer one queries[] batch with per_query_limit when mixing broad and niche queries; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
       inputSchema: {
       query: z
         .string()
@@ -241,6 +1172,13 @@ export function registerSearchTools(
         .describe(
           'Batch multiple search queries into a single deduplicated result set'
         ),
+      per_query_limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .optional()
+        .describe('Max listings contributed per sub-query when batching queries[] (1-50)'),
       domain: z
         .string()
         .default(DEFAULT_DOMAIN)
@@ -311,6 +1249,7 @@ export function registerSearchTools(
     async ({
       query,
       queries,
+      per_query_limit,
       domain,
       min_price,
       max_price,
@@ -324,97 +1263,26 @@ export function registerSearchTools(
       limit,
     }) =>
       executeToolHandler(async () => {
-        const resolvedDomain = resolveSingleDomain(domain);
-        const adapter = adapterRegistry.getAdapter(resolvedDomain);
-        const searchQueries = resolveSearchQueries(query, queries);
-        const hasKeywordFilters = Boolean(
-          (exclude_terms && exclude_terms.length > 0) ||
-          (require_all_terms && require_all_terms.length > 0)
-        );
-        const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
-
-        if (searchQueries.length <= 1) {
-          const result = await adapter.searchListings({
-            query: searchQueries[0] ?? query,
-            domain: resolvedDomain,
+        const result = await executeSingleDomainSearchPipeline(adapterRegistry, {
+          resolvedDomain: resolveSingleDomain(domain),
+          rawQuery: query,
+          searchQueries: resolveSearchQueries(query, queries),
+          baseParams: {
             minPrice: min_price,
             maxPrice: max_price,
             currency,
             categoryId: category,
             cityId: location,
-            offset,
-            sortBy: sort_by,
-            limit: fetchLimit,
-          });
-
-          let listings = filterListingKeywords(result.listings, {
-            excludeTerms: exclude_terms,
-            requireAllTerms: require_all_terms,
-          });
-          listings = applyCurrencyNormalizationToListings(listings, currency);
-          const consolidatedListings =
-            limit !== undefined ? listings.slice(0, limit) : listings;
-
-          return toBasicSearchResult({
-            ...result,
-            returnedCount: consolidatedListings.length,
-            listings: consolidatedListings,
-          });
-        }
-
-        const subResults: NormalizedSearchResult[] = [];
-        for (let i = 0; i < searchQueries.length; i++) {
-          if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
-            await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
-          }
-          const subResult = await adapter.searchListings({
-            query: searchQueries[i],
-            domain: resolvedDomain,
-            minPrice: min_price,
-            maxPrice: max_price,
-            currency,
-            categoryId: category,
-            cityId: location,
-            offset,
-            sortBy: sort_by,
-            limit: fetchLimit,
-          });
-          subResults.push(subResult);
-        }
-
-        const allListings = subResults.flatMap((r) => r.listings);
-        const deduplicatedListings = deduplicateListings(allListings, resolvedDomain);
-        const filteredListings = filterListingKeywords(deduplicatedListings, {
+          },
+          limit,
+          perQueryLimit: per_query_limit,
+          offset,
+          sortBy: sort_by,
+          currency,
           excludeTerms: exclude_terms,
           requireAllTerms: require_all_terms,
         });
-        const normalizedListings = applyCurrencyNormalizationToListings(
-          filteredListings,
-          currency
-        );
-        const sortedListings = sortListingItems(normalizedListings, sort_by, currency);
-        const consolidatedListings =
-          limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
-
-        const consolidatedResult: NormalizedSearchResult = {
-          platform: 'olx',
-          domain: resolvedDomain,
-          query: searchQueries.join(', '),
-          totalCount: Math.max(
-            subResults.reduce((acc, r) => acc + (r.totalCount ?? 0), 0),
-            deduplicatedListings.length
-          ),
-          returnedCount: consolidatedListings.length,
-          offset: offset ?? 0,
-          limit: limit ?? consolidatedListings.length,
-          resolvedCategoryId: subResults.find((r) => r.resolvedCategoryId)?.resolvedCategoryId,
-          resolvedCityId: subResults.find((r) => r.resolvedCityId)?.resolvedCityId,
-          resolvedRegionId: subResults.find((r) => r.resolvedRegionId)?.resolvedRegionId,
-          priceFilter: subResults.find((r) => r.priceFilter)?.priceFilter,
-          listings: consolidatedListings,
-        };
-
-        return toBasicSearchResult(consolidatedResult);
+        return toBasicSearchResult(result);
       })
   );
 
@@ -424,7 +1292,7 @@ export function registerSearchTools(
       {
         title: 'Search Listings (Advanced)',
         description:
-          '[No login required] Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response.',
+          '[No login required] Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response. Use queries[] with per_query_limit when combining broad and niche terms, and pair title_only: true with category when sorting by price_asc to filter accessory noise.',
         inputSchema: {
       query: z
         .string()
@@ -437,6 +1305,13 @@ export function registerSearchTools(
         .describe(
           'Batch multiple search queries into a single deduplicated result set'
         ),
+      per_query_limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .optional()
+        .describe('Max listings contributed per sub-query when batching queries[] (1-50)'),
       domain: z
         .string()
         .default(DEFAULT_DOMAIN)
@@ -573,6 +1448,7 @@ export function registerSearchTools(
     async ({
       query,
       queries,
+      per_query_limit,
       domain,
       domains,
       min_price,
@@ -598,325 +1474,75 @@ export function registerSearchTools(
       executeToolHandler(async () => {
         const shouldIncludeDetails = Boolean(include_details || include_images);
         const searchQueries = resolveSearchQueries(query, queries);
-        const hasKeywordFilters = Boolean(
-          (exclude_terms && exclude_terms.length > 0) ||
-          (require_all_terms && require_all_terms.length > 0)
-        );
-        const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
-
-        if (isMultiDomainSelector(domain, domains)) {
-          const fallbackDomain =
-            !isMultiDomainSelector(domain, undefined) && domain
-              ? resolveSingleDomain(domain)
-              : DEFAULT_DOMAIN;
-
-          if (searchQueries.length <= 1) {
-            const multiResult = await adapterRegistry.searchMultiRegion({
-              domains: domains ?? domain,
-              defaultDomain: fallbackDomain,
-              query: searchQueries[0] ?? query,
-              minPrice: min_price,
-              maxPrice: max_price,
-              currency,
-              includeDetails: shouldIncludeDetails,
-              sortBy: sort_by,
-              limit: fetchLimit,
-              offset,
-              categoryId: category,
-              cityId: location,
-              distanceKm: distance_km,
-              deliveryOnly: delivery_only,
-              condition,
-              sellerType: seller_type,
-              excludePromoted: exclude_promoted,
-              titleOnly: title_only,
-            });
-
-            let filteredListings = filterListingKeywords(multiResult.listings, {
-              excludeTerms: exclude_terms,
-              requireAllTerms: require_all_terms,
-            });
-            filteredListings = applyCurrencyNormalizationToListings(filteredListings, currency);
-            const finalMultiListings =
-              limit !== undefined ? filteredListings.slice(0, limit) : filteredListings;
-
-            multiResult.listings = finalMultiListings;
-            multiResult.returnedCount = finalMultiListings.length;
-
-            if (multiResult.resultsByDomain) {
-              for (const d of Object.keys(multiResult.resultsByDomain)) {
-                const domSummary = multiResult.resultsByDomain[d as OlxDomain];
-                if (domSummary) {
-                  let dListings = filterListingKeywords(domSummary.listings, {
-                    excludeTerms: exclude_terms,
-                    requireAllTerms: require_all_terms,
-                  });
-                  dListings = applyCurrencyNormalizationToListings(dListings, currency);
-                  domSummary.listings =
-                    limit !== undefined ? dListings.slice(0, limit) : dListings;
-                  domSummary.returnedCount = domSummary.listings.length;
-                }
-              }
-            }
-
-            if (include_images) {
-              const imageBlocks = await adapterRegistry.fetchListingImageBlocks(
-                multiResult.listings,
-                {
-                  maxImagesPerListing: max_images_per_listing,
-                  maxTotalImages: 20,
-                }
-              );
-              return withExtraContent(multiResult, imageBlocks);
-            }
-
-            return multiResult;
-          }
-
-          // Multi-domain multi-query batch execution
-          const subResults: NormalizedMultiSearchResult[] = [];
-          for (let i = 0; i < searchQueries.length; i++) {
-            if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
-              await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
-            }
-            const subResult = await adapterRegistry.searchMultiRegion({
-              domains: domains ?? domain,
-              defaultDomain: fallbackDomain,
-              query: searchQueries[i],
-              minPrice: min_price,
-              maxPrice: max_price,
-              currency,
-              includeDetails: shouldIncludeDetails,
-              sortBy: sort_by,
-              limit: fetchLimit,
-              offset,
-              categoryId: category,
-              cityId: location,
-              distanceKm: distance_km,
-              deliveryOnly: delivery_only,
-              condition,
-              sellerType: seller_type,
-              excludePromoted: exclude_promoted,
-              titleOnly: title_only,
-            });
-            subResults.push(subResult);
-          }
-
-          const allListings = subResults.flatMap((r) => r.listings);
-          const deduplicatedListings = deduplicateListings(allListings, fallbackDomain);
-          const filteredListings = filterListingKeywords(deduplicatedListings, {
-            excludeTerms: exclude_terms,
-            requireAllTerms: require_all_terms,
-          });
-          const normalizedListings = applyCurrencyNormalizationToListings(
-            filteredListings,
-            currency
-          );
-          const sortedListings = sortListingItems(normalizedListings, sort_by, currency);
-          const consolidatedListings =
-            limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
-
-          const allSucceededDomains = Array.from(
-            new Set(subResults.flatMap((r) => r.succeededDomains))
-          );
-
-          const resultsByDomain: Partial<Record<OlxDomain, DomainSearchSummary>> = {};
-          for (const d of allSucceededDomains) {
-            const config = getDomainConfig(d);
-            const domainAllListings = subResults.flatMap(
-              (r) => r.resultsByDomain?.[d]?.listings ?? []
-            );
-            const domainDedupListings = deduplicateListings(domainAllListings, d);
-            const domainFiltered = filterListingKeywords(domainDedupListings, {
-              excludeTerms: exclude_terms,
-              requireAllTerms: require_all_terms,
-            });
-            const domainNormalized = applyCurrencyNormalizationToListings(domainFiltered, currency);
-            const domainSorted = sortListingItems(domainNormalized, sort_by, currency);
-            const domainFinalListings =
-              limit !== undefined ? domainSorted.slice(0, limit) : domainSorted;
-
-            const domainTotalCount = Math.max(
-              subResults.reduce((acc, r) => acc + (r.resultsByDomain?.[d]?.totalCount ?? 0), 0),
-              domainDedupListings.length
-            );
-
-            const domainPriceFilter = subResults.find(
-              (r) => r.resultsByDomain?.[d]?.priceFilter
-            )?.resultsByDomain?.[d]?.priceFilter;
-
-            resultsByDomain[d] = {
-              platform: 'olx',
-              domain: d,
-              countryName: config.countryName,
-              currency: config.currency,
-              totalCount: domainTotalCount,
-              returnedCount: domainFinalListings.length,
-              ...(domainPriceFilter ? { priceFilter: domainPriceFilter } : {}),
-              listings: domainFinalListings,
-            };
-          }
-
-          const seenFailed = new Set<string>();
-          const dedupedFailedDomains = subResults
-            .flatMap((r) => r.failedDomains)
-            .filter((f) => {
-              if (seenFailed.has(f.domain)) return false;
-              seenFailed.add(f.domain);
-              return true;
-            });
-
-          const consolidatedResult: NormalizedMultiSearchResult = {
-            platform: 'olx',
-            domains: subResults[0]?.domains ?? [],
-            succeededDomains: allSucceededDomains,
-            failedDomains: dedupedFailedDomains,
-            errorsByDomain: Object.assign({}, ...subResults.map((r) => r.errorsByDomain)),
-            query: searchQueries.join(', '),
-            ...(currency ? { requestedCurrency: currency } : {}),
-            ...(min_price !== undefined ? { requestedMinPrice: min_price } : {}),
-            ...(max_price !== undefined ? { requestedMaxPrice: max_price } : {}),
-            totalCount: Math.max(
-              subResults.reduce((acc, r) => acc + (r.totalCount ?? 0), 0),
-              deduplicatedListings.length
-            ),
-            returnedCount: consolidatedListings.length,
-            resultsByDomain,
-            listings: consolidatedListings,
-          };
-
-          if (include_images) {
-            const imageBlocks = await adapterRegistry.fetchListingImageBlocks(
-              consolidatedResult.listings,
-              {
-                maxImagesPerListing: max_images_per_listing,
-                maxTotalImages: 20,
-              }
-            );
-            return withExtraContent(consolidatedResult, imageBlocks);
-          }
-
-          return consolidatedResult;
-        }
-
-        const resolvedDomain = resolveSingleDomain(domain);
-        const adapter = adapterRegistry.getAdapter(resolvedDomain);
-
-        if (searchQueries.length <= 1) {
-          const singleResult = await adapter.searchListings({
-            query: searchQueries[0] ?? query,
-            domain: resolvedDomain,
-            minPrice: min_price,
-            maxPrice: max_price,
-            currency,
-            includeDetails: shouldIncludeDetails,
-            sortBy: sort_by,
-            limit: fetchLimit,
-            offset,
-            categoryId: category,
-            cityId: location,
-            distanceKm: distance_km,
-            deliveryOnly: delivery_only,
-            condition,
-            sellerType: seller_type,
-            excludePromoted: exclude_promoted,
-            titleOnly: title_only,
-          });
-
-          let filtered = filterListingKeywords(singleResult.listings, {
-            excludeTerms: exclude_terms,
-            requireAllTerms: require_all_terms,
-          });
-          filtered = applyCurrencyNormalizationToListings(filtered, currency);
-          const finalItems = limit !== undefined ? filtered.slice(0, limit) : filtered;
-
-          singleResult.listings = finalItems;
-          singleResult.returnedCount = finalItems.length;
-          singleResult.limit = limit ?? singleResult.limit;
-
-          if (include_images) {
-            const imageBlocks = await adapterRegistry.fetchListingImageBlocks(singleResult.listings, {
-              maxImagesPerListing: max_images_per_listing,
-              maxTotalImages: 20,
-            });
-            return withExtraContent(singleResult, imageBlocks);
-          }
-
-          return singleResult;
-        }
-
-        // Single-domain multi-query batch execution
-        const subResults: NormalizedSearchResult[] = [];
-        for (let i = 0; i < searchQueries.length; i++) {
-          if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
-            await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
-          }
-          const subResult = await adapter.searchListings({
-            query: searchQueries[i],
-            domain: resolvedDomain,
-            minPrice: min_price,
-            maxPrice: max_price,
-            currency,
-            includeDetails: shouldIncludeDetails,
-            sortBy: sort_by,
-            limit: fetchLimit,
-            offset,
-            categoryId: category,
-            cityId: location,
-            distanceKm: distance_km,
-            deliveryOnly: delivery_only,
-            condition,
-            sellerType: seller_type,
-            excludePromoted: exclude_promoted,
-            titleOnly: title_only,
-          });
-          subResults.push(subResult);
-        }
-
-        const allListings = subResults.flatMap((r) => r.listings);
-        const deduplicatedListings = deduplicateListings(allListings, resolvedDomain);
-        const filteredListings = filterListingKeywords(deduplicatedListings, {
-          excludeTerms: exclude_terms,
-          requireAllTerms: require_all_terms,
-        });
-        const normalizedListings = applyCurrencyNormalizationToListings(
-          filteredListings,
-          currency
-        );
-        const sortedListings = sortListingItems(normalizedListings, sort_by, currency);
-        const consolidatedListings =
-          limit !== undefined ? sortedListings.slice(0, limit) : sortedListings;
-
-        const consolidatedResult: NormalizedSearchResult = {
-          platform: 'olx',
-          domain: resolvedDomain,
-          query: searchQueries.join(', '),
-          totalCount: Math.max(
-            subResults.reduce((acc, r) => acc + (r.totalCount ?? 0), 0),
-            deduplicatedListings.length
-          ),
-          returnedCount: consolidatedListings.length,
-          offset: offset ?? 0,
-          limit: limit ?? consolidatedListings.length,
-          resolvedCategoryId: subResults.find((r) => r.resolvedCategoryId)?.resolvedCategoryId,
-          resolvedCityId: subResults.find((r) => r.resolvedCityId)?.resolvedCityId,
-          resolvedRegionId: subResults.find((r) => r.resolvedRegionId)?.resolvedRegionId,
-          priceFilter: subResults.find((r) => r.priceFilter)?.priceFilter,
-          listings: consolidatedListings,
+        const baseParams = {
+          minPrice: min_price,
+          maxPrice: max_price,
+          currency,
+          includeDetails: shouldIncludeDetails,
+          categoryId: category,
+          cityId: location,
+          distanceKm: distance_km,
+          deliveryOnly: delivery_only,
+          condition,
+          sellerType: seller_type,
+          excludePromoted: exclude_promoted,
+          titleOnly: title_only,
         };
 
-        if (include_images) {
-          const imageBlocks = await adapterRegistry.fetchListingImageBlocks(
-            consolidatedResult.listings,
+        const finalResult: NormalizedSearchResult<OlxDomain> | NormalizedMultiSearchResult<OlxDomain> =
+          isMultiDomainSelector(domain, domains)
+            ? await executeMultiDomainSearchPipeline(adapterRegistry, {
+                domainInput: domain,
+                domainsInput: domains,
+                rawQuery: query,
+                searchQueries,
+                baseParams,
+                limit,
+                perQueryLimit: per_query_limit,
+                offset,
+                sortBy: sort_by,
+                currency,
+                minPrice: min_price,
+                maxPrice: max_price,
+                excludeTerms: exclude_terms,
+                requireAllTerms: require_all_terms,
+              })
+            : await executeSingleDomainSearchPipeline(adapterRegistry, {
+                resolvedDomain: resolveSingleDomain(domain),
+                rawQuery: query,
+                searchQueries,
+                baseParams,
+                limit,
+                perQueryLimit: per_query_limit,
+                offset,
+                sortBy: sort_by,
+                currency,
+                excludeTerms: exclude_terms,
+                requireAllTerms: require_all_terms,
+              });
+
+        if (include_images && !(finalResult.partial && finalResult.wafError)) {
+          const imageResult = await adapterRegistry.fetchListingImageBlocksWithStatus(
+            finalResult.listings,
             {
               maxImagesPerListing: max_images_per_listing,
               maxTotalImages: 20,
             }
           );
-          return withExtraContent(consolidatedResult, imageBlocks);
+          if (imageResult.partial && imageResult.wafError) {
+            return withExtraContent(
+              {
+                ...finalResult,
+                partial: true,
+                wafError: finalResult.wafError ?? imageResult.wafError,
+              },
+              imageResult.blocks
+            );
+          }
+          return withExtraContent(finalResult, imageResult.blocks);
         }
 
-        return consolidatedResult;
+        return finalResult;
       })
     );
   }
@@ -968,11 +1594,21 @@ export function registerSearchTools(
         const details = await adapter.getListingDetails(listing_id, effectiveDomain);
 
         if (include_images) {
-          const imageBlocks = await adapterRegistry.fetchListingImageBlocks([details], {
+          const imageResult = await adapterRegistry.fetchListingImageBlocksWithStatus([details], {
             maxImagesPerListing: max_images,
             maxTotalImages: max_images,
           });
-          return withExtraContent(details, imageBlocks);
+          if (imageResult.partial && imageResult.wafError) {
+            return withExtraContent(
+              {
+                ...details,
+                partial: true,
+                wafError: imageResult.wafError,
+              },
+              imageResult.blocks
+            );
+          }
+          return withExtraContent(details, imageResult.blocks);
         }
 
         return details;

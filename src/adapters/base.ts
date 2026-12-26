@@ -12,7 +12,7 @@ import {
   type OlxDomain,
 } from '../config/domains.js';
 import type { OlxHttpClient } from '../http/client.js';
-import { OlxError } from '../http/errors.js';
+import { OlxError, OlxWafError } from '../http/errors.js';
 import type { ToolContentBlock } from '../tools/response.js';
 import type {
   DomainSearchError,
@@ -24,6 +24,7 @@ import type {
   NormalizedSearchResult,
   SearchListingsParams,
   SortOption,
+  TotalCountScope,
 } from '../types/domain.js';
 import {
   convertPrice,
@@ -87,6 +88,15 @@ export interface FetchListingImagesOptions {
   maxImagesPerListing?: number;
   /** Maximum total photos to download across the entire batch (default: `20`, clamped `1..50`). */
   maxTotalImages?: number;
+}
+
+/**
+ * Result returned by `fetchListingImageBlocksWithStatus`, including optional partial WAF recovery metadata.
+ */
+export interface ListingImageBlocksResult {
+  blocks: ToolContentBlock[];
+  partial?: boolean;
+  wafError?: Record<string, unknown>;
 }
 
 /**
@@ -198,6 +208,11 @@ export class AdapterRegistry {
     const domainListingBuckets: Array<Array<NormalizedListingSummary | NormalizedListingDetails>> =
       [];
     let totalCount = 0;
+    let partial = false;
+    let wafError: Record<string, unknown> | undefined = undefined;
+    let anyClientFiltered = false;
+    let hasWindowScope = false;
+    let sumUpstreamTotalCount = 0;
 
     for (let i = 0; i < settled.length; i++) {
       const outcome = settled[i]!;
@@ -229,19 +244,48 @@ export class AdapterRegistry {
 
         succeededDomains.push(domain);
         totalCount += result.totalCount;
+        sumUpstreamTotalCount += result.upstreamTotalCount ?? result.totalCount;
+
+        if (result.totalCountScope !== undefined) {
+          anyClientFiltered = true;
+          if (result.totalCountScope === 'filtered_window') {
+            hasWindowScope = true;
+          }
+        }
+        if (result.partial) {
+          partial = true;
+          if (!wafError && result.wafError) {
+            wafError = result.wafError;
+          }
+        }
+
         resultsByDomain[domain] = {
           platform: 'olx',
           domain,
           countryName: config.countryName,
           currency: config.currency,
           totalCount: result.totalCount,
+          ...(result.upstreamTotalCount !== undefined
+            ? { upstreamTotalCount: result.upstreamTotalCount }
+            : {}),
+          ...(result.totalCountScope !== undefined
+            ? { totalCountScope: result.totalCountScope }
+            : {}),
           returnedCount: enrichedListings.length,
           ...(result.priceFilter ? { priceFilter: result.priceFilter } : {}),
+          ...(result.partial ? { partial: true } : {}),
+          ...(result.wafError ? { wafError: result.wafError } : {}),
           listings: enrichedListings,
         };
         domainListingBuckets.push(enrichedListings);
       } else {
         const reason = outcome.reason;
+        if (reason instanceof OlxWafError) {
+          partial = true;
+          if (!wafError) {
+            wafError = reason.toJSON();
+          }
+        }
         const code = reason instanceof OlxError ? String(reason.code) : 'UNKNOWN_ERROR';
         const message = reason instanceof Error ? reason.message : String(reason);
         const errorRecord: DomainSearchError = {
@@ -261,6 +305,12 @@ export class AdapterRegistry {
       comparisonCurrency
     );
 
+    const totalCountScope: TotalCountScope | undefined = anyClientFiltered
+      ? partial || hasWindowScope || succeededDomains.length === 0
+        ? 'filtered_window'
+        : 'filtered_exact'
+      : undefined;
+
     return {
       platform: 'olx',
       domains: targetDomains,
@@ -272,7 +322,15 @@ export class AdapterRegistry {
       ...(params.minPrice !== undefined ? { requestedMinPrice: params.minPrice } : {}),
       ...(params.maxPrice !== undefined ? { requestedMaxPrice: params.maxPrice } : {}),
       totalCount,
+      ...(anyClientFiltered
+        ? {
+            upstreamTotalCount: Math.max(sumUpstreamTotalCount, totalCount),
+            totalCountScope,
+          }
+        : {}),
       returnedCount: mergedListings.length,
+      ...(partial ? { partial: true } : {}),
+      ...(wafError ? { wafError } : {}),
       resultsByDomain,
       listings: mergedListings,
     };
@@ -281,12 +339,12 @@ export class AdapterRegistry {
   /**
    * Downloads listing photos from OLX CDN and packages them as MCP `ToolContentBlock` pairs
    * (a descriptive text label block followed by a base64 `{ type: 'image', data, mimeType }` block)
-   * so multimodal AI agents can visually inspect offer photos (e.g. SMART disk health screenshots).
+   * while preserving partial batch results if a CDN WAF challenge occurs.
    */
-  public async fetchListingImageBlocks(
+  public async fetchListingImageBlocksWithStatus(
     listings: ReadonlyArray<NormalizedListingSummary | NormalizedListingDetails>,
     options: FetchListingImagesOptions = {}
-  ): Promise<ToolContentBlock[]> {
+  ): Promise<ListingImageBlocksResult> {
     const maxPerListing = Math.min(Math.max(options.maxImagesPerListing ?? 2, 1), 20);
     const maxTotal = Math.min(Math.max(options.maxTotalImages ?? 20, 1), 50);
 
@@ -321,11 +379,13 @@ export class AdapterRegistry {
     }
 
     if (tasks.length === 0) {
-      return [];
+      return { blocks: [] };
     }
 
     const contentBlocks: ToolContentBlock[] = [];
     const concurrency = 5;
+    let partial = false;
+    let wafError: Record<string, unknown> | undefined = undefined;
 
     for (let i = 0; i < tasks.length; i += concurrency) {
       const batch = tasks.slice(i, i + concurrency);
@@ -336,8 +396,11 @@ export class AdapterRegistry {
               task.photoUrl,
               task.listing.domain
             );
-            return { task, fetched };
+            return { status: 'ok' as const, task, fetched };
           } catch (error) {
+            if (error instanceof OlxWafError) {
+              return { status: 'waf' as const, task, error };
+            }
             logger.warn(`Failed to download listing image ${task.photoUrl}`, error);
             return undefined;
           }
@@ -346,6 +409,17 @@ export class AdapterRegistry {
 
       for (const item of batchResults) {
         if (!item) {
+          continue;
+        }
+        if (item.status === 'waf') {
+          if (!wafError) {
+            partial = true;
+            wafError = item.error.toJSON();
+            logger.warn(
+              `WAF blocked listing image download ${item.task.photoUrl}; preserving ${contentBlocks.length / 2} downloaded image(s).`,
+              item.error
+            );
+          }
           continue;
         }
         const { task, fetched } = item;
@@ -359,9 +433,30 @@ export class AdapterRegistry {
           mimeType: fetched.mimeType,
         });
       }
+
+      if (partial) {
+        break;
+      }
     }
 
-    return contentBlocks;
+    return {
+      blocks: contentBlocks,
+      ...(partial ? { partial: true } : {}),
+      ...(wafError ? { wafError } : {}),
+    };
+  }
+
+  /**
+   * Downloads listing photos from OLX CDN and packages them as MCP `ToolContentBlock` pairs
+   * (a descriptive text label block followed by a base64 `{ type: 'image', data, mimeType }` block)
+   * so multimodal AI agents can visually inspect offer photos (e.g. SMART disk health screenshots).
+   */
+  public async fetchListingImageBlocks(
+    listings: ReadonlyArray<NormalizedListingSummary | NormalizedListingDetails>,
+    options: FetchListingImagesOptions = {}
+  ): Promise<ToolContentBlock[]> {
+    const result = await this.fetchListingImageBlocksWithStatus(listings, options);
+    return result.blocks;
   }
 
   /**

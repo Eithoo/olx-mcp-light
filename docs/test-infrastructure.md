@@ -74,41 +74,45 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **723 tests across 28 test files** organized into unit and integration directories:
+The test suite encompasses **821 tests across 32 test files** organized into integration (`21` tests) and unit (`800` tests) directories:
 
 ```
 olx-mcp-light/
 ├── tests/
 │   ├── integration/
-│   │   └── mcp-server.test.ts                  <-- MCP Server tool discovery, stdio subprocess & live smoke tests
+│   │   └── mcp-server.test.ts                  <-- (21 tests) MCP Server tool discovery, stdio subprocess, WAF batch incident replay, probe recovery & live smoke tests
 │   └── unit/
-│       ├── atlas-adapter.test.ts               <-- Atlas V1 European/Central Asian adapter tests
-│       ├── atlas-waf-fallback.test.ts          <-- Atlas V1 CloudFront WAF multi-tier fallback & HTML parser tests
-│       ├── auth-manager.test.ts                <-- OAuth2 token storage, refresh mutex & 401 retry tests
-│       ├── auth-token-import.test.ts           <-- Direct token/cookie/refresh_token import & concurrency tests
-│       ├── cli.test.ts                         <-- CLI entrypoint flags (--help, --version, --check-health)
-│       ├── code-quality.test.ts                <-- Modern const/let AST policy, LruCache, Node 24 engine guards
-│       ├── composability.test.ts               <-- Multi-platform McpServer composition, toolPrefix, TDomain generics & condition normalization
-│       ├── concurrency-idempotency.test.ts     <-- Concurrent requests, refresh deduplication & idempotency
-│       ├── defect-remediation.test.ts          <-- Regression tests for DEF-01 through DEF-14 fixes
-│       ├── empirical-m2-stress.test.ts         <-- Multi-query bounds, pacing delay & deduplication stress
-│       ├── empirical-m3-m4-stress.test.ts      <-- Keyword filtering, diacritics & cross-currency stress
-│       ├── empirical-m6-challenger2-stress.test.ts <-- Sorting determinism, socket teardown & ID parsing
-│       ├── empirical-m7-challenger1-stress.test.ts <-- Diagnostic health checks, network timeouts & memory
-│       ├── empirical-m7-challenger2-stress.test.ts <-- CLI dispatcher, stdio purity & invalid flag handling
-│       ├── features.test.ts                    <-- Favorites and messaging domain service tests
-│       ├── health-tools.test.ts                <-- check_health tool schema and execution unit tests
-│       ├── http-client.test.ts                 <-- HTTP client connection pooling & persistent agents
-│       ├── http-client-stress.test.ts          <-- Retry with jitter, transient error recovery & proxy bypass
-│       ├── keyword-filter-currency.test.ts     <-- exclude_terms, require_all_terms & FX normalization
-│       ├── multi-query.test.ts                 <-- Multi-query batching (queries[]), pacing & deduplication
-│       ├── multi-region-and-currency.test.ts   <-- Multi-region concurrent fan-out & currency conversion
-│       ├── panamera.test.ts                    <-- Panamera South/Southeast Asian adapter tests
-│       ├── pkce.test.ts                        <-- RFC 7636 PKCE crypto & callback parser unit tests
-│       ├── production-readiness.test.ts        <-- Primary Tier 1-4 Production Readiness Suite
-│       ├── release-manifest.test.ts            <-- Official MCP Registry server.json, package.json mcpName & Dockerfile OCI label parity
-│       ├── security-hardening.test.ts          <-- SSRF, PKCE state, storage locks, proxy redaction & runtime checks
-│       └── session-resilience.test.ts          <-- Auth0 migration, env bootstrap, mtime reload, fallback, alerts & keep-alive
+│       ├── atlas-adapter.test.ts               <-- (50 tests) Atlas V1 European/Central Asian adapter tests
+│       ├── atlas-waf-fallback.test.ts          <-- (24 tests) Atlas V1 CloudFront WAF multi-tier fallback & HTML parser tests
+│       ├── auth-manager.test.ts                <-- (21 tests) OAuth2 token storage, refresh mutex & 401 retry tests
+│       ├── auth-token-import.test.ts           <-- (36 tests) Direct token/cookie/refresh_token import & concurrency tests
+│       ├── batch-search-and-breakdown.test.ts  <-- (22 tests) per_query_limit, round-robin vs newest tie order, queryBreakdown, multi-domain WAF isolation & include_images partial recovery
+│       ├── challenger-regressions.test.ts      <-- (3 tests) Retry-After control-char/secret redaction across WAF errors/health and OlxHttpClient.destroy() timer cancellation
+│       ├── cli.test.ts                         <-- (36 tests) CLI entrypoint flags (--help, --version, --check-health)
+│       ├── code-quality.test.ts                <-- (14 tests) Modern const/let AST policy, LruCache, Node 24 engine guards
+│       ├── composability.test.ts               <-- (14 tests) Multi-platform McpServer composition, toolPrefix, TDomain generics & condition normalization
+│       ├── concurrency-idempotency.test.ts     <-- (57 tests) Concurrent requests, refresh deduplication & idempotency
+│       ├── defect-remediation.test.ts          <-- (26 tests) Regression tests for DEF-01 through DEF-14 fixes
+│       ├── empirical-m2-stress.test.ts         <-- (18 tests) Multi-query bounds, pacing delay & deduplication stress
+│       ├── empirical-m3-m4-stress.test.ts      <-- (13 tests) Keyword filtering, diacritics & cross-currency stress
+│       ├── empirical-m6-challenger2-stress.test.ts <-- (22 tests) Sorting determinism, socket teardown & ID parsing
+│       ├── empirical-m7-challenger1-stress.test.ts <-- (34 tests) Diagnostic health checks, network timeouts & memory
+│       ├── empirical-m7-challenger2-stress.test.ts <-- (14 tests) CLI dispatcher, stdio purity & invalid flag handling
+│       ├── features.test.ts                    <-- (72 tests) Favorites and messaging domain service tests
+│       ├── filtered-counts-and-details-waf.test.ts <-- (32 tests) Filtered totalCount/upstreamTotalCount/totalCountScope, Atlas chunk-1 probe & partial includeDetails WAF recovery
+│       ├── health-tools.test.ts                <-- (26 tests) check_health tool schema and execution unit tests
+│       ├── http-client.test.ts                 <-- (32 tests) HTTP client connection pooling & persistent agents
+│       ├── http-client-stress.test.ts          <-- (21 tests) Retry with jitter, transient error recovery & proxy bypass
+│       ├── keyword-filter-currency.test.ts     <-- (29 tests) exclude_terms, require_all_terms & FX normalization
+│       ├── multi-query.test.ts                 <-- (29 tests) Multi-query batching (queries[]), pacing & deduplication
+│       ├── multi-region-and-currency.test.ts   <-- (16 tests) Multi-region concurrent fan-out & currency conversion
+│       ├── panamera.test.ts                    <-- (12 tests) Panamera South/Southeast Asian adapter tests
+│       ├── pkce.test.ts                        <-- (14 tests) RFC 7636 PKCE crypto & callback parser unit tests
+│       ├── production-readiness.test.ts        <-- (28 tests) Primary Tier 1-4 Production Readiness Suite
+│       ├── release-manifest.test.ts            <-- (3 tests) Official MCP Registry server.json, package.json mcpName & Dockerfile OCI label parity
+│       ├── security-hardening.test.ts          <-- (19 tests) SSRF, PKCE state, storage locks, proxy redaction & runtime checks
+│       ├── session-resilience.test.ts          <-- (25 tests) Auth0 migration, env bootstrap, mtime reload, fallback, alerts & keep-alive
+│       └── waf-pacing-and-health.test.ts       <-- (38 tests) WAF detection, redaction, per-host pacing/RPM, adaptive cooldown, AuthManager WAF propagation & check_health diagnostics
 ```
 
 ---
@@ -159,9 +163,9 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 28 test files (723 tests passing, 0 failures).
+- [ ] `npm test` passes with 100% success rate across all 32 test files (821 tests passing, 0 failures).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.
-- [ ] No regression introduced into existing baseline tests across all 28 test files.
+- [ ] No regression introduced into existing baseline tests across all 32 test files.
 

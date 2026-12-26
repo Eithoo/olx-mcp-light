@@ -27,7 +27,7 @@ import {
   type OlxDomain,
 } from '../config/domains.js';
 import { resolveToolMode, type OlxToolMode } from '../config/tool-mode.js';
-import { OlxHttpClient } from '../http/client.js';
+import { OlxHttpClient, type RateLimitStatus, type WafStatus } from '../http/client.js';
 import { formatSafeIsoDate, maskProxyUrl, redactSensitiveText } from '../utils/formatters.js';
 import { SERVER_VERSION } from '../version.js';
 import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
@@ -125,6 +125,8 @@ export interface HealthCheckReport {
   readonly proxyConfigured: boolean;
   readonly proxyUrl?: string | null;
   readonly authStatus: Record<string, DomainAuthHealth>;
+  readonly wafStatus: Record<string, WafStatus>;
+  readonly rateLimit: Record<string, RateLimitStatus>;
   readonly autoRefresh: HealthAutoRefreshSummary;
   readonly probeResult?: HealthProbeResult;
 }
@@ -195,6 +197,8 @@ export async function performHealthCheck(
     }
 
     const authStatus: Record<string, DomainAuthHealth> = {};
+    const wafStatus: Record<string, WafStatus> = {};
+    const rateLimit: Record<string, RateLimitStatus> = {};
     const now = Date.now();
 
     let envAuthDomain: OlxDomain = DEFAULT_DOMAIN;
@@ -220,6 +224,8 @@ export async function performHealthCheck(
     }
 
     for (const domain of SUPPORTED_DOMAINS) {
+      wafStatus[domain] = httpClient.getWafStatus(domain);
+      rateLimit[domain] = httpClient.getRateLimitStatus(domain);
       const config = getDomainConfig(domain);
       if (!config.supportsAuth) {
         authStatus[domain] = {
@@ -290,6 +296,7 @@ export async function performHealthCheck(
           domain: targetDomain,
           timeoutMs: PROBE_TIMEOUT_MS,
           maxRetries: 0,
+          bypassWafCheck: true,
         });
         probePromise.catch(() => undefined);
 
@@ -336,7 +343,13 @@ export async function performHealthCheck(
         if (probeTimer !== undefined) {
           clearTimeout(probeTimer);
         }
+        wafStatus[targetDomain] = httpClient.getWafStatus(targetDomain);
+        rateLimit[targetDomain] = httpClient.getRateLimitStatus(targetDomain);
       }
+    }
+
+    if (Object.values(wafStatus).some((w) => w.blocked)) {
+      overallStatus = 'degraded';
     }
 
     let targetHealthDomain: OlxDomain = DEFAULT_DOMAIN;
@@ -394,6 +407,8 @@ export async function performHealthCheck(
       proxyConfigured,
       ...(proxyConfigured ? { proxyUrl: maskedProxy } : {}),
       authStatus,
+      wafStatus,
+      rateLimit,
       autoRefresh,
       ...(probeResult !== undefined ? { probeResult } : {}),
     };
@@ -419,7 +434,7 @@ export function registerHealthTools(
     {
       title: 'Check Health',
       description:
-        '[No login required] Inspects the operational health of olx-mcp-light, reporting server version, memory usage, uptime, proxy status, auth session availability across domains, and an optional live network reachability probe.',
+        '[No login required] Inspects the operational health of olx-mcp-light, reporting server version, memory usage, uptime, proxy status, auth session availability, WAF cooldown state, per-host rate-limit pacing state across domains, and an optional live network reachability probe.',
       inputSchema: checkHealthToolParameters,
       annotations: {
         readOnlyHint: true,

@@ -284,6 +284,18 @@ function isRejectedRefreshGrantError(error: unknown, seen = new Set<unknown>()):
   return withCause.cause ? isRejectedRefreshGrantError(withCause.cause, seen) : false;
 }
 
+function findWafErrorInChain(error: unknown, seen = new Set<unknown>()): OlxWafError | undefined {
+  if (!error || typeof error !== 'object' || seen.has(error)) {
+    return undefined;
+  }
+  seen.add(error);
+  if (error instanceof OlxWafError) {
+    return error;
+  }
+  const withCause = error as { cause?: unknown };
+  return withCause.cause ? findWafErrorInChain(withCause.cause, seen) : undefined;
+}
+
 /**
  * Manages conversational PKCE authentication, headless env bootstrap, live `auth.json`
  * hot-reload, automatic token lifecycle, external refresh providers, and webhook alerts.
@@ -1589,6 +1601,11 @@ export class AuthManager {
 
       return lockOutcome;
     } catch (error) {
+      const wafError = findWafErrorInChain(error);
+      if (wafError) {
+        throw wafError;
+      }
+
       const failNow = Date.now();
       const safeMessage = redactSensitiveText(
         error instanceof Error ? error.message : String(error)
@@ -1617,9 +1634,6 @@ export class AuthManager {
         })
         .catch(() => undefined);
 
-      if (error instanceof OlxWafError) {
-        throw error;
-      }
       if (error instanceof OlxAuthError) {
         throw new OlxAuthError(safeMessage, { cause: error });
       }
@@ -1672,6 +1686,9 @@ export class AuthManager {
         },
       });
     } catch (error) {
+      if (error instanceof OlxWafError) {
+        throw error;
+      }
       const safeErrorMsg = redactSensitiveText(
         error instanceof Error ? error.message : String(error)
       );

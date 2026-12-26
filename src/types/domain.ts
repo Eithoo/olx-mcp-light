@@ -266,6 +266,25 @@ export interface NormalizedListingDetails<TDomain extends string = OlxDomain>
   status?: string;
   validToTime?: string;
   contactOptions?: NormalizedContactOptions;
+  partial?: boolean;
+  wafError?: Record<string, unknown>;
+}
+
+/**
+ * Scope describing whether `totalCount` reflects raw upstream totals, an exact
+ * post-filter count across all upstream pages, or a filtered count over the fetched window.
+ */
+export type TotalCountScope = 'upstream' | 'filtered_exact' | 'filtered_window';
+
+/**
+ * Per-query status and coverage breakdown emitted for batched `queries[]` searches.
+ */
+export interface BatchQueryBreakdown {
+  query: string;
+  status: 'ok' | 'waf_blocked' | 'skipped';
+  upstreamTotalCount?: number;
+  matchedCount: number;
+  returnedCount: number;
 }
 
 /**
@@ -276,6 +295,8 @@ export interface NormalizedSearchResult<TDomain extends string = OlxDomain> {
   domain: TDomain;
   query?: string;
   totalCount: number;
+  upstreamTotalCount?: number;
+  totalCountScope?: TotalCountScope;
   returnedCount: number;
   offset: number;
   limit: number;
@@ -284,6 +305,12 @@ export interface NormalizedSearchResult<TDomain extends string = OlxDomain> {
   resolvedRegionId?: number | string;
   /** Details of any cross-currency price filter conversion applied to this search. */
   priceFilter?: ConvertedPriceFilter;
+  partial?: boolean;
+  completedQueries?: string[];
+  failedQuery?: string;
+  skippedQueries?: string[];
+  wafError?: Record<string, unknown>;
+  queryBreakdown?: BatchQueryBreakdown[];
   listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }
 
@@ -314,7 +341,15 @@ export interface BasicSearchResult<TDomain extends string = OlxDomain> {
   domain: TDomain;
   query?: string;
   totalCount: number;
+  upstreamTotalCount?: number;
+  totalCountScope?: TotalCountScope;
   returnedCount: number;
+  partial?: boolean;
+  completedQueries?: string[];
+  failedQuery?: string;
+  skippedQueries?: string[];
+  wafError?: Record<string, unknown>;
+  queryBreakdown?: BatchQueryBreakdown[];
   listings: BasicListingSummary<TDomain>[];
 }
 
@@ -327,8 +362,16 @@ export interface DomainSearchSummary<TDomain extends string = OlxDomain> {
   countryName: string;
   currency: string;
   totalCount: number;
+  upstreamTotalCount?: number;
+  totalCountScope?: TotalCountScope;
   returnedCount: number;
   priceFilter?: ConvertedPriceFilter;
+  partial?: boolean;
+  completedQueries?: string[];
+  failedQuery?: string;
+  skippedQueries?: string[];
+  wafError?: Record<string, unknown>;
+  queryBreakdown?: BatchQueryBreakdown[];
   listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }
 
@@ -356,7 +399,15 @@ export interface NormalizedMultiSearchResult<TDomain extends string = OlxDomain>
   requestedMinPrice?: number;
   requestedMaxPrice?: number;
   totalCount: number;
+  upstreamTotalCount?: number;
+  totalCountScope?: TotalCountScope;
   returnedCount: number;
+  partial?: boolean;
+  completedQueries?: string[];
+  failedQuery?: string;
+  skippedQueries?: string[];
+  wafError?: Record<string, unknown>;
+  queryBreakdown?: BatchQueryBreakdown[];
   resultsByDomain: Partial<Record<TDomain, DomainSearchSummary<TDomain>>>;
   listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }

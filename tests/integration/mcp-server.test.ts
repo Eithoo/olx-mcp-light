@@ -987,3 +987,460 @@ describe('MCP Server Integration Tests', () => {
     );
   });
 });
+
+describe('Milestone 3 — Batch Search, WAF Incident Replay & Health Recovery E2E', () => {
+  let tempDir: string;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (tempDir) {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  function makeAtlasPayload(
+    items: Array<{ id: number; title: string; amount?: number }>,
+    visibleTotalCount?: number,
+    hasNext = false
+  ) {
+    return {
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        data: items.map((item) => ({
+          id: item.id,
+          title: item.title,
+          url: `https://www.olx.pl/d/oferta/item-${item.id}-ID${item.id}.html`,
+          created_time: '2026-10-30T10:00:00+01:00',
+          description: '<p>Opis oferty</p>',
+          business: false,
+          promoted: false,
+          photos: [],
+          params: [
+            {
+              key: 'price',
+              name: 'Cena',
+              type: 'price',
+              value: {
+                value: item.amount ?? 1000,
+                currency: 'PLN',
+                label: `${item.amount ?? 1000} zł`,
+              },
+            },
+          ],
+          location: {
+            city: { id: 10, name: 'Warszawa' },
+            region: { id: 30, name: 'Mazowieckie' },
+          },
+        })),
+        metadata: {
+          visible_total_count: visibleTotalCount ?? items.length,
+          total_elements: visibleTotalCount ?? items.length,
+        },
+        links: hasNext ? { next: { href: 'https://www.olx.pl/api/v1/offers/?offset=50' } } : {},
+      }),
+    };
+  }
+
+  it('replays concurrent batched search_listings WAF incident with partial preservation and inside-queue circuit_breaker fast-fail', async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'olx-int-waf-batch-'));
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
+    const requestedQueries: string[] = [];
+
+    let markGammaEntered!: () => void;
+    const gammaEntered = new Promise<void>((resolve) => {
+      markGammaEntered = resolve;
+    });
+    let releaseGamma!: () => void;
+    const gammaGate = new Promise<void>((resolve) => {
+      releaseGamma = resolve;
+    });
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const sp = opts.searchParams as Record<string, unknown> | undefined;
+      const query = String(sp?.query ?? '');
+      requestedQueries.push(query);
+
+      if (query === 'thinkpad') {
+        return makeAtlasPayload([
+          { id: 101, title: 'ThinkPad T480', amount: 1100 },
+          { id: 102, title: 'ThinkPad T14', amount: 1900 },
+          { id: 103, title: 'ThinkPad X1', amount: 2500 },
+        ]);
+      }
+      if (query === 'gpu') {
+        return makeAtlasPayload([
+          { id: 201, title: 'RTX 3070', amount: 1400 },
+          { id: 202, title: 'RTX 4070', amount: 2300 },
+          { id: 203, title: 'RX 6800', amount: 1500 },
+        ]);
+      }
+      if (query === 'iphone') {
+        markGammaEntered();
+        await gammaGate;
+        return {
+          statusCode: 429,
+          headers: { 'retry-after': '45' },
+          body: '<html><head><title>Attention Required! | Cloudflare</title></head><body>Blocked</body></html>',
+        };
+      }
+      throw new Error(`Unexpected upstream query hit: ${query}`);
+    });
+
+    const ctx = createOlxMcpServer({
+      authFilePath: path.join(tempDir, 'auth.json'),
+      enableKeepAlive: false,
+      httpClientConfig: {
+        requester,
+        baseRetryDelayMs: 0,
+        maxRetries: 0,
+        minRequestIntervalMs: 10,
+        maxRequestsPerMinute: 20,
+      },
+    });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    await ctx.server.connect(sT);
+    const e2eClient = new Client({ name: 'int-waf-batch', version: '1.0.0' });
+    await e2eClient.connect(cT);
+
+    try {
+      const batchAPromise = e2eClient.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['thinkpad', 'gpu', 'iphone', 'macbook'],
+          domain: 'olx.pl',
+          per_query_limit: 2,
+          limit: 6,
+          sort_by: 'relevance',
+        },
+      });
+
+      await gammaEntered;
+
+      const batchBPromise = e2eClient.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['rtx 4090', 'ps5'],
+          domain: 'olx.pl',
+          limit: 4,
+        },
+      });
+
+      const queueDeadline = Date.now() + 3_000;
+      while (ctx.httpClient.getRateLimitStatus('olx.pl').queuedRequests < 2) {
+        if (Date.now() > queueDeadline) {
+          throw new Error('Timed out waiting for Batch B to enter the per-host pacing queue');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      releaseGamma();
+
+      const [batchAResult, batchBResult] = await Promise.all([batchAPromise, batchBPromise]);
+
+      expect(batchAResult.isError).toBeFalsy();
+      const batchAPayload = JSON.parse(
+        (batchAResult.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+
+      expect(batchAPayload.partial).toBe(true);
+      expect(batchAPayload.completedQueries).toEqual(['thinkpad', 'gpu']);
+      expect(batchAPayload.failedQuery).toBe('iphone');
+      expect(batchAPayload.skippedQueries).toEqual(['macbook']);
+      expect(batchAPayload.listings.map((l) => l.id)).toEqual(['101', '201', '102', '202']);
+      expect(batchAPayload.queryBreakdown).toEqual([
+        { query: 'thinkpad', status: 'ok', upstreamTotalCount: 3, matchedCount: 3, returnedCount: 2 },
+        { query: 'gpu', status: 'ok', upstreamTotalCount: 3, matchedCount: 3, returnedCount: 2 },
+        { query: 'iphone', status: 'waf_blocked', matchedCount: 0, returnedCount: 0 },
+        { query: 'macbook', status: 'skipped', matchedCount: 0, returnedCount: 0 },
+      ]);
+      expect(batchAPayload.wafError).toMatchObject({
+        code: 'OLX_WAF_BLOCKED',
+        statusCode: 429,
+        source: 'upstream',
+        marker: 'cloudflare',
+        retryAfterSource: 'header',
+        retryAfterMs: 45_000,
+        upstreamRetryAfter: '45',
+        strikeCount: 1,
+      });
+
+      expect(batchBResult.isError).toBe(true);
+      const batchBPayload = JSON.parse(
+        (batchBResult.content as Array<{ text: string }>)[0]!.text
+      ) as Record<string, unknown>;
+      expect(batchBPayload).toMatchObject({
+        error: true,
+        code: 'OLX_WAF_BLOCKED',
+        statusCode: 429,
+        source: 'circuit_breaker',
+        marker: 'cloudflare',
+        retryAfterSource: 'header',
+        upstreamRetryAfter: '45',
+        strikeCount: 1,
+      });
+      expect(typeof batchBPayload.retryAfterMs).toBe('number');
+      expect(batchBPayload.retryAfterMs as number).toBeGreaterThan(0);
+      expect(batchBPayload.retryAfterMs as number).toBeLessThanOrEqual(45_000);
+
+      expect(requestedQueries).toEqual(['thinkpad', 'gpu', 'iphone']);
+      expect(requester).toHaveBeenCalledTimes(3);
+      expect(ctx.httpClient.getRateLimitStatus('olx.pl')).toEqual({
+        domain: 'olx.pl',
+        minRequestIntervalMs: 10,
+        maxRequestsPerMinute: 20,
+        recentRequestsInWindow: 3,
+        queuedRequests: 0,
+      });
+    } finally {
+      releaseGamma();
+      randomSpy.mockRestore();
+      await e2eClient.close().catch(() => undefined);
+      await ctx.server.close().catch(() => undefined);
+      ctx.destroy();
+    }
+  });
+
+  it('reports check_health wafStatus and rateLimit during cooldown and clears cooldown cleanly on probe_network HTTP 200', async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'olx-int-health-waf-'));
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const sp = opts.searchParams as Record<string, unknown> | undefined;
+      const query = sp?.query !== undefined ? String(sp.query) : undefined;
+      if (query === 'thinkpad') {
+        return makeAtlasPayload([{ id: 301, title: 'ThinkPad T480' }]);
+      }
+      if (query === 'iphone') {
+        return {
+          statusCode: 429,
+          headers: { 'retry-after': '45' },
+          body: '<html><head><title>Attention Required! | Cloudflare</title></head><body>Blocked</body></html>',
+        };
+      }
+      if (String(opts.url) === 'https://www.olx.pl/api/v1/offers/?limit=1') {
+        return makeAtlasPayload([]);
+      }
+      throw new Error(`Unexpected URL ${String(opts.url)}`);
+    });
+
+    const ctx = createOlxMcpServer({
+      authFilePath: path.join(tempDir, 'auth.json'),
+      enableKeepAlive: false,
+      httpClientConfig: {
+        requester,
+        baseRetryDelayMs: 0,
+        maxRetries: 0,
+        minRequestIntervalMs: 10,
+        maxRequestsPerMinute: 20,
+      },
+    });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    await ctx.server.connect(sT);
+    const e2eClient = new Client({ name: 'int-health-waf', version: '1.0.0' });
+    await e2eClient.connect(cT);
+
+    try {
+      const searchResult = await e2eClient.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['thinkpad', 'iphone'],
+          domain: 'olx.pl',
+          limit: 5,
+        },
+      });
+      expect(searchResult.isError).toBeFalsy();
+      expect(
+        JSON.parse((searchResult.content as Array<{ text: string }>)[0]!.text)
+      ).toMatchObject({
+        partial: true,
+        completedQueries: ['thinkpad'],
+        failedQuery: 'iphone',
+      });
+
+      const degradedResult = await e2eClient.callTool({
+        name: 'check_health',
+        arguments: {},
+      });
+      expect(degradedResult.isError).toBeFalsy();
+      const degradedReport = JSON.parse(
+        (degradedResult.content as Array<{ text: string }>)[0]!.text
+      ) as {
+        status: string;
+        wafStatus: Record<string, Record<string, unknown>>;
+        rateLimit: Record<string, Record<string, unknown>>;
+      };
+
+      expect(degradedReport.status).toBe('degraded');
+      expect(degradedReport.wafStatus['olx.pl']).toMatchObject({
+        domain: 'olx.pl',
+        blocked: true,
+        strikeCount: 1,
+        lastStatusCode: 429,
+        lastMarker: 'cloudflare',
+        lastRetryAfterSource: 'header',
+        lastUpstreamRetryAfter: '45',
+      });
+      expect(typeof degradedReport.wafStatus['olx.pl']?.blockedUntil).toBe('string');
+      expect(degradedReport.wafStatus['olx.pl']?.retryAfterMs as number).toBeGreaterThan(0);
+      expect(degradedReport.rateLimit['olx.pl']).toEqual({
+        domain: 'olx.pl',
+        minRequestIntervalMs: 10,
+        maxRequestsPerMinute: 20,
+        recentRequestsInWindow: 2,
+        queuedRequests: 0,
+      });
+
+      const recoveredResult = await e2eClient.callTool({
+        name: 'check_health',
+        arguments: { probe_network: true, domain: 'olx.pl' },
+      });
+      expect(recoveredResult.isError).toBeFalsy();
+      const recoveredReport = JSON.parse(
+        (recoveredResult.content as Array<{ text: string }>)[0]!.text
+      ) as {
+        status: string;
+        probeResult?: Record<string, unknown>;
+        wafStatus: Record<string, Record<string, unknown>>;
+        rateLimit: Record<string, Record<string, unknown>>;
+      };
+
+      expect(recoveredReport.status).toBe('ok');
+      expect(recoveredReport.probeResult).toMatchObject({
+        success: true,
+        statusCode: 200,
+        domain: 'olx.pl',
+      });
+      expect(recoveredReport.wafStatus['olx.pl']).toEqual({
+        domain: 'olx.pl',
+        blocked: false,
+      });
+      expect(recoveredReport.rateLimit['olx.pl']).toEqual({
+        domain: 'olx.pl',
+        minRequestIntervalMs: 10,
+        maxRequestsPerMinute: 20,
+        recentRequestsInWindow: 3,
+        queuedRequests: 0,
+      });
+
+      const followUp = await e2eClient.callTool({
+        name: 'search_listings',
+        arguments: { query: 'thinkpad', domain: 'olx.pl', limit: 2 },
+      });
+      expect(followUp.isError).toBeFalsy();
+      const followUpPayload = JSON.parse(
+        (followUp.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+      expect(followUpPayload.listings).toHaveLength(1);
+    } finally {
+      randomSpy.mockRestore();
+      await e2eClient.close().catch(() => undefined);
+      await ctx.server.close().catch(() => undefined);
+      ctx.destroy();
+    }
+  });
+
+  it('executes search_listings and search_listings_basic E2E with queries[], per_query_limit, title_only: true, and exclude_terms verifying queryBreakdown, upstreamTotalCount, and totalCountScope', async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'olx-int-batch-e2e-'));
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const q = String((opts.searchParams as Record<string, unknown>)?.query ?? '');
+      if (q === 'thinkpad t480') {
+        return makeAtlasPayload(
+          [
+            { id: 401, title: 'Lenovo ThinkPad T480 i5', amount: 800 },
+            { id: 402, title: 'Etui na laptopa', amount: 50 },
+            { id: 403, title: 'Lenovo ThinkPad T480 uszkodzony', amount: 200 },
+            { id: 404, title: 'Lenovo ThinkPad T480 i7', amount: 1100 },
+            { id: 405, title: 'Lenovo ThinkPad T480 16GB', amount: 1200 },
+          ],
+          5,
+          false
+        );
+      }
+      if (q === 'thinkpad x1') {
+        return makeAtlasPayload(
+          [
+            { id: 501, title: 'Lenovo ThinkPad X1 Carbon Gen 6', amount: 1500 },
+            { id: 502, title: 'Lenovo ThinkPad X1 Yoga', amount: 1700 },
+          ],
+          2,
+          false
+        );
+      }
+      return makeAtlasPayload([]);
+    });
+
+    const ctx = createOlxMcpServer({
+      authFilePath: path.join(tempDir, 'auth.json'),
+      enableKeepAlive: false,
+      httpClientConfig: { requester, baseRetryDelayMs: 0, maxRetries: 0 },
+    });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    await ctx.server.connect(sT);
+    const e2eClient = new Client({ name: 'int-batch-e2e', version: '1.0.0' });
+    await e2eClient.connect(cT);
+
+    try {
+      // search_listings with title_only: true, exclude_terms, and per_query_limit: 2
+      // thinkpad t480 matches 3 items (401, 404, 405) -> truncated by per_query_limit=2 => filtered_window
+      const advRes = await e2eClient.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['thinkpad t480', 'thinkpad x1'],
+          domain: 'olx.pl',
+          title_only: true,
+          exclude_terms: ['uszkodzony'],
+          per_query_limit: 2,
+          sort_by: 'price_asc',
+          limit: 4,
+        },
+      });
+      expect(advRes.isError).toBeFalsy();
+      const advPayload = JSON.parse(
+        (advRes.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+
+      expect(advPayload.listings.map((l) => l.id)).toEqual(['401', '404', '501', '502']);
+      expect(advPayload.returnedCount).toBe(4);
+      expect(advPayload.totalCount).toBe(5);
+      expect(advPayload.upstreamTotalCount).toBe(7);
+      expect(advPayload.totalCountScope).toBe('filtered_window');
+      expect(advPayload.queryBreakdown).toEqual([
+        { query: 'thinkpad t480', status: 'ok', upstreamTotalCount: 5, matchedCount: 3, returnedCount: 2 },
+        { query: 'thinkpad x1', status: 'ok', upstreamTotalCount: 2, matchedCount: 2, returnedCount: 2 },
+      ]);
+
+      // search_listings_basic with exclude_terms and per_query_limit: 5 (no truncation => filtered_exact)
+      const basicRes = await e2eClient.callTool({
+        name: 'search_listings_basic',
+        arguments: {
+          queries: ['thinkpad t480', 'thinkpad x1'],
+          domain: 'olx.pl',
+          exclude_terms: ['uszkodzony', 'etui'],
+          per_query_limit: 5,
+          sort_by: 'price_asc',
+          limit: 10,
+        },
+      });
+      expect(basicRes.isError).toBeFalsy();
+      const basicPayload = JSON.parse(
+        (basicRes.content as Array<{ text: string }>)[0]!.text
+      ) as BasicSearchResult;
+
+      expect(basicPayload.returnedCount).toBe(5);
+      expect(basicPayload.totalCount).toBe(5);
+      expect(basicPayload.upstreamTotalCount).toBe(7);
+      expect(basicPayload.totalCountScope).toBe('filtered_exact');
+      expect(basicPayload.queryBreakdown).toEqual([
+        { query: 'thinkpad t480', status: 'ok', upstreamTotalCount: 5, matchedCount: 3, returnedCount: 3 },
+        { query: 'thinkpad x1', status: 'ok', upstreamTotalCount: 2, matchedCount: 2, returnedCount: 2 },
+      ]);
+    } finally {
+      await e2eClient.close().catch(() => undefined);
+      await ctx.server.close().catch(() => undefined);
+      ctx.destroy();
+    }
+  });
+});
+
