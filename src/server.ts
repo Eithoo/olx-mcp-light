@@ -85,6 +85,7 @@ export function buildServerInstructions(toolMode: OlxToolMode, toolPrefix = ''):
       'No login required: ALL 2 exposed tools work publicly without authentication by default — call them directly:',
       `- ${prefix}search_listings_basic`,
       `- ${prefix}get_listing_details`,
+      `Batching tip: prefer one \`queries[]\` call (with \`per_query_limit\`) over parallel ${prefix}search_listings_basic calls.`,
     ].join('\n');
   }
 
@@ -94,6 +95,7 @@ export function buildServerInstructions(toolMode: OlxToolMode, toolPrefix = ''):
     '1. Public / No login required (default — call directly without `login_*`):',
     `- ${prefix}search_listings_basic, ${prefix}search_listings, ${prefix}get_listing_details, ${prefix}get_seller_listings`,
     `- ${prefix}check_health, ${prefix}get_auth_status`,
+    `- Batching & accuracy tip: prefer one \`queries[]\` call (with \`per_query_limit\`) over parallel search calls; for \`price_asc\`, add \`title_only: true\` and \`category\` to filter accessory noise.`,
     '',
     `2. Account / Requires login (OAuth session via \`${prefix}login_start\` / \`${prefix}login_complete\` or \`~/.olx/auth.json\` — Atlas v1 markets only):`,
     `- ${prefix}list_favorites, ${prefix}add_favorite, ${prefix}remove_favorite`,

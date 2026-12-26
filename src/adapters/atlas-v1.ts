@@ -17,7 +17,7 @@
 
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import type { OlxHttpClient, RawHttpResponse } from '../http/client.js';
-import { OlxApiError, OlxError, OlxWafError } from '../http/errors.js';
+import { OlxApiError, OlxAuthError, OlxError, OlxGeoBlockError, OlxWafError } from '../http/errors.js';
 import type {
   AtlasBreadcrumbsResponse,
   AtlasFriendlyLinkResponse,
@@ -39,6 +39,7 @@ import type {
   ResolvedLocationResult,
   SearchListingsParams,
   SortOption,
+  TotalCountScope,
 } from '../types/domain.js';
 import {
   convertPriceFilter,
@@ -728,42 +729,158 @@ export class AtlasV1Adapter implements OlxAdapter {
       pairedEntries = pairedEntries.filter(({ summary }) => allowedSummaries.has(summary));
     }
 
+    const matchedAfterFilterCount = pairedEntries.length;
+
     if (needsClientFiltering && pairedEntries.length > limit) {
       pairedEntries = pairedEntries.slice(0, limit);
     }
+    const slicedCount = pairedEntries.length;
 
+    let partial = false;
+    let wafError: Record<string, unknown> | undefined = undefined;
     let listings: Array<NormalizedListingSummary | NormalizedListingDetails>;
+
     if (params.includeDetails) {
-      const detailedResults: NormalizedListingDetails[] = [];
-      const batchSize = 5;
-      for (let i = 0; i < pairedEntries.length; i += batchSize) {
-        const batch = pairedEntries.slice(i, i + batchSize);
-        const resolvedBatch = await Promise.all(
-          batch.map(async ({ offer, isSponsored }) => {
-            if (offer.description !== undefined) {
-              return this.normalizeOfferDetails(offer, domain, isSponsored);
-            }
-            try {
-              const detailed = await this.getListingDetails(String(offer.id), domain);
-              return {
-                ...detailed,
-                isSponsoredSlot: isSponsored,
-                isPromoted: detailed.isPromoted || isSponsored,
-              };
-            } catch {
-              return this.normalizeOfferDetails(offer, domain, isSponsored);
-            }
-          })
-        );
-        detailedResults.push(...resolvedBatch);
+      const resolvedByIndex: Array<NormalizedListingDetails | undefined> = new Array(
+        pairedEntries.length
+      );
+
+      const resolveEntry = async (
+        entry: (typeof pairedEntries)[number]
+      ): Promise<
+        | { status: 'ok'; details: NormalizedListingDetails }
+        | { status: 'waf'; error: OlxWafError }
+      > => {
+        const { offer, isSponsored } = entry;
+        if (offer.description !== undefined) {
+          return {
+            status: 'ok',
+            details: this.normalizeOfferDetails(offer, domain, isSponsored),
+          };
+        }
+        try {
+          const detailed = await this.getListingDetails(String(offer.id), domain);
+          return {
+            status: 'ok',
+            details: {
+              ...detailed,
+              isSponsoredSlot: isSponsored,
+              isPromoted: detailed.isPromoted || isSponsored,
+            },
+          };
+        } catch (error) {
+          if (error instanceof OlxAuthError || error instanceof OlxGeoBlockError) {
+            throw error;
+          }
+          if (error instanceof OlxWafError) {
+            return { status: 'waf', error };
+          }
+          logger.warn(
+            `Failed to enrich Atlas offer ${offer.id} on ${domain}: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
+          return {
+            status: 'ok',
+            details: this.normalizeOfferDetails(offer, domain, isSponsored),
+          };
+        }
+      };
+
+      let probeIdx = -1;
+      if ((this.directOfferBlockedUntil.get(domain) ?? 0) <= Date.now()) {
+        probeIdx = pairedEntries.findIndex(({ offer }) => {
+          if (offer.description !== undefined) {
+            return false;
+          }
+          const cacheKey = buildOfferCacheKey(domain, offer.id);
+          return !this.offerCache.has(cacheKey) && !this.prerenderedDetailsCache.has(cacheKey);
+        });
       }
-      listings = detailedResults;
+
+      if (probeIdx !== -1) {
+        const probeOutcome = await resolveEntry(pairedEntries[probeIdx]!);
+        if (probeOutcome.status === 'waf') {
+          partial = true;
+          wafError = probeOutcome.error.toJSON();
+          for (let idx = 0; idx < probeIdx; idx++) {
+            const entry = pairedEntries[idx]!;
+            if (entry.offer.description !== undefined) {
+              resolvedByIndex[idx] = this.normalizeOfferDetails(
+                entry.offer,
+                domain,
+                entry.isSponsored
+              );
+            } else {
+              const cacheKey = buildOfferCacheKey(domain, entry.offer.id);
+              const cachedOffer = this.offerCache.get(cacheKey);
+              const cachedPrerendered = this.prerenderedDetailsCache.get(cacheKey);
+              if (cachedOffer) {
+                resolvedByIndex[idx] = this.normalizeOfferDetails(
+                  cachedOffer,
+                  domain,
+                  entry.isSponsored
+                );
+              } else if (cachedPrerendered) {
+                resolvedByIndex[idx] = {
+                  ...cachedPrerendered,
+                  isSponsoredSlot: entry.isSponsored,
+                  isPromoted: cachedPrerendered.isPromoted || entry.isSponsored,
+                };
+              }
+            }
+          }
+        } else {
+          resolvedByIndex[probeIdx] = probeOutcome.details;
+        }
+      }
+
+      if (!partial) {
+        const remainingIndices: number[] = [];
+        for (let idx = 0; idx < pairedEntries.length; idx++) {
+          if (idx !== probeIdx) {
+            remainingIndices.push(idx);
+          }
+        }
+
+        const batchSize = 5;
+        for (let i = 0; i < remainingIndices.length; i += batchSize) {
+          const batchIndices = remainingIndices.slice(i, i + batchSize);
+          const batchOutcomes = await Promise.all(
+            batchIndices.map(async (entryIdx) => ({
+              entryIdx,
+              outcome: await resolveEntry(pairedEntries[entryIdx]!),
+            }))
+          );
+
+          for (const { entryIdx, outcome } of batchOutcomes) {
+            if (outcome.status === 'ok') {
+              resolvedByIndex[entryIdx] = outcome.details;
+            } else if (!wafError) {
+              partial = true;
+              wafError = outcome.error.toJSON();
+            }
+          }
+
+          if (partial) {
+            break;
+          }
+        }
+      }
+
+      listings = pairedEntries.map(
+        (entry, idx) =>
+          resolvedByIndex[idx] ?? this.normalizeOfferDetails(entry.offer, domain, entry.isSponsored)
+      );
     } else {
       listings = pairedEntries.map(({ summary }) => summary);
     }
 
+    let postEnrichmentDropped = 0;
     if (needsPricePostFilter) {
+      const prePostEnrichmentCount = listings.length;
       listings = filterListingsByConvertedPrice(listings, priceFilter);
+      postEnrichmentDropped = prePostEnrichmentCount - listings.length;
     }
 
     if (priceFilter) {
@@ -783,16 +900,45 @@ export class AtlasV1Adapter implements OlxAdapter {
       }));
     }
 
-    const totalCount =
+    const clientSideFiltered = Boolean(
+      params.excludePromoted ||
+        (params.titleOnly && params.query?.trim()) ||
+        needsPricePostFilter
+    );
+    const rawUpstreamTotalCount =
       response.metadata?.visible_total_count ??
       response.metadata?.total_elements ??
-      listings.length;
+      offers.length;
+    const hasMoreUpstream =
+      response.links !== undefined
+        ? Boolean(response.links.next?.href) && offers.length > 0
+        : rawUpstreamTotalCount > offset + offers.length && offers.length > 0;
+    const upstreamTotalCount = Math.max(rawUpstreamTotalCount, offers.length);
+    const totalCount = clientSideFiltered
+      ? Math.max(listings.length, matchedAfterFilterCount - postEnrichmentDropped)
+      : response.metadata?.visible_total_count ??
+        response.metadata?.total_elements ??
+        listings.length;
+    const totalCountScope: TotalCountScope | undefined = clientSideFiltered
+      ? !partial &&
+        offset === 0 &&
+        !hasMoreUpstream &&
+        !(postEnrichmentDropped > 0 && matchedAfterFilterCount > slicedCount)
+        ? 'filtered_exact'
+        : 'filtered_window'
+      : undefined;
 
     return {
       platform: 'olx',
       domain,
       query: params.query,
       totalCount,
+      ...(clientSideFiltered
+        ? {
+            upstreamTotalCount,
+            totalCountScope,
+          }
+        : {}),
       returnedCount: listings.length,
       offset,
       limit,
@@ -800,6 +946,8 @@ export class AtlasV1Adapter implements OlxAdapter {
       resolvedCityId,
       resolvedRegionId,
       ...(priceFilter ? { priceFilter } : {}),
+      ...(partial ? { partial: true } : {}),
+      ...(wafError ? { wafError } : {}),
       listings,
     };
   }
@@ -846,7 +994,14 @@ export class AtlasV1Adapter implements OlxAdapter {
           this.locationCache.set(cacheKey, result);
           return result;
         }
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof OlxWafError ||
+          error instanceof OlxGeoBlockError ||
+          error instanceof OlxAuthError
+        ) {
+          throw error;
+        }
         // Fall through to offer-based location discovery
       }
     }
@@ -894,7 +1049,14 @@ export class AtlasV1Adapter implements OlxAdapter {
         this.locationCache.set(cacheKey, result);
         return result;
       }
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof OlxWafError ||
+        error instanceof OlxGeoBlockError ||
+        error instanceof OlxAuthError
+      ) {
+        throw error;
+      }
       // Ignore fallback discovery failure and return empty object
     }
 
@@ -936,7 +1098,14 @@ export class AtlasV1Adapter implements OlxAdapter {
           this.categoryCache.set(cacheKey, friendly.data.category_id);
           return friendly.data.category_id;
         }
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof OlxWafError ||
+          error instanceof OlxGeoBlockError ||
+          error instanceof OlxAuthError
+        ) {
+          throw error;
+        }
         // Fall through to search-categories metadata lookup
       }
     }
@@ -977,7 +1146,14 @@ export class AtlasV1Adapter implements OlxAdapter {
         this.categoryCache.set(cacheKey, mostSpecific.id);
         return mostSpecific.id;
       }
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof OlxWafError ||
+        error instanceof OlxGeoBlockError ||
+        error instanceof OlxAuthError
+      ) {
+        throw error;
+      }
       // Ignore fallback discovery failure
     }
 
@@ -1036,7 +1212,14 @@ export class AtlasV1Adapter implements OlxAdapter {
           };
           this.breadcrumbCache.set(cacheKey, suggestion);
           return suggestion;
-        } catch {
+        } catch (error) {
+          if (
+            error instanceof OlxWafError ||
+            error instanceof OlxGeoBlockError ||
+            error instanceof OlxAuthError
+          ) {
+            throw error;
+          }
           return {
             id: cat.id,
             count: cat.count,
@@ -1075,6 +1258,7 @@ export class AtlasV1Adapter implements OlxAdapter {
           url: directUrl,
           method: 'GET',
           domain: resolvedDomain,
+          skipWafBreakerTrip: true,
         });
 
         if (!response.data) {
@@ -1197,6 +1381,14 @@ export class AtlasV1Adapter implements OlxAdapter {
         404,
         directUrl
       );
+    }
+
+    if (
+      searchFallbackError instanceof OlxAuthError ||
+      searchFallbackError instanceof OlxGeoBlockError ||
+      searchFallbackError instanceof OlxWafError
+    ) {
+      throw searchFallbackError;
     }
 
     throw wafError ?? searchFallbackError;
