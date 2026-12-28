@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
-  isSupportedDomain,
+  resolveSingleDomain,
   SUPPORTED_DOMAINS,
   type OlxDomain,
 } from './config/domains.js';
@@ -94,11 +94,14 @@ function parseStrictToolMode(rawValue: string): OlxToolMode | null {
 }
 
 function parseStrictDomain(rawValue: string): OlxDomain | null {
-  const normalized = rawValue.trim().toLowerCase();
-  if (isSupportedDomain(normalized)) {
-    return normalized;
+  if (rawValue.trim() === '') {
+    return null;
   }
-  return null;
+  try {
+    return resolveSingleDomain(rawValue);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -205,6 +208,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
         args.unknownOptions = [];
       }
       args.unknownOptions.push(arg);
+    } else {
+      addValidationError(args, `Unexpected positional argument '${arg}'.`);
     }
   }
 
@@ -246,10 +251,11 @@ export function formatHelpText(): string {
     '  OLX_KEEPALIVE_INTERVAL_MS     Optional proactive refresh timer interval in ms (min: 900000)',
     '  OLX_PROXY_URL                 HTTP/HTTPS/SOCKS proxy URL (e.g. http://127.0.0.1:8080)',
     '  OLX_LOG_LEVEL                 Logging verbosity (\'debug\', \'info\', \'warn\', \'error\', \'silent\')',
-    '  OLX_HTTP_TIMEOUT_MS           HTTP request timeout in milliseconds (default: 15000)',
+    '  OLX_HTTP_TIMEOUT_MS           HTTP request timeout in ms (1000-120000, default: 15000)',
     '  OLX_MIN_REQUEST_INTERVAL_MS   Min per-host delay between requests in ms (default: 0, >0 serializes)',
     '  OLX_MAX_REQUESTS_PER_MINUTE   Max requests per host per rolling 60s window (default: 60, 0 disables)',
     '  OLX_WAF_COOLDOWN_MS           Max WAF circuit-breaker cooldown cap in ms (default: 300000)',
+    '  OLX_EXCHANGE_RATES_JSON       Optional JSON map of currency rates per 1 PLN',
     '',
     'AVAILABLE MCP TOOLS:',
     '  Full mode (15 tools):',
