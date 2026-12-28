@@ -792,5 +792,133 @@ describe('Milestones 3 & 4: Keyword Filtering & Currency Normalization', () => {
         expect(item.convertedAmount!).toBeGreaterThan(0);
       }
     });
+
+    it('matches exclude_terms against raw upstream description in search_listings_basic and default search_listings while omitting description from summaries', async () => {
+      const mockPayload = {
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              id: 2001,
+              title: 'ThinkPad T14 Clean',
+              url: 'https://www.olx.pl/d/oferta/item-2001.html',
+              created_time: '2026-10-30T12:00:00+02:00',
+              description: '<p>Fully working, zero issues</p>',
+              photos: [],
+              params: [{ key: 'price', value: { value: 1500, currency: 'PLN', label: '1500 zł' } }],
+              location: { city: { name: 'Warszawa' } },
+            },
+            {
+              id: 2002,
+              title: 'ThinkPad T14 Great Deal',
+              url: 'https://www.olx.pl/d/oferta/item-2002.html',
+              created_time: '2026-10-30T12:00:00+02:00',
+              description: '<p>Uwaga: uszkodzona płyta główna</p>',
+              photos: [],
+              params: [{ key: 'price', value: { value: 500, currency: 'PLN', label: '500 zł' } }],
+              location: { city: { name: 'Warszawa' } },
+            },
+          ],
+          metadata: { total_elements: 2, visible_total_count: 2 },
+          links: {},
+        }),
+      };
+
+      mockRequester.mockResolvedValueOnce(mockPayload);
+      const basicRes = await client.callTool({
+        name: 'search_listings_basic',
+        arguments: {
+          query: 'thinkpad',
+          domain: 'olx.pl',
+          exclude_terms: ['uszkodzona'],
+        },
+      });
+      expect(basicRes.isError).toBeFalsy();
+      const basicParsed = JSON.parse(
+        (basicRes.content as McpTextContent[])[0]!.text
+      ) as BasicSearchResult;
+      expect(basicParsed.listings.map((l) => l.id)).toEqual(['2001']);
+      expect('description' in basicParsed.listings[0]!).toBe(false);
+
+      mockRequester.mockResolvedValueOnce(mockPayload);
+      const defaultRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          query: 'thinkpad',
+          domain: 'olx.pl',
+          exclude_terms: ['uszkodzona'],
+        },
+      });
+      expect(defaultRes.isError).toBeFalsy();
+      const defaultParsed = JSON.parse(
+        (defaultRes.content as McpTextContent[])[0]!.text
+      ) as NormalizedSearchResult;
+      expect(defaultParsed.listings.map((l) => l.id)).toEqual(['2001']);
+      expect('description' in defaultParsed.listings[0]!).toBe(false);
+    });
+
+    it('preserves adapter totalCount and filtered_exact scope in single-domain pipeline when only exclude_terms and price bounds ran', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              id: 3001,
+              title: 'ThinkPad T480 A',
+              url: 'https://www.olx.pl/d/oferta/3001.html',
+              description: '<p>Good condition</p>',
+              params: [{ key: 'price', value: { value: 90, currency: 'EUR', label: '90 €' } }],
+            },
+            {
+              id: 3002,
+              title: 'ThinkPad T480 B',
+              url: 'https://www.olx.pl/d/oferta/3002.html',
+              description: '<p>Good condition</p>',
+              params: [{ key: 'price', value: { value: 91, currency: 'EUR', label: '91 €' } }],
+            },
+            {
+              id: 3003,
+              title: 'ThinkPad T480 C',
+              url: 'https://www.olx.pl/d/oferta/3003.html',
+              description: '<p>Good condition</p>',
+              params: [{ key: 'price', value: { value: 92, currency: 'EUR', label: '92 €' } }],
+            },
+            {
+              id: 3004,
+              title: 'ThinkPad T480 D',
+              url: 'https://www.olx.pl/d/oferta/3004.html',
+              description: '<p>This unit is broken</p>',
+              params: [{ key: 'price', value: { value: 85, currency: 'EUR', label: '85 €' } }],
+            },
+          ],
+          metadata: { visible_total_count: 4, total_elements: 4 },
+          links: {},
+        }),
+      });
+
+      const res = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          query: 'thinkpad',
+          domain: 'olx.pt',
+          currency: 'PLN',
+          max_price: 400,
+          exclude_terms: ['broken'],
+          limit: 2,
+        },
+      });
+      expect(res.isError).toBeFalsy();
+      const parsed = JSON.parse(
+        (res.content as McpTextContent[])[0]!.text
+      ) as NormalizedSearchResult;
+
+      // 3 items matched after adapter-level exclude_terms + converted price bounds, sliced to limit=2
+      expect(parsed.returnedCount).toBe(2);
+      expect(parsed.totalCount).toBe(3);
+      expect(parsed.upstreamTotalCount).toBe(4);
+      expect(parsed.totalCountScope).toBe('filtered_exact');
+    });
   });
 });

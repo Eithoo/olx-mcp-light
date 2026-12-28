@@ -255,6 +255,28 @@ export function convertPrice(
 }
 
 /**
+ * Converts a price amount from `fromCurrency` to `toCurrency`, rounding down (`Math.floor`)
+ * when currencies differ. Used for lower-bound upstream price filters so valid foreign-currency
+ * listings are not excluded prior to exact client-side post-filtering.
+ */
+export function convertPriceFloor(
+  amount: number,
+  fromCurrency: string,
+  toCurrency: string,
+  customRatesFromPln?: Readonly<Partial<Record<string, number>>>
+): number {
+  const cleanConverted = convertPriceExact(amount, fromCurrency, toCurrency, customRatesFromPln);
+  const fromCode = fromCurrency.trim().toUpperCase();
+  const toCode = toCurrency.trim().toUpperCase();
+
+  if (fromCode === toCode || amount === 0) {
+    return cleanConverted;
+  }
+
+  return Math.max(0, Math.floor(cleanConverted));
+}
+
+/**
  * Post-filters listings whose upstream query used a ceiling-rounded foreign currency bound
  * so items exceeding the exact `originalMaxPrice` or falling below `originalMinPrice`
  * (e.g. 400 PLN -> ceil(93.2)=94 EUR where 94 EUR ≈ 403.43 PLN) are excluded.
@@ -371,7 +393,7 @@ export function convertPriceFilter(
   const isConverted = normalizedSource !== normalizedTarget;
   const effectiveMinPrice =
     minPrice !== undefined
-      ? convertPrice(minPrice, normalizedSource, normalizedTarget, customRatesFromPln)
+      ? convertPriceFloor(minPrice, normalizedSource, normalizedTarget, customRatesFromPln)
       : undefined;
   const effectiveMaxPrice =
     maxPrice !== undefined

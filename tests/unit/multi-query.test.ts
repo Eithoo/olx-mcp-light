@@ -38,7 +38,11 @@ import {
   getListingCompositeKey,
   resolveSearchQueries,
 } from '../../src/tools/search.tools.js';
-import type { BasicSearchResult, NormalizedSearchResult } from '../../src/types/domain.js';
+import type {
+  BasicSearchResult,
+  NormalizedMultiSearchResult,
+  NormalizedSearchResult,
+} from '../../src/types/domain.js';
 
 interface McpTextContent {
   type: string;
@@ -606,6 +610,149 @@ describe('Multi-Query Batching & Deduplication (Milestone 2)', () => {
 
       expect(response.isError).toBeFalsy();
       expect(mockRequester).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // =========================================================================
+  // 6. MULTI-QUERY PAGINATION WITH offset > 0
+  // =========================================================================
+  describe('Multi-Query Pagination with offset > 0', () => {
+    it('fetches from upstream offset 0 and slices consolidated sorted results without skipping items (single-domain price_asc & relevance)', async () => {
+      mockRequester.mockImplementation(async (opts) => {
+        const sp = opts.searchParams as Record<string, unknown> | undefined;
+        expect(sp?.offset).toBe(0);
+        const q = String(sp?.query ?? '');
+        if (q === 'alpha') {
+          return createAtlasMockOffers([
+            { id: 100, title: 'Shared 100', amount: 100 },
+            { id: 101, title: 'Alpha 200', amount: 200 },
+            { id: 102, title: 'Alpha 300', amount: 300 },
+            { id: 103, title: 'Alpha 400', amount: 400 },
+          ]);
+        }
+        return createAtlasMockOffers([
+          { id: 100, title: 'Shared 100', amount: 100 },
+          { id: 201, title: 'Beta 150', amount: 150 },
+          { id: 202, title: 'Beta 250', amount: 250 },
+          { id: 203, title: 'Beta 350', amount: 350 },
+        ]);
+      });
+
+      // Capped per_query_limit=3: alpha -> [100, 101, 102], beta -> [100, 201, 202]
+      // Dedupe keeps 100 under alpha; price_asc sort -> [100(100), 201(150), 101(200), 202(250), 102(300)]
+      // Slice(offset=2, limit=2) -> [101, 202]
+      const priceRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          domain: 'olx.pl',
+          per_query_limit: 3,
+          sort_by: 'price_asc',
+          offset: 2,
+          limit: 2,
+        },
+      });
+      expect(priceRes.isError).toBeFalsy();
+      const priceBody = JSON.parse(
+        (priceRes.content as McpTextContent[])[0]!.text
+      ) as NormalizedSearchResult;
+      expect(priceBody.offset).toBe(2);
+      expect(priceBody.limit).toBe(2);
+      expect(priceBody.returnedCount).toBe(2);
+      expect(priceBody.listings.map((l) => l.id)).toEqual(['101', '202']);
+      expect(priceBody.queryBreakdown).toEqual([
+        { query: 'alpha', status: 'ok', upstreamTotalCount: 4, matchedCount: 4, returnedCount: 1 },
+        { query: 'beta', status: 'ok', upstreamTotalCount: 4, matchedCount: 4, returnedCount: 1 },
+      ]);
+
+      // Under relevance: interleaved & deduped [100(alpha), 101(alpha), 201(beta), 102(alpha), 202(beta)]
+      // Slice(offset=1, limit=3) -> [101, 201, 102]
+      const relRes = await client.callTool({
+        name: 'search_listings_basic',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          domain: 'olx.pl',
+          per_query_limit: 3,
+          sort_by: 'relevance',
+          offset: 1,
+          limit: 3,
+        },
+      });
+      expect(relRes.isError).toBeFalsy();
+      const relBody = JSON.parse(
+        (relRes.content as McpTextContent[])[0]!.text
+      ) as BasicSearchResult;
+      expect(relBody.listings.map((l) => l.id)).toEqual(['101', '201', '102']);
+      expect(relBody.returnedCount).toBe(3);
+      expect(relBody.queryBreakdown).toEqual([
+        { query: 'alpha', status: 'ok', upstreamTotalCount: 4, matchedCount: 4, returnedCount: 2 },
+        { query: 'beta', status: 'ok', upstreamTotalCount: 4, matchedCount: 4, returnedCount: 1 },
+      ]);
+    });
+
+    it('supports offset > 0 in multi-domain multi-query searches and downgrades totalCountScope past the 50-item ceiling', async () => {
+      mockRequester.mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        const sp = opts.searchParams as Record<string, unknown> | undefined;
+        expect(sp?.offset).toBe(0);
+        const q = String(sp?.query ?? '');
+        if (url.includes('olx.pl')) {
+          return createAtlasMockOffers(
+            q === 'q1'
+              ? [{ id: 11, title: 'PL Q1', amount: 100 }]
+              : [{ id: 12, title: 'PL Q2', amount: 300 }]
+          );
+        }
+        return createAtlasMockOffers(
+          q === 'q1'
+            ? [{ id: 21, title: 'RO Q1', amount: 200, url: 'https://www.olx.ro/d/oferta/21-ID21.html' }]
+            : [{ id: 22, title: 'RO Q2', amount: 400, url: 'https://www.olx.ro/d/oferta/22-ID22.html' }]
+        );
+      });
+
+      // price_asc sorted across domains: [11(PL,100), 21(RO,200), 12(PL,300), 22(RO,400)]
+      // Slice(offset=1, limit=2) -> [21(RO), 12(PL)]
+      const multiRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['q1', 'q2'],
+          domains: ['olx.pl', 'olx.ro'],
+          currency: 'PLN',
+          sort_by: 'price_asc',
+          offset: 1,
+          limit: 2,
+        },
+      });
+      expect(multiRes.isError).toBeFalsy();
+      const multiBody = JSON.parse(
+        (multiRes.content as McpTextContent[])[0]!.text
+      ) as NormalizedMultiSearchResult;
+      expect(multiBody.returnedCount).toBe(2);
+      expect(multiBody.listings.map((l) => l.id)).toEqual(['21', '12']);
+      expect(multiBody.resultsByDomain['olx.pl']?.listings).toBeUndefined();
+      expect(multiBody.resultsByDomain['olx.ro']?.listings).toBeUndefined();
+      expect(multiBody.resultsByDomain['olx.pl']?.listingIds).toEqual(['12']);
+      expect(multiBody.resultsByDomain['olx.ro']?.listingIds).toEqual(['21']);
+      expect(multiBody.resultsByDomain['olx.pl']?.returnedCount).toBe(1);
+      expect(multiBody.resultsByDomain['olx.ro']?.returnedCount).toBe(1);
+
+      // When offset + limit > 50 with active exclude_terms, totalCountScope is downgraded to filtered_window
+      const overCeilingRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['q1', 'q2'],
+          domains: ['olx.pl', 'olx.ro'],
+          exclude_terms: ['broken'],
+          offset: 45,
+          limit: 10,
+        },
+      });
+      expect(overCeilingRes.isError).toBeFalsy();
+      const overBody = JSON.parse(
+        (overCeilingRes.content as McpTextContent[])[0]!.text
+      ) as NormalizedMultiSearchResult;
+      expect(overBody.totalCountScope).toBe('filtered_window');
+      expect(overBody.resultsByDomain['olx.pl']?.totalCountScope).toBe('filtered_window');
     });
   });
 });

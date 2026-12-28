@@ -188,14 +188,25 @@ export class AdapterRegistry {
     }
 
     const comparisonCurrency = effectiveCurrency ?? normalizeCurrencyCode(fallbackCurrency);
+    const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
+    const offset = Math.max(params.offset ?? 0, 0);
+    const perDomainLimit = offset > 0 ? Math.min(50, offset + limit) : limit;
+    const {
+      domains: _domains,
+      defaultDomain: _defaultDomain,
+      skipFinalSlice,
+      ...adapterBaseParams
+    } = params;
 
     const settled = await Promise.allSettled(
       targetDomains.map(async (domain) => {
         const adapter = this.getAdapter(domain);
         const result = await adapter.searchListings({
-          ...params,
+          ...adapterBaseParams,
           domain,
           currency: effectiveCurrency,
+          limit: perDomainLimit,
+          offset: 0,
         });
         return { domain, result };
       })
@@ -304,6 +315,28 @@ export class AdapterRegistry {
       params.sortBy ?? 'newest',
       comparisonCurrency
     );
+    const finalListings = skipFinalSlice
+      ? mergedListings
+      : mergedListings.slice(offset, offset + limit);
+
+    if (!skipFinalSlice) {
+      const idsByDomain = new Map<OlxDomain, string[]>();
+      for (const listing of finalListings) {
+        const list = idsByDomain.get(listing.domain) ?? [];
+        list.push(listing.id);
+        idsByDomain.set(listing.domain, list);
+      }
+      for (const domain of succeededDomains) {
+        const summary = resultsByDomain[domain];
+        if (!summary) {
+          continue;
+        }
+        const domainIds = idsByDomain.get(domain) ?? [];
+        delete summary.listings;
+        summary.listingIds = domainIds;
+        summary.returnedCount = domainIds.length;
+      }
+    }
 
     const totalCountScope: TotalCountScope | undefined = anyClientFiltered
       ? partial || hasWindowScope || succeededDomains.length === 0
@@ -328,11 +361,11 @@ export class AdapterRegistry {
             totalCountScope,
           }
         : {}),
-      returnedCount: mergedListings.length,
+      returnedCount: finalListings.length,
       ...(partial ? { partial: true } : {}),
       ...(wafError ? { wafError } : {}),
       resultsByDomain,
-      listings: mergedListings,
+      listings: finalListings,
     };
   }
 

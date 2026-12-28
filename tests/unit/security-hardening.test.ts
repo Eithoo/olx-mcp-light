@@ -268,6 +268,132 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
       const [, readResult] = await Promise.all([writePromise, readPromise]);
       expect(readResult?.accessToken).toBe('serialized-token-v1');
     });
+
+    it('logs warning without secrets on SyntaxError, backs up to .corrupt.<ts> (0o600) on next save(), and resets pendingCorruptBackup on valid, non-object, empty, or ENOENT loads', async () => {
+      const originalLogLevel = process.env.OLX_LOG_LEVEL;
+      process.env.OLX_LOG_LEVEL = 'warn';
+      const stderrChunks: string[] = [];
+      const stderrSpy = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(((chunk: string | Uint8Array) => {
+          stderrChunks.push(
+            typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+          );
+          return true;
+        }) as typeof process.stderr.write);
+
+      try {
+        const corruptPayload =
+          '{"tokens":{"olx.pl":{"accessToken":"CORRUPT_ACCESS_SECRET_999"';
+        await fs.writeFile(authPath, corruptPayload, 'utf-8');
+
+        const loaded = await authStorage.load();
+        expect(loaded).toEqual({ version: 1, tokens: {}, pendingPkce: {} });
+
+        const stderrOutput = stderrChunks.join('');
+        expect(stderrOutput).toContain(
+          'Failed to parse auth storage JSON; backing up before next write'
+        );
+        expect(stderrOutput).not.toContain('CORRUPT_ACCESS_SECRET_999');
+
+        // Backup is created when save() overwrites corrupt auth.json
+        await authStorage.save({
+          version: 1,
+          tokens: {
+            'olx.pl': {
+              domain: 'olx.pl',
+              accessToken: 'recovered-access',
+              tokenType: 'Bearer',
+              expiresAt: Date.now() + 3_600_000,
+              obtainedAt: Date.now(),
+            },
+          },
+          pendingPkce: {},
+        });
+
+        const entriesAfterFirstSave = await fs.readdir(tempDir);
+        const backupFiles = entriesAfterFirstSave.filter((name) =>
+          name.startsWith('auth.json.corrupt.')
+        );
+        expect(backupFiles).toHaveLength(1);
+        const backupPath = path.join(tempDir, backupFiles[0]!);
+        expect(await fs.readFile(backupPath, 'utf-8')).toBe(corruptPayload);
+        if (process.platform !== 'win32') {
+          const stat = await fs.stat(backupPath);
+          expect(stat.mode & 0o777).toBe(0o600);
+        }
+
+        // Subsequent save() does NOT create another .corrupt.* backup
+        await authStorage.save({ version: 1, tokens: {}, pendingPkce: {} });
+        const entriesAfterSecondSave = await fs.readdir(tempDir);
+        expect(
+          entriesAfterSecondSave.filter((name) => name.startsWith('auth.json.corrupt.'))
+        ).toHaveLength(1);
+
+        // Non-object JSON ('null', '[]', '123'), valid object JSON, empty file, and ENOENT reset pendingCorruptBackup
+        const resetScenarios: Array<{
+          label: string;
+          setup: (targetPath: string) => Promise<void>;
+        }> = [
+          {
+            label: 'null-json',
+            setup: async (targetPath) => fs.writeFile(targetPath, 'null', 'utf-8'),
+          },
+          {
+            label: 'array-json',
+            setup: async (targetPath) => fs.writeFile(targetPath, '[]', 'utf-8'),
+          },
+          {
+            label: 'primitive-json',
+            setup: async (targetPath) => fs.writeFile(targetPath, '"scalar"', 'utf-8'),
+          },
+          {
+            label: 'valid-object-json',
+            setup: async (targetPath) =>
+              fs.writeFile(
+                targetPath,
+                JSON.stringify({ version: 1, tokens: {}, pendingPkce: {} }),
+                'utf-8'
+              ),
+          },
+          {
+            label: 'empty-whitespace',
+            setup: async (targetPath) => fs.writeFile(targetPath, '   \n\t ', 'utf-8'),
+          },
+          {
+            label: 'enoent',
+            setup: async (targetPath) => fs.rm(targetPath, { force: true }),
+          },
+        ];
+
+        for (const scenario of resetScenarios) {
+          const resetPath = path.join(tempDir, `reset-${scenario.label}.json`);
+          const resetStorage = new AuthStorage(resetPath);
+          await fs.writeFile(resetPath, '{broken_json', 'utf-8');
+          await resetStorage.load();
+
+          await scenario.setup(resetPath);
+          expect(await resetStorage.load()).toMatchObject({
+            version: 1,
+            tokens: {},
+            pendingPkce: {},
+          });
+
+          await resetStorage.save({ version: 1, tokens: {}, pendingPkce: {} });
+          const files = await fs.readdir(tempDir);
+          expect(
+            files.filter((name) => name.startsWith(`reset-${scenario.label}.json.corrupt.`))
+          ).toEqual([]);
+        }
+      } finally {
+        stderrSpy.mockRestore();
+        if (originalLogLevel === undefined) {
+          delete process.env.OLX_LOG_LEVEL;
+        } else {
+          process.env.OLX_LOG_LEVEL = originalLogLevel;
+        }
+      }
+    });
   });
 
   describe('Proxy Credential Redaction in HTTP Errors & Logs', () => {

@@ -55,6 +55,11 @@ import {
 export const DEFAULT_MULTI_QUERY_DELAY_MS = 150;
 
 /**
+ * Maximum items requested per sub-query in a single-pass multi-query search, aligned with OLX's 50-item page cap.
+ */
+export const MAX_MULTI_QUERY_SUB_FETCH = 50;
+
+/**
  * Promise-based delay helper for controlled sub-request pacing.
  */
 export function delay(ms: number): Promise<void> {
@@ -319,6 +324,37 @@ function isSubQueryResultExact(
   );
 }
 
+function computeSubQueryFetchLimit(
+  limit: number,
+  offset: number,
+  fetchLimit: number,
+  perQueryLimit: number | undefined,
+  hasKeywordFilters: boolean,
+  includeDetails: boolean | undefined
+): number {
+  if (offset > 0) {
+    if (perQueryLimit !== undefined && !hasKeywordFilters) {
+      return !includeDetails
+        ? Math.min(MAX_MULTI_QUERY_SUB_FETCH, Math.max(offset + limit, perQueryLimit))
+        : Math.min(MAX_MULTI_QUERY_SUB_FETCH, offset + limit, perQueryLimit);
+    }
+    if (perQueryLimit !== undefined && hasKeywordFilters) {
+      return Math.min(
+        MAX_MULTI_QUERY_SUB_FETCH,
+        Math.max((offset + limit) * 2, perQueryLimit * 2, 20)
+      );
+    }
+    return Math.min(
+      MAX_MULTI_QUERY_SUB_FETCH,
+      hasKeywordFilters ? Math.max((offset + limit) * 2, 20) : offset + limit
+    );
+  }
+
+  return includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
+    ? Math.min(fetchLimit, perQueryLimit)
+    : fetchLimit;
+}
+
 interface SingleDomainPipelineOptions {
   resolvedDomain: OlxDomain;
   rawQuery?: string;
@@ -352,11 +388,12 @@ async function executeSingleDomainSearchPipeline(
   } = options;
 
   const adapter = adapterRegistry.getAdapter(resolvedDomain);
-  const hasKeywordFilters = Boolean(
-    excludeTerms?.some((t) => t.trim().length > 0) ||
-      requireAllTerms?.some((t) => t.trim().length > 0)
-  );
-  const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
+  const hasExcludeTerms = Boolean(excludeTerms?.some((t) => t.trim().length > 0));
+  const hasRequireAllTerms = Boolean(requireAllTerms?.some((t) => t.trim().length > 0));
+  const hasKeywordFilters = hasExcludeTerms || hasRequireAllTerms;
+  const fetchLimit = hasKeywordFilters
+    ? Math.min(MAX_MULTI_QUERY_SUB_FETCH, Math.max(limit * 2, 20))
+    : limit;
 
   if (searchQueries.length <= 1) {
     const single = await adapter.searchListings({
@@ -366,16 +403,12 @@ async function executeSingleDomainSearchPipeline(
       offset,
       sortBy,
       limit: fetchLimit,
+      ...(hasExcludeTerms ? { excludeTerms } : {}),
     });
 
-    let filtered = filterListingKeywords(single.listings, {
-      excludeTerms,
-      requireAllTerms,
-    });
-    filtered = applyCurrencyNormalizationToListings(filtered, currency);
-    const sliced = filtered.slice(0, limit);
-
-    if (!hasKeywordFilters) {
+    if (!hasRequireAllTerms) {
+      const normalized = applyCurrencyNormalizationToListings(single.listings, currency);
+      const sliced = normalized.slice(0, limit);
       return {
         ...single,
         listings: sliced,
@@ -383,6 +416,13 @@ async function executeSingleDomainSearchPipeline(
         limit,
       };
     }
+
+    let filtered = filterListingKeywords(single.listings, {
+      excludeTerms,
+      requireAllTerms,
+    });
+    filtered = applyCurrencyNormalizationToListings(filtered, currency);
+    const sliced = filtered.slice(0, limit);
 
     const totalCountScope: TotalCountScope = isSubQueryResultExact(single, offset, fetchLimit)
       ? 'filtered_exact'
@@ -399,10 +439,14 @@ async function executeSingleDomainSearchPipeline(
     };
   }
 
-  const subQueryFetchLimit =
-    baseParams.includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
-      ? Math.min(fetchLimit, perQueryLimit)
-      : fetchLimit;
+  const subQueryFetchLimit = computeSubQueryFetchLimit(
+    limit,
+    offset,
+    fetchLimit,
+    perQueryLimit,
+    hasKeywordFilters,
+    baseParams.includeDetails
+  );
 
   interface CompletedSingleSubQuery extends BucketMergeEntry {
     query: string;
@@ -429,15 +473,18 @@ async function executeSingleDomainSearchPipeline(
         ...baseParams,
         query: currentQuery,
         domain: resolvedDomain,
-        offset,
+        offset: 0,
         sortBy,
         limit: subQueryFetchLimit,
+        ...(hasExcludeTerms ? { excludeTerms } : {}),
       });
 
-      const keywordFiltered = filterListingKeywords(subResult.listings, {
-        excludeTerms,
-        requireAllTerms,
-      });
+      const keywordFiltered = hasRequireAllTerms
+        ? filterListingKeywords(subResult.listings, {
+            excludeTerms,
+            requireAllTerms,
+          })
+        : subResult.listings;
       const normalized = applyCurrencyNormalizationToListings(keywordFiltered, currency);
       const bucketSorted =
         perQueryLimit !== undefined
@@ -463,7 +510,7 @@ async function executeSingleDomainSearchPipeline(
         status: 'ok',
         upstreamTotalCount: subResult.upstreamTotalCount ?? subResult.totalCount,
         matchedCount:
-          !hasKeywordFilters && subResult.totalCountScope !== undefined
+          !hasRequireAllTerms && subResult.totalCountScope !== undefined
             ? subResult.totalCount
             : normalized.length,
         returnedCount: 0,
@@ -520,7 +567,7 @@ async function executeSingleDomainSearchPipeline(
     resolvedDomain
   );
   const sorted = sortListingItems(deduplicated, sortBy, currency);
-  const sliced = sorted.slice(0, limit);
+  const sliced = sorted.slice(offset, offset + limit);
 
   for (const item of sliced) {
     const key = getListingCompositeKey(item, resolvedDomain);
@@ -574,7 +621,8 @@ async function executeSingleDomainSearchPipeline(
   const allSubQueriesExact =
     !partial &&
     !anyTruncatedByPerQueryLimit &&
-    completedEntries.every((entry) => isSubQueryResultExact(entry.result, offset, subQueryFetchLimit));
+    offset + limit <= MAX_MULTI_QUERY_SUB_FETCH &&
+    completedEntries.every((entry) => isSubQueryResultExact(entry.result, 0, subQueryFetchLimit));
 
   const resolvedCategoryId = completedEntries.find(
     (e) => e.result.resolvedCategoryId !== undefined
@@ -664,33 +712,49 @@ async function executeMultiDomainSearchPipeline(
       ? resolveSingleDomain(domainInput)
       : DEFAULT_DOMAIN;
 
-  const hasKeywordFilters = Boolean(
-    excludeTerms?.some((t) => t.trim().length > 0) ||
-      requireAllTerms?.some((t) => t.trim().length > 0)
-  );
-  const fetchLimit = hasKeywordFilters ? Math.min(50, Math.max(limit * 2, 20)) : limit;
+  const hasExcludeTerms = Boolean(excludeTerms?.some((t) => t.trim().length > 0));
+  const hasRequireAllTerms = Boolean(requireAllTerms?.some((t) => t.trim().length > 0));
+  const hasKeywordFilters = hasExcludeTerms || hasRequireAllTerms;
+  const fetchLimit = hasKeywordFilters
+    ? Math.min(MAX_MULTI_QUERY_SUB_FETCH, Math.max(limit * 2, 20))
+    : limit;
 
   if (searchQueries.length <= 1) {
+    const singleQueryFetchLimit = Math.min(
+      MAX_MULTI_QUERY_SUB_FETCH,
+      Math.max(offset + limit, fetchLimit)
+    );
     const multiResult = await adapterRegistry.searchMultiRegion({
       ...baseParams,
       domains: domainsInput ?? domainInput,
       defaultDomain: fallbackDomain,
       query: searchQueries[0] ?? rawQuery,
-      limit: fetchLimit,
-      offset,
+      limit: singleQueryFetchLimit,
+      offset: 0,
       sortBy,
       currency,
+      skipFinalSlice: true,
+      ...(hasExcludeTerms ? { excludeTerms } : {}),
     });
 
-    let filteredListings = filterListingKeywords(multiResult.listings, {
-      excludeTerms,
-      requireAllTerms,
-    });
+    let filteredListings = hasRequireAllTerms
+      ? filterListingKeywords(multiResult.listings, {
+          excludeTerms,
+          requireAllTerms,
+        })
+      : multiResult.listings;
     filteredListings = applyCurrencyNormalizationToListings(filteredListings, currency);
-    const finalMultiListings = filteredListings.slice(0, limit);
+    const finalMultiListings = filteredListings.slice(offset, offset + limit);
 
     multiResult.listings = finalMultiListings;
     multiResult.returnedCount = finalMultiListings.length;
+
+    const finalIdsByDomain = new Map<OlxDomain, string[]>();
+    for (const item of finalMultiListings) {
+      const list = finalIdsByDomain.get(item.domain) ?? [];
+      list.push(item.id);
+      finalIdsByDomain.set(item.domain, list);
+    }
 
     if (multiResult.resultsByDomain) {
       for (const d of Object.keys(multiResult.resultsByDomain)) {
@@ -698,36 +762,37 @@ async function executeMultiDomainSearchPipeline(
         if (!domSummary) {
           continue;
         }
-        const rawDomainCount = domSummary.listings.length;
+        const rawDomainListings = domSummary.listings ?? [];
+        const rawDomainCount = rawDomainListings.length;
         const origTotalCount = domSummary.totalCount;
         const origUpstreamTotalCount = domSummary.upstreamTotalCount ?? origTotalCount;
         const origScope = domSummary.totalCountScope;
 
-        let dListings = filterListingKeywords(domSummary.listings, {
-          excludeTerms,
-          requireAllTerms,
-        });
-        dListings = applyCurrencyNormalizationToListings(dListings, currency);
-        domSummary.listings = dListings.slice(0, limit);
-        domSummary.returnedCount = domSummary.listings.length;
-
-        if (hasKeywordFilters) {
+        if (hasRequireAllTerms) {
+          const dListings = filterListingKeywords(rawDomainListings, {
+            excludeTerms,
+            requireAllTerms,
+          });
           domSummary.upstreamTotalCount = origUpstreamTotalCount;
           domSummary.totalCount = dListings.length;
           domSummary.totalCountScope =
             !domSummary.partial &&
             ((origScope === 'filtered_exact' && rawDomainCount >= origTotalCount) ||
               (origScope === undefined &&
-                offset === 0 &&
-                origTotalCount <= fetchLimit &&
-                rawDomainCount < fetchLimit))
+                origTotalCount <= singleQueryFetchLimit &&
+                rawDomainCount < singleQueryFetchLimit))
               ? 'filtered_exact'
               : 'filtered_window';
         }
+
+        delete domSummary.listings;
+        const domainIds = finalIdsByDomain.get(d as OlxDomain) ?? [];
+        domSummary.listingIds = domainIds;
+        domSummary.returnedCount = domainIds.length;
       }
     }
 
-    if (hasKeywordFilters) {
+    if (hasRequireAllTerms) {
       const domainSummaries = multiResult.succeededDomains
         .map((d) => multiResult.resultsByDomain[d])
         .filter((s): s is DomainSearchSummary<OlxDomain> => s !== undefined);
@@ -753,10 +818,14 @@ async function executeMultiDomainSearchPipeline(
 
   // Multi-domain multi-query batch execution
   const targetDomains = resolveTargetDomains(domainsInput ?? domainInput);
-  const subQueryFetchLimit =
-    baseParams.includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
-      ? Math.min(fetchLimit, perQueryLimit)
-      : fetchLimit;
+  const subQueryFetchLimit = computeSubQueryFetchLimit(
+    limit,
+    offset,
+    fetchLimit,
+    perQueryLimit,
+    hasKeywordFilters,
+    baseParams.includeDetails
+  );
 
   interface CompletedMergedSubQuery extends BucketMergeEntry {
     query: string;
@@ -806,9 +875,11 @@ async function executeMultiDomainSearchPipeline(
       defaultDomain: fallbackDomain,
       query: currentQuery,
       limit: subQueryFetchLimit,
-      offset,
+      offset: 0,
       sortBy,
       currency,
+      skipFinalSlice: true,
+      ...(hasExcludeTerms ? { excludeTerms } : {}),
     });
 
     if (!requestedCurrency && subResult.requestedCurrency) {
@@ -865,10 +936,13 @@ async function executeMultiDomainSearchPipeline(
       if (!domSummary) {
         continue;
       }
-      const dFiltered = filterListingKeywords(domSummary.listings, {
-        excludeTerms,
-        requireAllTerms,
-      });
+      const rawDomListings = domSummary.listings ?? [];
+      const dFiltered = hasRequireAllTerms
+        ? filterListingKeywords(rawDomListings, {
+            excludeTerms,
+            requireAllTerms,
+          })
+        : rawDomListings;
       const dNormalized = applyCurrencyNormalizationToListings(dFiltered, currency);
       const dBucketSorted =
         perQueryLimit !== undefined
@@ -889,10 +963,12 @@ async function executeMultiDomainSearchPipeline(
       domainSubEntries.set(d, list);
     }
 
-    const subFiltered = filterListingKeywords(subResult.listings, {
-      excludeTerms,
-      requireAllTerms,
-    });
+    const subFiltered = hasRequireAllTerms
+      ? filterListingKeywords(subResult.listings, {
+          excludeTerms,
+          requireAllTerms,
+        })
+      : subResult.listings;
     const subNormalized = applyCurrencyNormalizationToListings(subFiltered, currency);
     const subBucketSorted =
       perQueryLimit !== undefined
@@ -918,7 +994,7 @@ async function executeMultiDomainSearchPipeline(
         status: 'ok',
         upstreamTotalCount: subResult.upstreamTotalCount ?? subResult.totalCount,
         matchedCount:
-          !hasKeywordFilters && subResult.totalCountScope !== undefined
+          !hasRequireAllTerms && subResult.totalCountScope !== undefined
             ? subResult.totalCount
             : subNormalized.length,
         returnedCount: 0,
@@ -960,7 +1036,14 @@ async function executeMultiDomainSearchPipeline(
     fallbackDomain
   );
   const sortedListings = sortListingItems(deduplicated, sortBy, currency);
-  const consolidatedListings = sortedListings.slice(0, limit);
+  const consolidatedListings = sortedListings.slice(offset, offset + limit);
+
+  const finalIdsByDomain = new Map<OlxDomain, string[]>();
+  for (const item of consolidatedListings) {
+    const list = finalIdsByDomain.get(item.domain) ?? [];
+    list.push(item.id);
+    finalIdsByDomain.set(item.domain, list);
+  }
 
   for (const item of consolidatedListings) {
     const key = getListingCompositeKey(item, fallbackDomain);
@@ -990,8 +1073,6 @@ async function executeMultiDomainSearchPipeline(
     const config = getDomainConfig(d);
     const entries = domainSubEntries.get(d) ?? [];
     const { deduplicated: domDedup } = mergeAndDeduplicateQueryBuckets(entries, sortBy, d);
-    const domSorted = sortListingItems(domDedup, sortBy, currency);
-    const domFinalListings = domSorted.slice(0, limit);
 
     const domClientFiltered =
       hasKeywordFilters || entries.some((e) => e.subSummary.totalCountScope !== undefined);
@@ -1010,7 +1091,7 @@ async function executeMultiDomainSearchPipeline(
 
     const domMaxSubMatched = entries.reduce((max, e) => {
       const count =
-        !hasKeywordFilters && e.subSummary.totalCountScope !== undefined
+        !hasRequireAllTerms && e.subSummary.totalCountScope !== undefined
           ? e.subSummary.totalCount
           : e.matchedItems.length;
       return Math.max(max, count);
@@ -1031,21 +1112,23 @@ async function executeMultiDomainSearchPipeline(
     const domAllExact =
       !domIsPartial &&
       !domTruncatedByPerQuery &&
+      offset + limit <= MAX_MULTI_QUERY_SUB_FETCH &&
       entries.every((e) =>
         isSubQueryResultExact(
           {
             partial: e.subSummary.partial,
             totalCount: e.subSummary.totalCount,
             totalCountScope: e.subSummary.totalCountScope,
-            listings: e.subSummary.listings,
+            listings: e.subSummary.listings ?? [],
             limit: subQueryFetchLimit,
           },
-          offset,
+          0,
           subQueryFetchLimit
         )
       );
 
     const domainPriceFilter = entries.find((e) => e.subSummary.priceFilter)?.subSummary.priceFilter;
+    const domainIds = finalIdsByDomain.get(d) ?? [];
 
     resultsByDomain[d] = {
       platform: 'olx',
@@ -1059,11 +1142,11 @@ async function executeMultiDomainSearchPipeline(
             totalCountScope: domAllExact ? 'filtered_exact' : 'filtered_window',
           }
         : {}),
-      returnedCount: domFinalListings.length,
+      returnedCount: domainIds.length,
+      listingIds: domainIds,
       ...(domainPriceFilter ? { priceFilter: domainPriceFilter } : {}),
       ...(domIsPartial ? { partial: true } : {}),
       ...(domIsPartial && domWafErr ? { wafError: domWafErr } : {}),
-      listings: domFinalListings,
     };
   }
 
@@ -1107,6 +1190,7 @@ async function executeMultiDomainSearchPipeline(
   const allDomainsExact =
     !partial &&
     !anyMergedTruncatedByPerQueryLimit &&
+    offset + limit <= MAX_MULTI_QUERY_SUB_FETCH &&
     allSucceededDomains.length > 0 &&
     allSucceededDomains.every((d) => resultsByDomain[d]?.totalCountScope === 'filtered_exact');
 
@@ -1159,7 +1243,7 @@ export function registerSearchTools(
     {
       title: 'Search Listings (Basic)',
       description:
-        '[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer one queries[] batch with per_query_limit when mixing broad and niche queries; use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
+        '[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer one queries[] batch with per_query_limit when mixing broad and niche queries (bounded single-pass ceiling: offset + limit <= 50 per sub-query); use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
       inputSchema: {
       query: z
         .string()
@@ -1170,7 +1254,7 @@ export function registerSearchTools(
         .max(10)
         .optional()
         .describe(
-          'Batch multiple search queries into a single deduplicated result set'
+          'Batch multiple search queries into a single deduplicated result set (bounded single-pass ceiling: offset + limit <= 50 per sub-query; switch to single-query pagination or narrower queries for deeper paging)'
         ),
       per_query_limit: z
         .number()
@@ -1226,7 +1310,9 @@ export function registerSearchTools(
         .int()
         .min(0)
         .default(0)
-        .describe('Pagination offset (default: 0)'),
+        .describe(
+          'Pagination offset (default: 0; for batched queries[], bounded single-pass ceiling is offset + limit <= 50 per sub-query)'
+        ),
       sort_by: z
         .enum(SORT_OPTIONS)
         .default('newest')
@@ -1292,7 +1378,7 @@ export function registerSearchTools(
       {
         title: 'Search Listings (Advanced)',
         description:
-          '[No login required] Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response. Use queries[] with per_query_limit when combining broad and niche terms, and pair title_only: true with category when sorting by price_asc to filter accessory noise.',
+          '[No login required] Advanced search for listings across one, multiple, or all 9 OLX marketplaces (default: olx.pl) with native filtering by price (with optional cross-currency conversion and floor/ceiling rounding), category, location, radius distance, condition, delivery, anti-spam options, deep offer details, and optional base64 images in the MCP response. Use queries[] with per_query_limit when combining broad and niche terms (multi-query and multi-domain searches share a bounded 50-item single-pass pagination ceiling: offset + limit <= 50), and pair title_only: true with category when sorting by price_asc to filter accessory noise.',
         inputSchema: {
       query: z
         .string()
@@ -1303,7 +1389,7 @@ export function registerSearchTools(
         .max(10)
         .optional()
         .describe(
-          'Batch multiple search queries into a single deduplicated result set'
+          'Batch multiple search queries into a single deduplicated result set (bounded single-pass ceiling: offset + limit <= 50 per sub-query; switch to single-query single-market pagination or narrower queries for deeper paging)'
         ),
       per_query_limit: z
         .number()
@@ -1375,13 +1461,15 @@ export function registerSearchTools(
         .min(1)
         .max(50)
         .default(20)
-        .describe('Number of listings to return per market (1-50, default: 20)'),
+        .describe('Maximum total listings to return (1-50, default: 20)'),
       offset: z
         .number()
         .int()
         .min(0)
         .default(0)
-        .describe('Pagination offset (default: 0)'),
+        .describe(
+          'Pagination offset (default: 0; for batched queries[] or multi-domain searches, bounded single-pass ceiling is offset + limit <= 50)'
+        ),
       category: z
         .union([z.number(), z.string()])
         .optional()

@@ -358,6 +358,83 @@ describe('Milestone 2: Filtered Counts, Partial WAF Details & Multi-Region Propa
       expect(result.upstreamTotalCount).toBe(3);
       expect(result.totalCountScope).toBe('filtered_window');
     });
+
+    it('drops listings matching excludeTerms after includeDetails enrichment, decrementing totalCount and downgrading scope when sliced', async () => {
+      // Offer 70 lacks inline description in search response; detail response reveals excluded term
+      const offers = [
+        createAtlasOffer(70, { title: 'ThinkPad T480 #70', description: undefined }),
+        createAtlasOffer(71, { title: 'ThinkPad T480 #71', description: '<p>Clean unit</p>' }),
+      ];
+
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: offers,
+            metadata: { visible_total_count: 2 },
+            links: {},
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: createAtlasOffer(70, {
+              description: '<p>Screen is broken and needs replacement</p>',
+            }),
+          }),
+        });
+
+      const slicedResult = await atlas.searchListings({
+        domain: 'olx.pl',
+        query: 'ThinkPad',
+        excludeTerms: ['broken'],
+        includeDetails: true,
+        limit: 1,
+      });
+
+      // Initially 2 matched, sliced to 1 (#70), then #70 dropped post-enrichment -> totalCount decrements 2 -> 1 and scope becomes filtered_window
+      expect(slicedResult.returnedCount).toBe(0);
+      expect(slicedResult.totalCount).toBe(1);
+      expect(slicedResult.upstreamTotalCount).toBe(2);
+      expect(slicedResult.totalCountScope).toBe('filtered_window');
+
+      // When not sliced (limit >= matched), post-enrichment drop leaves exact totalCount and filtered_exact
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: offers,
+            metadata: { visible_total_count: 2 },
+            links: {},
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: createAtlasOffer(70, {
+              description: '<p>Screen is broken and needs replacement</p>',
+            }),
+          }),
+        });
+
+      const exactResult = await atlas.searchListings({
+        domain: 'olx.pl',
+        query: 'ThinkPad',
+        excludeTerms: ['broken'],
+        includeDetails: true,
+        limit: 10,
+      });
+
+      expect(exactResult.returnedCount).toBe(1);
+      expect(exactResult.listings.map((l) => l.id)).toEqual(['71']);
+      expect(exactResult.totalCount).toBe(1);
+      expect(exactResult.upstreamTotalCount).toBe(2);
+      expect(exactResult.totalCountScope).toBe('filtered_exact');
+    });
   });
 
   describe('2. AtlasV1Adapter includeDetails chunk-1 race mitigation & partial WAF recovery', () => {
