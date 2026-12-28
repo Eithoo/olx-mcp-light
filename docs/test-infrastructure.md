@@ -8,7 +8,7 @@ This document establishes the testing infrastructure, tier taxonomy, execution p
 - **P1.1**: Post-Query Keyword Filtering (`exclude_terms`, `require_all_terms`, Diacritic & Case-Insensitive Matching)
 - **P1.2**: Unified Output Currency Normalization (`convertedAmount`, `targetCurrency`, `isConverted`)
 
-All tests in this suite are designed to be **100% deterministic, offline, and sub-second in execution speed** by utilizing pluggable transport requesters (`HttpRequester`), offline JSON fixture envelopes, and in-memory MCP protocol transports (`InMemoryTransport`).
+All tests in this suite are designed to be **100% deterministic, offline, and sub-second in execution speed** by utilizing pluggable transport requesters (`HttpRequester`), offline JSON fixture envelopes, and in-memory MCP protocol transports (`InMemoryTransport`). Live network smoke tests in `tests/integration/mcp-server.test.ts` are strictly opt-in behind `OLX_RUN_LIVE_TESTS=1`, so `npm test` (`npm.cmd test`) runs 100% offline by default.
 
 ---
 
@@ -63,9 +63,9 @@ The automated test suite is structured across four distinct verification tiers:
 
 | Component | Technology | Version | Purpose |
 |-----------|------------|---------|---------|
-| Test Runner | Vitest | ^5.0.5 | Native ESM unit and integration test runner |
-| Assertion Library | Vitest (`expect`) | ^5.0.5 | BDD assertion library with deep object matching |
-| Mocking Utility | Vitest (`vi.fn()`, `vi.spyOn()`) | ^5.0.5 | Requester mocking and function call spying |
+| Test Runner | Vitest | ^5.1.2 | Native ESM unit and integration test runner |
+| Assertion Library | Vitest (`expect`) | ^5.1.2 | BDD assertion library with deep object matching |
+| Mocking Utility | Vitest (`vi.fn()`, `vi.spyOn()`) | ^5.1.2 | Requester mocking and function call spying |
 | Protocol Transport | `@modelcontextprotocol/sdk` | ^1.23.0 | MCP Client / Server in-memory communication |
 | Schema Validation | Zod | ^4.6.7 | Input contract schema validation |
 | Type Checking | TypeScript (`tsc`) | ^5.9.3 | Static verification of interfaces and types |
@@ -74,22 +74,22 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **821 tests across 32 test files** organized into integration (`21` tests) and unit (`800` tests) directories:
+The test suite encompasses **877 tests across 32 test files** organized into integration (`21` tests; `19` offline by default + `2` live smoke tests gated behind `OLX_RUN_LIVE_TESTS=1`) and unit (`856` tests across `31` unit test files) directories:
 
 ```
 olx-mcp-light/
 ├── tests/
 │   ├── integration/
-│   │   └── mcp-server.test.ts                  <-- (21 tests) MCP Server tool discovery, stdio subprocess, WAF batch incident replay, probe recovery & live smoke tests
+│   │   └── mcp-server.test.ts                  <-- (21 tests) MCP Server tool discovery, stdio subprocess, WAF batch incident replay, probe recovery & opt-in live smoke tests (`OLX_RUN_LIVE_TESTS=1`)
 │   └── unit/
-│       ├── atlas-adapter.test.ts               <-- (50 tests) Atlas V1 European/Central Asian adapter tests
+│       ├── atlas-adapter.test.ts               <-- (51 tests) Atlas V1 European/Central Asian adapter tests
 │       ├── atlas-waf-fallback.test.ts          <-- (24 tests) Atlas V1 CloudFront WAF multi-tier fallback & HTML parser tests
 │       ├── auth-manager.test.ts                <-- (21 tests) OAuth2 token storage, refresh mutex & 401 retry tests
 │       ├── auth-token-import.test.ts           <-- (36 tests) Direct token/cookie/refresh_token import & concurrency tests
 │       ├── batch-search-and-breakdown.test.ts  <-- (22 tests) per_query_limit, round-robin vs newest tie order, queryBreakdown, multi-domain WAF isolation & include_images partial recovery
 │       ├── challenger-regressions.test.ts      <-- (3 tests) Retry-After control-char/secret redaction across WAF errors/health and OlxHttpClient.destroy() timer cancellation
-│       ├── cli.test.ts                         <-- (36 tests) CLI entrypoint flags (--help, --version, --check-health)
-│       ├── code-quality.test.ts                <-- (14 tests) Modern const/let AST policy, LruCache, Node 24 engine guards
+│       ├── cli.test.ts                         <-- (37 tests) CLI entrypoint flags (--help, --version, --check-health)
+│       ├── code-quality.test.ts                <-- (20 tests) Modern const/let AST policy, LruCache, Node 24 engine guards
 │       ├── composability.test.ts               <-- (14 tests) Multi-platform McpServer composition, toolPrefix, TDomain generics & condition normalization
 │       ├── concurrency-idempotency.test.ts     <-- (57 tests) Concurrent requests, refresh deduplication & idempotency
 │       ├── defect-remediation.test.ts          <-- (26 tests) Regression tests for DEF-01 through DEF-14 fixes
@@ -99,19 +99,19 @@ olx-mcp-light/
 │       ├── empirical-m7-challenger1-stress.test.ts <-- (34 tests) Diagnostic health checks, network timeouts & memory
 │       ├── empirical-m7-challenger2-stress.test.ts <-- (14 tests) CLI dispatcher, stdio purity & invalid flag handling
 │       ├── features.test.ts                    <-- (72 tests) Favorites and messaging domain service tests
-│       ├── filtered-counts-and-details-waf.test.ts <-- (32 tests) Filtered totalCount/upstreamTotalCount/totalCountScope, Atlas chunk-1 probe & partial includeDetails WAF recovery
-│       ├── health-tools.test.ts                <-- (26 tests) check_health tool schema and execution unit tests
-│       ├── http-client.test.ts                 <-- (32 tests) HTTP client connection pooling & persistent agents
+│       ├── filtered-counts-and-details-waf.test.ts <-- (33 tests) Filtered totalCount/upstreamTotalCount/totalCountScope, Atlas chunk-1 probe & partial includeDetails WAF recovery
+│       ├── health-tools.test.ts                <-- (30 tests) check_health tool schema and execution unit tests
+│       ├── http-client.test.ts                 <-- (40 tests) HTTP client connection pooling & persistent agents
 │       ├── http-client-stress.test.ts          <-- (21 tests) Retry with jitter, transient error recovery & proxy bypass
-│       ├── keyword-filter-currency.test.ts     <-- (29 tests) exclude_terms, require_all_terms & FX normalization
-│       ├── multi-query.test.ts                 <-- (29 tests) Multi-query batching (queries[]), pacing & deduplication
-│       ├── multi-region-and-currency.test.ts   <-- (16 tests) Multi-region concurrent fan-out & currency conversion
-│       ├── panamera.test.ts                    <-- (12 tests) Panamera South/Southeast Asian adapter tests
+│       ├── keyword-filter-currency.test.ts     <-- (31 tests) exclude_terms, require_all_terms & FX normalization
+│       ├── multi-query.test.ts                 <-- (31 tests) Multi-query batching (queries[]), pacing & deduplication
+│       ├── multi-region-and-currency.test.ts   <-- (22 tests) Multi-region concurrent fan-out & currency conversion
+│       ├── panamera.test.ts                    <-- (15 tests) Panamera South/Southeast Asian adapter tests
 │       ├── pkce.test.ts                        <-- (14 tests) RFC 7636 PKCE crypto & callback parser unit tests
 │       ├── production-readiness.test.ts        <-- (28 tests) Primary Tier 1-4 Production Readiness Suite
-│       ├── release-manifest.test.ts            <-- (3 tests) Official MCP Registry server.json, package.json mcpName & Dockerfile OCI label parity
-│       ├── security-hardening.test.ts          <-- (19 tests) SSRF, PKCE state, storage locks, proxy redaction & runtime checks
-│       ├── session-resilience.test.ts          <-- (25 tests) Auth0 migration, env bootstrap, mtime reload, fallback, alerts & keep-alive
+│       ├── release-manifest.test.ts            <-- (5 tests) Official MCP Registry server.json, package.json mcpName & Dockerfile OCI label parity
+│       ├── security-hardening.test.ts          <-- (36 tests) SSRF, PKCE state, storage locks, proxy redaction & runtime checks
+│       ├── session-resilience.test.ts          <-- (28 tests) Auth0 migration, env bootstrap, mtime reload, fallback, alerts & keep-alive
 │       └── waf-pacing-and-health.test.ts       <-- (38 tests) WAF detection, redaction, per-host pacing/RPM, adaptive cooldown, AuthManager WAF propagation & check_health diagnostics
 ```
 
@@ -127,10 +127,15 @@ npm.cmd test
 ```
 
 ### Targeted Execution Commands
-- **Run Full Test Suite**:
+- **Run Full Test Suite (100% offline by default)**:
   ```bash
   npm test
   ```
+- **Run Opt-In Live Smoke Tests against `olx.pl`**:
+  ```bash
+  OLX_RUN_LIVE_TESTS=1 npx vitest run tests/integration/mcp-server.test.ts
+  ```
+  *(In PowerShell: `$env:OLX_RUN_LIVE_TESTS='1'; npm.cmd test`)*
 - **Run Production Readiness Suite Only**:
   ```bash
   npx vitest run tests/unit/production-readiness.test.ts
@@ -163,7 +168,7 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 32 test files (821 tests passing, 0 failures).
+- [ ] `npm test` passes with 100% success rate across all 32 test files (877 tests total: 875 offline passed + 2 opt-in live skipped unless `OLX_RUN_LIVE_TESTS=1`).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.

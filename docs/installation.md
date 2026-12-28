@@ -188,7 +188,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":
 
 **Expected JSON response on `stdout`:**
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"olx-mcp-light","version":"1.1.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"olx-mcp-light","version":"1.2.0"}}}
 ```
 
 ---
@@ -207,7 +207,7 @@ npm install
 # Step 2: Compile TypeScript into self-contained ESM bundle (dist/index.js)
 npm run build
 
-# Step 3: Run full automated test suite (821 unit & integration tests across 32 files)
+# Step 3: Run full automated test suite (877 unit & integration tests across 32 files: 875 offline + 2 opt-in live)
 npm test
 
 # Step 4: Verify live smoke test with real network call (zero-browser)
@@ -216,7 +216,7 @@ npm run demo:scanner
 
 ### Verification Criteria
 * `dist/index.js` exists and is non-empty.
-* `npm test` reports all 32 test files and 821 tests passing (100% pass rate).
+* `npm test` reports all 32 test files passing (`875` offline tests passed + `2` opt-in live smoke tests skipped by default, `877` total).
 * `npm run demo:scanner` successfully outputs organic matches from `olx.pl` with < 1s latency.
 
 ### Local Build Client Config (`node dist/index.js`)
@@ -244,7 +244,7 @@ npm run demo:scanner
 | :--- | :---: | :--- |
 | `OLX_TOOL_MODE` | `full` | Tool registration mode (`full` for 15 tools, `basic` / `lite` for 2 zero-auth tools) |
 | `OLX_PROXY_URL` | *(unset)* | Optional HTTP/HTTPS/SOCKS proxy URL (required for geo-fenced `olx.in` / `olx.co.id` outside Asia; credentials masked in diagnostics) |
-| `OLX_HTTP_TIMEOUT_MS` | `15000` | Upstream HTTP request timeout in milliseconds |
+| `OLX_HTTP_TIMEOUT_MS` | `15000` | Upstream HTTP request timeout in milliseconds (clamped `[1000-120000]` ms) |
 | `OLX_MIN_REQUEST_INTERVAL_MS` | `0` | Minimum per-host delay between requests in ms (`0` keeps `maxSockets: 4` concurrency; `>0` serializes per host with `0`–`150` ms jitter) |
 | `OLX_MAX_REQUESTS_PER_MINUTE` | `60` | Rolling 60s per-host request cap (`0` disables; defaults to `60` on live transport) |
 | `OLX_WAF_COOLDOWN_MS` | `300000` | Max fallback WAF circuit-breaker cooldown cap in ms (adaptive ladder `30s -> 120s -> 300s`; upstream `Retry-After` clamped `5s`–`600s`) |

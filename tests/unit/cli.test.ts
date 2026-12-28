@@ -99,8 +99,28 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       expect(parseCliArgs(['--domain=']).validationErrors).toHaveLength(1);
       expect(parseCliArgs(['--domain=   ']).validationErrors).toHaveLength(1);
       expect(parseCliArgs(['--domain', 'olx.de']).validationErrors).toHaveLength(1);
-      expect(parseCliArgs(['--domain=Poland']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain=invalid']).validationErrors).toHaveLength(1);
+      expect(parseCliArgs(['--domain', 'invalid']).validationErrors).toHaveLength(1);
+
+      const polandArgs = parseCliArgs(['--domain=Poland']);
+      expect(polandArgs.validationErrors).toBeUndefined();
+      expect(polandArgs.domain).toBe('olx.pl');
+
+      const plArgs = parseCliArgs(['--domain', 'PL']);
+      expect(plArgs.validationErrors).toBeUndefined();
+      expect(plArgs.domain).toBe('olx.pl');
+
       expect(parseCliArgs(['--domain', 'OLX.PL']).domain).toBe('olx.pl');
+    });
+
+    it('rejects unexpected positional CLI arguments', () => {
+      const positional = parseCliArgs(['unexpected-arg']);
+      expect(positional.validationErrors).toEqual([
+        "Unexpected positional argument 'unexpected-arg'.",
+      ]);
+
+      const mixed = parseCliArgs(['--check-health', 'extra']);
+      expect(mixed.validationErrors).toEqual(["Unexpected positional argument 'extra'."]);
     });
   });
 
@@ -124,6 +144,8 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       expect(help).toContain('OLX_LOG_LEVEL');
       expect(help).toContain('OLX_AUTH_PATH');
       expect(help).toContain('OLX_HTTP_TIMEOUT_MS');
+      expect(help).toContain('1000-120000');
+      expect(help).toContain('OLX_EXCHANGE_RATES_JSON');
 
       expect(help).toContain('Full mode (15 tools):');
       expect(help).toContain('check_health');
@@ -279,6 +301,13 @@ describe('Feature 23: CLI Entrypoint Options', () => {
         expect(stderrSpy).toHaveBeenCalledWith(
           expect.stringContaining("Missing value for '--domain'")
         );
+
+        stderrSpy.mockClear();
+        expect(await runCli(['--debug', 'stray-positional'])).toBe(1);
+        expect(process.env.OLX_LOG_LEVEL).toBeUndefined();
+        expect(stderrSpy).toHaveBeenCalledWith(
+          expect.stringContaining("Unexpected positional argument 'stray-positional'")
+        );
       } finally {
         stderrSpy.mockRestore();
       }
@@ -409,12 +438,12 @@ describe('Feature 23: CLI Entrypoint Options', () => {
       expect(stdout).toContain('USAGE:');
     });
 
-    it('executes "node dist/index.js --version" and outputs version 1.0.0', async () => {
+    it('executes "node dist/index.js --version" and outputs current SERVER_VERSION', async () => {
       const { stdout } = await execFileAsync(process.execPath, [DIST_INDEX, '--version']);
       expect(stdout.trim()).toBe(SERVER_VERSION);
     });
 
-    it('executes "node dist/index.js -v" and outputs version 1.0.0', async () => {
+    it('executes "node dist/index.js -v" and outputs current SERVER_VERSION', async () => {
       const { stdout } = await execFileAsync(process.execPath, [DIST_INDEX, '-v']);
       expect(stdout.trim()).toBe(SERVER_VERSION);
     });
@@ -479,6 +508,8 @@ describe('Feature 23: CLI Entrypoint Options', () => {
         ['--domain', '-v'],
         ['--domain='],
         ['--domain', 'olx.de'],
+        ['--domain=invalid'],
+        ['unexpected-positional'],
       ]) {
         await expect(execFileAsync(process.execPath, [DIST_INDEX, ...args])).rejects.toMatchObject({
           code: 1,

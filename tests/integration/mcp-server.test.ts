@@ -755,7 +755,9 @@ describe('MCP Server Integration Tests', () => {
     });
   });
 
-  describe('Live Smoke Test against real olx.pl', () => {
+  describe.skipIf(process.env.OLX_RUN_LIVE_TESTS !== '1')(
+    'Live Smoke Test against real olx.pl',
+    () => {
     function isTransientWafOrGeoBlock(toolResult: Record<string, unknown>): boolean {
       if (!toolResult['isError'] || !Array.isArray(toolResult['content'])) {
         return false;
