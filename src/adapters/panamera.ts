@@ -13,7 +13,7 @@
 
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
 import type { OlxHttpClient } from '../http/client.js';
-import { OlxApiError, OlxAuthError, OlxGeoBlockError, OlxWafError } from '../http/errors.js';
+import { OlxApiError, OlxAuthError, OlxError, OlxGeoBlockError, OlxWafError } from '../http/errors.js';
 import type { PanameraItem, PanameraSearchResponse } from '../types/api.js';
 import type {
   NormalizedListingDetails,
@@ -56,6 +56,45 @@ const PANAMERA_SORT_MAP: Readonly<Record<SortOption, string>> = Object.freeze({
 });
 
 /**
+ * Validates that a Panamera location or category filter ID is either undefined,
+ * a positive integer, or a digit-only numeric string.
+ *
+ * @throws {OlxError} With code `INVALID_PARAMETERS` when a non-numeric slug or invalid value is provided.
+ */
+function validatePanameraNumericId(
+  value: number | string | undefined,
+  fieldName: 'cityId' | 'regionId' | 'categoryId',
+  domain: OlxDomain
+): number | string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new OlxError(
+        `Invalid ${fieldName} "${value}" for ${domain}: Panamera marketplaces require numeric IDs (positive integer or digit-only string).`,
+        'INVALID_PARAMETERS'
+      );
+    }
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new OlxError(
+        `Invalid ${fieldName} "${value}" for ${domain}: Panamera marketplaces require numeric IDs (positive integer or digit-only string).`,
+        'INVALID_PARAMETERS'
+      );
+    }
+    return trimmed;
+  }
+  throw new OlxError(
+    `Invalid ${fieldName} "${String(value)}" for ${domain}: Panamera marketplaces require numeric IDs (positive integer or digit-only string).`,
+    'INVALID_PARAMETERS'
+  );
+}
+
+/**
  * Adapter for OLX marketplaces running on the Panamera backend (`olx.in`, `olx.co.id`).
  */
 export class PanameraAdapter implements OlxAdapter {
@@ -70,15 +109,20 @@ export class PanameraAdapter implements OlxAdapter {
    * Searches listings on `olx.in` or `olx.co.id` via `/api/relevance/v4/search`,
    * supporting cross-currency price conversion and optional full detail enrichment (`includeDetails`).
    *
-   * Note: When client-side filtering (`excludePromoted`, `titleOnly`, or exact converted-price bounds)
-   * is active, up to 50 candidates are fetched and aligned to the requested `offset` window; resulting
-   * pages may contain fewer than `limit` items (short pages) and callers should continue paging via `offset`.
+   * Note: When client-side filtering (`excludePromoted`, `titleOnly`, `excludeTerms`, `condition`,
+   * `sellerType`, `deliveryOnly`, or exact converted-price bounds) is active, up to 50 candidates
+   * are fetched and aligned to the requested `offset` window; resulting pages may contain fewer
+   * than `limit` items (short pages) and callers should continue paging via `offset`.
    */
   public async searchListings(params: SearchListingsParams): Promise<NormalizedSearchResult> {
     const domain = params.domain ?? DEFAULT_DOMAIN;
     const config = getDomainConfig(domain);
     const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
     const offset = Math.max(params.offset ?? 0, 0);
+
+    const validatedCityId = validatePanameraNumericId(params.cityId, 'cityId', domain);
+    const validatedRegionId = validatePanameraNumericId(params.regionId, 'regionId', domain);
+    const validatedCategoryId = validatePanameraNumericId(params.categoryId, 'categoryId', domain);
 
     const computedPriceFilter =
       params.currency?.trim() || params.minPrice !== undefined || params.maxPrice !== undefined
@@ -94,11 +138,20 @@ export class PanameraAdapter implements OlxAdapter {
       params.minPrice !== undefined ||
       params.maxPrice !== undefined;
     const hasExcludeTerms = Boolean(params.excludeTerms?.some((t) => t.trim().length > 0));
+    const hasConditionFilter = params.condition !== undefined;
+    const hasSellerTypeFilter = params.sellerType !== undefined;
+    const hasDeliveryOnlyFilter = Boolean(params.deliveryOnly);
     const needsPricePostFilter = Boolean(
       priceFilter?.isConverted && (params.minPrice !== undefined || params.maxPrice !== undefined)
     );
     const needsClientFiltering = Boolean(
-      params.excludePromoted || params.titleOnly || hasExcludeTerms || needsPricePostFilter
+      params.excludePromoted ||
+        params.titleOnly ||
+        hasExcludeTerms ||
+        needsPricePostFilter ||
+        hasConditionFilter ||
+        hasSellerTypeFilter ||
+        hasDeliveryOnlyFilter
     );
     const fetchSize = needsClientFiltering ? 50 : limit;
     const page = Math.floor(offset / fetchSize);
@@ -106,11 +159,11 @@ export class PanameraAdapter implements OlxAdapter {
 
     const searchParams: Record<string, string | number | boolean | undefined> = {
       query: params.query?.trim() || undefined,
-      location: params.cityId ?? params.regionId ?? config.defaultLocationId ?? '1000001',
+      location: validatedCityId ?? validatedRegionId ?? config.defaultLocationId ?? '1000001',
       page,
       size: fetchSize,
       sorting: params.sortBy ? PANAMERA_SORT_MAP[params.sortBy] : PANAMERA_SORT_MAP.newest,
-      category: params.categoryId,
+      category: validatedCategoryId,
     };
 
     if (effectiveMinPrice !== undefined || effectiveMaxPrice !== undefined) {
@@ -160,6 +213,25 @@ export class PanameraAdapter implements OlxAdapter {
     if (params.titleOnly && params.query?.trim()) {
       const query = params.query.trim();
       pairedEntries = pairedEntries.filter(({ summary }) => matchesTitleTokens(summary.title, query));
+    }
+
+    if (hasConditionFilter) {
+      pairedEntries = pairedEntries.filter(({ item, summary }) => {
+        if (params.includeDetails && item.parameters === undefined) {
+          return true;
+        }
+        return summary.condition === params.condition;
+      });
+    }
+
+    if (params.sellerType === 'business') {
+      pairedEntries = pairedEntries.filter(({ summary }) => summary.isBusiness);
+    } else if (params.sellerType === 'private') {
+      pairedEntries = pairedEntries.filter(({ summary }) => !summary.isBusiness);
+    }
+
+    if (hasDeliveryOnlyFilter) {
+      pairedEntries = pairedEntries.filter(({ summary }) => summary.deliveryAvailable);
     }
 
     if (hasExcludeTerms) {
@@ -283,6 +355,9 @@ export class PanameraAdapter implements OlxAdapter {
           { excludeTerms: params.excludeTerms }
         );
       }
+      if (params.includeDetails && hasConditionFilter) {
+        listings = listings.filter((listing) => listing.condition === params.condition);
+      }
       if (hasExplicitPriceBounds) {
         listings = listings.filter((listing) => listing.price.amount !== null);
       }
@@ -314,6 +389,9 @@ export class PanameraAdapter implements OlxAdapter {
         (params.titleOnly && params.query?.trim()) ||
         hasExcludeTerms ||
         needsPricePostFilter ||
+        hasConditionFilter ||
+        hasSellerTypeFilter ||
+        hasDeliveryOnlyFilter ||
         droppedNullPriceInSummary ||
         postEnrichmentDropped > 0
     );
@@ -475,6 +553,10 @@ export class PanameraAdapter implements OlxAdapter {
         )
       : undefined;
 
+    const normalizedUserType =
+      typeof item.user_type === 'string' ? item.user_type.trim().toLowerCase() : undefined;
+    const isBusiness = normalizedUserType === 'business' || normalizedUserType === 'dealer';
+
     return {
       platform: 'olx',
       id: String(item.id),
@@ -494,14 +576,14 @@ export class PanameraAdapter implements OlxAdapter {
       thumbnailUrl: photos[0],
       photosCount: photos.length,
       isPromoted: Boolean(item.package_id),
-      isBusiness: item.user_type === 'business' || item.user_type === 'dealer',
+      isBusiness,
       deliveryAvailable: false,
       ...(condition !== undefined ? { condition } : {}),
       seller: item.user_id
         ? {
             id: String(item.user_id),
             name: 'OLX Seller',
-            isBusiness: item.user_type === 'business' || item.user_type === 'dealer',
+            isBusiness,
           }
         : undefined,
     };

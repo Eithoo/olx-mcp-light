@@ -21,6 +21,11 @@ import type {
   NormalizedMultiSearchResult,
 } from '../../src/types/domain.js';
 import {
+  foldDiacritics,
+  matchesTitleTokens,
+  normalizeSlug,
+} from '../../src/utils/formatters.js';
+import {
   convertPrice,
   convertPriceExact,
   convertPriceFilter,
@@ -279,6 +284,37 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
       expect(() => resolveTargetDomains([])).toThrow(OlxError);
       expect(() => resolveTargetDomains('   ')).toThrow(OlxError);
       expect(() => resolveTargetDomains(['olx.pl', 'olx.de'])).toThrow(OlxError);
+    });
+
+    it('transliterates Kazakh Cyrillic extensions in foldDiacritics, normalizeSlug, and matchesTitleTokens', () => {
+      expect(foldDiacritics('ӘҒҚҢӨҰҮҺ әғқңөұүһ')).toBe('agknouuh agknouuh');
+      expect(normalizeSlug('Қарағанды')).toBe('karagandy');
+      expect(normalizeSlug('Өскемен')).toBe('oskemen');
+      expect(normalizeSlug('Шымкент Ғарыш Ұя')).toBe('shymkent-garysh-uya');
+      expect(normalizeSlug('Үй Һәм Әлем')).toBe('uy-ham-alem');
+      expect(matchesTitleTokens('Қазақстан Ноутбук', 'kazakstan noutbuk')).toBe(true);
+    });
+
+    it('strips Uzbek apostrophe variants in normalizeSlug, resolveSingleDomain, and resolveTargetDomains', () => {
+      expect(normalizeSlug("Farg'ona")).toBe('fargona');
+      expect(normalizeSlug('Qoʻqon')).toBe('qoqon');
+      expect(normalizeSlug('Oʼzbekiston')).toBe('ozbekiston');
+      expect(normalizeSlug('O‘zbekiston')).toBe('ozbekiston');
+      expect(normalizeSlug('O’zbekiston')).toBe('ozbekiston');
+      expect(normalizeSlug('O`zbekiston')).toBe('ozbekiston');
+
+      const variants = [
+        "O'zbekiston",
+        'Oʻzbekiston',
+        'Oʼzbekiston',
+        'O‘zbekiston',
+        'O’zbekiston',
+        'O`zbekiston',
+      ];
+      for (const variant of variants) {
+        expect(resolveSingleDomain(variant)).toBe('olx.uz');
+        expect(resolveTargetDomains([variant, 'PL'])).toEqual(['olx.uz', 'olx.pl']);
+      }
     });
   });
 

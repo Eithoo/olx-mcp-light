@@ -712,37 +712,91 @@ describe('AtlasV1Adapter', () => {
       expect(mockRequester.mock.calls[1]![0].url).toBe('https://www.olx.pl/api/v1/offers/');
     });
 
-    it('falls back to first offer with city if exact name does not match', async () => {
-      mockRequester.mockResolvedValueOnce({
-        statusCode: 404,
-        headers: {},
-        body: 'Not found',
-      });
-
-      mockRequester.mockResolvedValueOnce({
-        statusCode: 200,
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          data: [
-            {
-              id: 888,
-              title: 'Some item',
-              location: {
-                city: { id: 7777, name: 'Sopot' },
-                region: { id: 11, name: 'Pomorskie' },
+    it('returns empty object without caching when neither friendly-links nor offers match exact city name', async () => {
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 404,
+          headers: {},
+          body: 'Not found',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: 888,
+                title: 'Some item',
+                location: {
+                  city: { id: 7777, name: 'Sopot' },
+                  region: { id: 11, name: 'Pomorskie' },
+                },
               },
-            },
-          ],
-        }),
-      });
+            ],
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 404,
+          headers: {},
+          body: 'Not found',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        });
 
       const resolved = await adapter.resolveLocation('NieznanaWioska', 'olx.pl');
-      expect(resolved).toEqual({
-        cityId: 7777,
-        regionId: 11,
-        cityName: 'Sopot',
-        regionName: 'Pomorskie',
-      });
+      expect(resolved).toEqual({});
+      expect(mockRequester).toHaveBeenCalledTimes(2);
+
+      // Empty result must not poison locationCache
+      const retried = await adapter.resolveLocation('NieznanaWioska', 'olx.pl');
+      expect(retried).toEqual({});
+      expect(mockRequester).toHaveBeenCalledTimes(4);
+    });
+
+    it('expires cached location entries after the 1-hour TTL and refetches upstream', async () => {
+      vi.useFakeTimers();
+      try {
+        const makeFriendlyResponse = (cityId: number) => ({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: { city_id: cityId, region_id: 6 },
+            metadata: {
+              names: {
+                location: {
+                  city: { name: 'Warszawa' },
+                  region: { name: 'Mazowieckie' },
+                },
+              },
+            },
+          }),
+        });
+
+        mockRequester
+          .mockResolvedValueOnce(makeFriendlyResponse(17871))
+          .mockResolvedValueOnce(makeFriendlyResponse(17872));
+
+        const first = await adapter.resolveLocation('Warszawa', 'olx.pl');
+        expect(first.cityId).toBe(17871);
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+
+        // Before 1h TTL expires, result is served from locationCache
+        vi.advanceTimersByTime(59 * 60_000);
+        const cached = await adapter.resolveLocation('Warszawa', 'olx.pl');
+        expect(cached.cityId).toBe(17871);
+        expect(mockRequester).toHaveBeenCalledTimes(1);
+
+        // Once 1h TTL elapses, entry expires and refetches upstream
+        vi.advanceTimersByTime(60_000);
+        const refreshed = await adapter.resolveLocation('Warszawa', 'olx.pl');
+        expect(refreshed.cityId).toBe(17872);
+        expect(mockRequester).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('returns empty object when both friendly-links and offer fallback fail', async () => {

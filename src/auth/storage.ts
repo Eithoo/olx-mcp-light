@@ -27,6 +27,13 @@ export interface AutoRefreshState {
 }
 
 /**
+ * Computes a non-secret SHA-256 hex digest for an environment-supplied token.
+ */
+export function hashEnvToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+/**
  * OAuth 2.0 token set persisted for a specific OLX marketplace domain.
  */
 export interface StoredTokenSet {
@@ -41,6 +48,8 @@ export interface StoredTokenSet {
   scope?: string;
   /** OAuth 2.0 identity provider that issued these credentials (`'auth0'` or `'cognito'`). */
   authProvider?: AuthProviderType;
+  /** Non-secret SHA-256 hex digest of the originating env refresh token when persisted across restarts. */
+  envSourceHash?: string;
 }
 
 /**
@@ -71,6 +80,7 @@ export interface AuthStoreData {
   tokens: Partial<Record<OlxDomain, StoredTokenSet>>;
   pendingPkce: Partial<Record<OlxDomain, PendingPkceSession>>;
   autoRefresh?: Partial<Record<OlxDomain, AutoRefreshState>>;
+  supersededEnvTokenHashes?: Partial<Record<OlxDomain, string>>;
 }
 
 /**
@@ -174,6 +184,14 @@ export class AuthStorage {
         data.autoRefresh = { ...parsed.autoRefresh };
       }
 
+      if (
+        parsed.supersededEnvTokenHashes &&
+        typeof parsed.supersededEnvTokenHashes === 'object' &&
+        !Array.isArray(parsed.supersededEnvTokenHashes)
+      ) {
+        data.supersededEnvTokenHashes = { ...parsed.supersededEnvTokenHashes };
+      }
+
       // Backwards compatibility when ~/.olx/auth.json contains only flat top-level fields.
       // Derive deterministic timestamps (JWT exp -> file mtime + 1h -> 0) so repeated loads
       // without disk writes do not synthesize changing expiresAt or bump credentialGenerations.
@@ -270,9 +288,15 @@ export class AuthStorage {
       ...(data.autoRefresh && Object.keys(data.autoRefresh).length > 0
         ? { autoRefresh: data.autoRefresh }
         : {}),
+      ...(data.supersededEnvTokenHashes && Object.keys(data.supersededEnvTokenHashes).length > 0
+        ? { supersededEnvTokenHashes: data.supersededEnvTokenHashes }
+        : {}),
     };
     if (!data.autoRefresh || Object.keys(data.autoRefresh).length === 0) {
       delete payload.autoRefresh;
+    }
+    if (!data.supersededEnvTokenHashes || Object.keys(data.supersededEnvTokenHashes).length === 0) {
+      delete payload.supersededEnvTokenHashes;
     }
 
     const serialized = JSON.stringify(payload, null, 2);
@@ -308,25 +332,49 @@ export class AuthStorage {
   }
 
   /**
+   * Retrieves the stored token set and any superseded environment token hash for `domain`.
+   */
+  public async getDomainStoreSnapshot(
+    domain: OlxDomain = DEFAULT_DOMAIN
+  ): Promise<{ tokens?: StoredTokenSet; supersededEnvTokenHash?: string }> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      return {
+        tokens: store.tokens[domain],
+        supersededEnvTokenHash: store.supersededEnvTokenHashes?.[domain],
+      };
+    });
+  }
+
+  /**
    * Saves a newly acquired or refreshed token set for its domain and clears any pending PKCE session.
    */
-  public async saveTokens(tokenSet: StoredTokenSet): Promise<void> {
+  public async saveTokens(
+    tokenSet: StoredTokenSet,
+    options?: { supersededEnvTokenHash?: string }
+  ): Promise<void> {
     return this.withMutationLock(async () => {
       const store = await this.load();
       store.activeDomain = tokenSet.domain;
       store.tokens[tokenSet.domain] = tokenSet;
       delete store.pendingPkce[tokenSet.domain];
+      if (options?.supersededEnvTokenHash) {
+        store.supersededEnvTokenHashes = {
+          ...(store.supersededEnvTokenHashes ?? {}),
+          [tokenSet.domain]: options.supersededEnvTokenHash,
+        };
+      }
       await this.save(store);
     });
   }
 
   /**
-   * Saves a pending PKCE session initiated by `login_start`.
+   * Saves a pending PKCE session initiated by `login_start` without overwriting
+   * `activeDomain` or top-level token mirror fields.
    */
   public async savePendingPkce(session: PendingPkceSession): Promise<void> {
     return this.withMutationLock(async () => {
       const store = await this.load();
-      store.activeDomain = session.domain;
       store.pendingPkce[session.domain] = session;
       await this.save(store);
     });
@@ -369,12 +417,18 @@ export class AuthStorage {
     return this.withMutationLock(async () => {
       const store = await this.load();
       const hadData = Boolean(
-        store.tokens[domain] || store.pendingPkce[domain] || store.autoRefresh?.[domain]
+        store.tokens[domain] ||
+          store.pendingPkce[domain] ||
+          store.autoRefresh?.[domain] ||
+          store.supersededEnvTokenHashes?.[domain]
       );
       delete store.tokens[domain];
       delete store.pendingPkce[domain];
       if (store.autoRefresh) {
         delete store.autoRefresh[domain];
+      }
+      if (store.supersededEnvTokenHashes) {
+        delete store.supersededEnvTokenHashes[domain];
       }
       await this.save(store);
       return hadData;

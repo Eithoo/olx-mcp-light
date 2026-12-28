@@ -213,7 +213,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
         obtainedAt: past1h - 3600_000,
       });
 
-      // 5. olx.ua: Empty access token string -> authenticated: false
+      // 5. olx.ua: Empty access token string WITH refresh token -> authenticated: true (refreshable)
       await authStorage.saveTokens({
         domain: 'olx.ua',
         accessToken: '',
@@ -276,8 +276,10 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
         hasRefreshToken: false,
       });
 
-      // Domain 5: olx.ua (empty accessToken)
-      expect(report.authStatus['olx.ua']?.authenticated).toBe(false);
+      // Domain 5: olx.ua (empty accessToken, valid refreshToken -> authenticated: true)
+      expect(report.authStatus['olx.ua']?.authenticated).toBe(true);
+      expect(report.authStatus['olx.ua']?.hasRefreshToken).toBe(true);
+      expect(report.authStatus['olx.ua']?.source).toBe('stored');
 
       // Domains 6 & 7: olx.kz, olx.uz (no token saved)
       expect(report.authStatus['olx.kz']?.authenticated).toBe(false);

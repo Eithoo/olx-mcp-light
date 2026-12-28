@@ -98,6 +98,15 @@ const CHAR_TRANSLITERATION_MAP: Readonly<Record<string, string>> = Object.freeze
   э: 'e',
   ю: 'yu',
   я: 'ya',
+  // Kazakh Cyrillic extensions
+  ә: 'a',
+  ғ: 'g',
+  қ: 'k',
+  ң: 'n',
+  ө: 'o',
+  ұ: 'u',
+  ү: 'u',
+  һ: 'h',
 });
 
 /**
@@ -152,6 +161,7 @@ export function normalizeSlug(input: string): string {
   }
 
   const normalized = transliterated
+    .replace(/['\u02bb\u02bc\u2018\u2019`]/g, '')
     .replace(/>/g, '/')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')

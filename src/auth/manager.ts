@@ -40,7 +40,7 @@ import {
   validateTokenValue,
   type ParsedDirectTokenInput,
 } from './pkce.js';
-import { AuthStorage, type StoredTokenSet } from './storage.js';
+import { AuthStorage, hashEnvToken, type StoredTokenSet } from './storage.js';
 
 /** Default cooldown after an external refresh failure (30 minutes). */
 export const DEFAULT_REFRESH_COOLDOWN_MS = 30 * 60_000;
@@ -319,6 +319,8 @@ export class AuthManager {
     OlxDomain,
     { fingerprint: string; tokens: StoredTokenSet }
   >();
+  /** In-memory fallback tracking superseded env token hashes (e.g. on read-only filesystems). */
+  private readonly supersededEnvHashes = new Map<OlxDomain, Set<string>>();
   /** Last observed `auth.json` modification time per domain for hot-reload detection. */
   private readonly lastKnownFileMtimeMs = new Map<OlxDomain, number>();
   /** Last observed credential SHA-256 fingerprint per domain for hot-reload detection. */
@@ -414,6 +416,122 @@ export class AuthManager {
     return initial;
   }
 
+  private getEnvTokenHash(
+    envCreds: Pick<EnvCredentialsSnapshot, 'refreshToken' | 'accessToken'>
+  ): string | undefined {
+    const target = envCreds.refreshToken ?? envCreds.accessToken;
+    return target ? hashEnvToken(target) : undefined;
+  }
+
+  /**
+   * Returns `true` when `tokenHash` has been recorded in memory as superseded for `domain`.
+   */
+  public hasSupersededEnvHash(domain: OlxDomain, tokenHash: string): boolean {
+    return this.supersededEnvHashes.get(domain)?.has(tokenHash) ?? false;
+  }
+
+  /**
+   * Returns any in-memory rotated environment token set cached for `domain`, if its
+   * fingerprint matches the active `accessToken`/`refreshToken` environment values.
+   */
+  public getInMemoryEnvTokenSet(
+    domain: OlxDomain,
+    accessToken?: string,
+    refreshToken?: string
+  ): StoredTokenSet | undefined {
+    const cached = this.envSessionTokens.get(domain);
+    if (!cached) {
+      return undefined;
+    }
+    const fingerprint = `${accessToken ?? ''}|${refreshToken ?? ''}`;
+    return cached.fingerprint === fingerprint ? cached.tokens : undefined;
+  }
+
+  private isEnvSuperseded(
+    domain: OlxDomain,
+    envCreds: EnvCredentialsSnapshot,
+    persistedSupersededHash?: string
+  ): boolean {
+    const envHash = this.getEnvTokenHash(envCreds);
+    if (!envHash) {
+      return false;
+    }
+    if (this.hasSupersededEnvHash(domain, envHash)) {
+      return true;
+    }
+    return persistedSupersededHash === envHash;
+  }
+
+  private recordSupersededEnvHash(domain: OlxDomain, tokenHash: string): void {
+    let hashes = this.supersededEnvHashes.get(domain);
+    if (!hashes) {
+      hashes = new Set<string>();
+      this.supersededEnvHashes.set(domain, hashes);
+    }
+    hashes.add(tokenHash);
+  }
+
+  private getCurrentEnvHashForDomain(domain: OlxDomain): string | undefined {
+    try {
+      const envCreds = this.getEnvCredentials(domain);
+      return envCreds ? this.getEnvTokenHash(envCreds) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async resolveActiveSession(domain: OlxDomain): Promise<{
+    tokens: StoredTokenSet | undefined;
+    envCreds: EnvCredentialsSnapshot | undefined;
+    envActive: boolean;
+  }> {
+    let envCreds: EnvCredentialsSnapshot | undefined;
+    try {
+      envCreds = this.getEnvCredentials(domain);
+    } catch {
+      envCreds = undefined;
+    }
+
+    if (!envCreds) {
+      const diskTokens = await this.syncFromDiskIfChanged(domain);
+      return { tokens: diskTokens, envCreds: undefined, envActive: false };
+    }
+
+    const snapshot = await this.storage.getDomainStoreSnapshot(domain);
+    if (this.isEnvSuperseded(domain, envCreds, snapshot.supersededEnvTokenHash)) {
+      const diskTokens = await this.syncFromDiskIfChanged(domain);
+      return { tokens: diskTokens, envCreds: undefined, envActive: false };
+    }
+
+    const envRefreshHash = envCreds.refreshToken ? hashEnvToken(envCreds.refreshToken) : undefined;
+    const diskTokens = snapshot.tokens;
+    const matchesPersistedEnv = Boolean(
+      envRefreshHash && diskTokens?.envSourceHash === envRefreshHash
+    );
+
+    if (matchesPersistedEnv && diskTokens) {
+      const cached = this.envSessionTokens.get(domain);
+      const useCached =
+        cached &&
+        cached.fingerprint === envCreds.fingerprint &&
+        cached.tokens.obtainedAt > diskTokens.obtainedAt;
+      const resolved = useCached ? cached.tokens : diskTokens;
+      if (!useCached) {
+        this.envSessionTokens.set(domain, {
+          fingerprint: envCreds.fingerprint,
+          tokens: diskTokens,
+        });
+      }
+      return { tokens: resolved, envCreds, envActive: true };
+    }
+
+    return {
+      tokens: this.resolveEnvTokenSet(domain, envCreds),
+      envCreds,
+      envActive: true,
+    };
+  }
+
   /**
    * Returns the active {@link SessionAlertNotifier} instance.
    */
@@ -455,10 +573,9 @@ export class AuthManager {
               continue;
             }
             try {
-              const envCreds = this.getEnvCredentials(target);
-              const tokens = envCreds
-                ? this.resolveEnvTokenSet(target, envCreds)
-                : await this.withCredentialLock(target, () => this.syncFromDiskIfChanged(target));
+              const { tokens } = await this.withCredentialLock(target, () =>
+                this.resolveActiveSession(target)
+              );
 
               if (!tokens) {
                 continue;
@@ -871,7 +988,15 @@ export class AuthManager {
         );
       }
       const prevAutoRefresh = await this.storage.getAutoRefreshState(domain);
-      await this.storage.saveTokens(stored);
+      const supersededHash = this.getCurrentEnvHashForDomain(domain);
+      await this.storage.saveTokens(
+        stored,
+        supersededHash ? { supersededEnvTokenHash: supersededHash } : undefined
+      );
+      if (supersededHash) {
+        this.recordSupersededEnvHash(domain, supersededHash);
+      }
+      this.envSessionTokens.delete(domain);
       await this.storage.clearAutoRefreshState(domain);
       this.bumpCredentialGeneration(domain);
       await this.recordDiskSyncState(domain, stored);
@@ -962,7 +1087,15 @@ export class AuthManager {
         );
       }
       const prevAutoRefresh = await this.storage.getAutoRefreshState(domain);
-      await this.storage.saveTokens(stored);
+      const supersededHash = this.getCurrentEnvHashForDomain(domain);
+      await this.storage.saveTokens(
+        stored,
+        supersededHash ? { supersededEnvTokenHash: supersededHash } : undefined
+      );
+      if (supersededHash) {
+        this.recordSupersededEnvHash(domain, supersededHash);
+      }
+      this.envSessionTokens.delete(domain);
       await this.storage.clearAutoRefreshState(domain);
       this.bumpCredentialGeneration(domain);
       await this.recordDiskSyncState(domain, stored);
@@ -1018,8 +1151,27 @@ export class AuthManager {
       envCreds = undefined;
     }
 
-    if (envCreds) {
-      const envTokens = this.resolveEnvTokenSet(domain, envCreds);
+    const snapshot = await this.storage.getDomainStoreSnapshot(domain);
+
+    if (envCreds && !this.isEnvSuperseded(domain, envCreds, snapshot.supersededEnvTokenHash)) {
+      const envRefreshHash = envCreds.refreshToken
+        ? hashEnvToken(envCreds.refreshToken)
+        : undefined;
+      const persistedMatches = Boolean(
+        envRefreshHash && snapshot.tokens?.envSourceHash === envRefreshHash
+      );
+      const cached = this.envSessionTokens.get(domain);
+      const useCached =
+        cached &&
+        cached.fingerprint === envCreds.fingerprint &&
+        (!persistedMatches ||
+          !snapshot.tokens ||
+          cached.tokens.obtainedAt > snapshot.tokens.obtainedAt);
+      const envTokens =
+        persistedMatches && snapshot.tokens && !useCached
+          ? snapshot.tokens
+          : this.resolveEnvTokenSet(domain, envCreds);
+
       const hasAccessToken = Boolean(envTokens.accessToken);
       const remainingMs = hasAccessToken ? envTokens.expiresAt - now : 0;
       const isExpired = !hasAccessToken || remainingMs <= 0;
@@ -1042,7 +1194,7 @@ export class AuthManager {
       };
     }
 
-    const tokens = await this.storage.getTokens(domain);
+    const tokens = snapshot.tokens;
     if (!tokens) {
       return {
         domain,
@@ -1085,9 +1237,18 @@ export class AuthManager {
     domain?: OlxDomain
   ): Promise<{ cleared: boolean; storagePath: string; envSessionActive: boolean }> {
     const envDomain = this.resolveEnvAuthDomain();
+    const checkDomain = domain ?? envDomain;
     let envSessionActive = false;
     try {
-      envSessionActive = Boolean(this.getEnvCredentials(domain ?? envDomain));
+      const envCreds = this.getEnvCredentials(checkDomain);
+      if (envCreds) {
+        const snapshot = await this.storage.getDomainStoreSnapshot(checkDomain);
+        envSessionActive = !this.isEnvSuperseded(
+          checkDomain,
+          envCreds,
+          snapshot.supersededEnvTokenHash
+        );
+      }
     } catch {
       envSessionActive = false;
     }
@@ -1096,6 +1257,7 @@ export class AuthManager {
       return this.withCredentialLock(domain, async () => {
         const cleared = await this.storage.clearDomain(domain);
         this.envSessionTokens.delete(domain);
+        this.supersededEnvHashes.delete(domain);
         this.bumpCredentialGeneration(domain);
         await this.recordDiskSyncState(domain, undefined);
         return { cleared, storagePath: this.storage.getFilePath(), envSessionActive };
@@ -1105,6 +1267,7 @@ export class AuthManager {
     return this.withAllCredentialLocks(async () => {
       await this.storage.clearAll();
       this.envSessionTokens.clear();
+      this.supersededEnvHashes.clear();
       for (const d of SUPPORTED_DOMAINS) {
         this.bumpCredentialGeneration(d);
         this.lastKnownFileMtimeMs.delete(d);
@@ -1139,18 +1302,11 @@ export class AuthManager {
     }
 
     const { tokens, generation, envActive } = await this.withCredentialLock(domain, async () => {
-      const envCreds = this.getEnvCredentials(domain);
-      if (envCreds) {
-        return {
-          tokens: this.resolveEnvTokenSet(domain, envCreds),
-          generation: this.getCredentialGeneration(domain),
-          envActive: true,
-        };
-      }
+      const session = await this.resolveActiveSession(domain);
       return {
-        tokens: await this.syncFromDiskIfChanged(domain),
+        tokens: session.tokens,
         generation: this.getCredentialGeneration(domain),
-        envActive: false,
+        envActive: session.envActive,
       };
     });
 
@@ -1286,8 +1442,7 @@ export class AuthManager {
         );
       }
 
-      const currentEnvCreds = this.getEnvCredentials(domain);
-      const diskTokens = currentEnvCreds ? undefined : await this.syncFromDiskIfChanged(domain);
+      const session = await this.resolveActiveSession(domain);
 
       const startGen = this.getCredentialGeneration(domain);
       if (expectedGeneration !== undefined && startGen !== expectedGeneration) {
@@ -1301,8 +1456,8 @@ export class AuthManager {
       entry.snapshotTaken = true;
       return {
         startGeneration: startGen,
-        existing: currentEnvCreds ? this.resolveEnvTokenSet(domain, currentEnvCreds) : diskTokens,
-        envCreds: currentEnvCreds,
+        existing: session.tokens,
+        envCreds: session.envCreds,
       };
     });
 
@@ -1346,10 +1501,7 @@ export class AuthManager {
       return this.withCredentialLock(domain, async () => {
         const currentGeneration = this.getCredentialGeneration(domain);
         if (currentGeneration !== startGeneration) {
-          const latestEnv = this.getEnvCredentials(domain);
-          const newer = latestEnv
-            ? this.resolveEnvTokenSet(domain, latestEnv)
-            : await this.storage.getTokens(domain);
+          const { tokens: newer } = await this.resolveActiveSession(domain);
           if (!newer) {
             throw new OlxAuthError(
               `Authentication session for ${domain} was cleared while refreshing.`
@@ -1357,11 +1509,34 @@ export class AuthManager {
           }
           return { tokens: newer, generation: currentGeneration, switched: true };
         }
+        const envSourceHash = envCreds.refreshToken
+          ? hashEnvToken(envCreds.refreshToken)
+          : undefined;
+        const persistedEnvTokens: StoredTokenSet = {
+          ...updated,
+          ...(envSourceHash !== undefined ? { envSourceHash } : {}),
+        };
         this.envSessionTokens.set(domain, {
           fingerprint: envCreds.fingerprint,
-          tokens: updated,
+          tokens: persistedEnvTokens,
         });
-        return { tokens: updated, generation: currentGeneration, switched: false };
+        if (envSourceHash !== undefined) {
+          try {
+            await this.storage.saveTokens(persistedEnvTokens);
+            await this.recordDiskSyncState(domain, persistedEnvTokens);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+              logger.warn(
+                `Unable to persist rotated env session tokens for ${domain} (${code}); continuing in memory`,
+                { domain, code }
+              );
+            } else {
+              throw error;
+            }
+          }
+        }
+        return { tokens: persistedEnvTokens, generation: currentGeneration, switched: false };
       });
     }
 

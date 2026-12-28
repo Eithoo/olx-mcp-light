@@ -11,7 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AuthStorage } from '../../src/auth/storage.js';
+import { AuthManager } from '../../src/auth/manager.js';
+import { AuthStorage, hashEnvToken } from '../../src/auth/storage.js';
 import { SUPPORTED_DOMAINS } from '../../src/config/domains.js';
 import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
 import {
@@ -230,7 +231,7 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       expect(report.authStatus['olx.ro']?.authenticated).toBe(false);
     });
 
-    it('reports authenticated: true when access token is expired but refresh token exists', async () => {
+    it('reports authenticated: true when access token is empty or expired and refresh token exists', async () => {
       const pastExpiry = Date.now() - 60_000;
       await authStorage.saveTokens({
         domain: 'olx.ro',
@@ -240,10 +241,84 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
         expiresAt: pastExpiry,
         obtainedAt: Date.now() - 3600_000,
       });
+      await authStorage.saveTokens({
+        domain: 'olx.ua',
+        accessToken: '',
+        refreshToken: 'valid-ua-refresh',
+        tokenType: 'Bearer',
+        expiresAt: Date.now() + 3600_000,
+        obtainedAt: Date.now(),
+      });
 
       const report = await performHealthCheck({ httpClient, authStorage });
       expect(report.authStatus['olx.ro']?.authenticated).toBe(true);
       expect(report.authStatus['olx.ro']?.hasRefreshToken).toBe(true);
+      expect(report.authStatus['olx.ua']?.authenticated).toBe(true);
+      expect(report.authStatus['olx.ua']?.source).toBe('stored');
+      expect(report.authStatus['olx.ua']?.hasRefreshToken).toBe(true);
+    });
+
+    it('respects supersededEnvTokenHashes and envSourceHash when reporting authStatus source', async () => {
+      const now = Date.now();
+      const envToken = 'static-env-refresh-token';
+      process.env.OLX_AUTH_DOMAIN = 'olx.pl';
+      process.env.OLX_REFRESH_TOKEN = envToken;
+
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'rotated-access',
+        refreshToken: 'rotated-refresh',
+        tokenType: 'Bearer',
+        expiresAt: now + 3600_000,
+        obtainedAt: now,
+        envSourceHash: hashEnvToken(envToken),
+      });
+
+      const activeEnvReport = await performHealthCheck({ httpClient, authStorage });
+      expect(activeEnvReport.authStatus['olx.pl']?.authenticated).toBe(true);
+      expect(activeEnvReport.authStatus['olx.pl']?.source).toBe('env');
+      expect(activeEnvReport.authStatus['olx.pl']?.hasRefreshToken).toBe(true);
+
+      // Superseding the static env token switches source to 'stored'
+      await authStorage.saveTokens(
+        {
+          domain: 'olx.pl',
+          accessToken: 'manual-access',
+          refreshToken: 'manual-refresh',
+          tokenType: 'Bearer',
+          expiresAt: now + 3600_000,
+          obtainedAt: now + 1000,
+        },
+        { supersededEnvTokenHash: hashEnvToken(envToken) }
+      );
+
+      const supersededReport = await performHealthCheck({ httpClient, authStorage });
+      expect(supersededReport.authStatus['olx.pl']?.authenticated).toBe(true);
+      expect(supersededReport.authStatus['olx.pl']?.source).toBe('stored');
+
+      // Also verify in-memory supersededEnvHashes on AuthManager is honored
+      const memAuthPath = path.join(os.tmpdir(), `health-mem-sup-${Date.now()}.json`);
+      const memStorage = new AuthStorage(memAuthPath);
+      const memManager = new AuthManager(httpClient, memStorage);
+      try {
+        await memManager.completeLogin(
+          { accessToken: 'direct-access-tok', refreshToken: 'direct-refresh-tok' },
+          'olx.pl'
+        );
+        // Remove persisted supersededEnvTokenHashes to isolate in-memory AuthManager tracking
+        const loaded = await memStorage.load();
+        delete loaded.supersededEnvTokenHashes;
+        await memStorage.save(loaded);
+
+        const memSupersededReport = await performHealthCheck({
+          httpClient,
+          authStorage: memStorage,
+          authManager: memManager,
+        });
+        expect(memSupersededReport.authStatus['olx.pl']?.source).toBe('stored');
+      } finally {
+        await fs.unlink(memAuthPath).catch(() => undefined);
+      }
     });
 
     it('reports authenticated: false when access token is expired and no refresh token exists', async () => {
@@ -284,6 +359,86 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       expect(report.probeResult?.domain).toBe('olx.pl');
       expect(typeof report.probeResult?.latencyMs).toBe('number');
       expect(report.probeResult?.latencyMs).toBeGreaterThanOrEqual(0);
+    });
+
+    it('detects HTTP 200 HTML challenge pages as html_on_json_endpoint during probe_network without clearing wafState', async () => {
+      // Trigger an active WAF cooldown on olx.pl before probing
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 403,
+        headers: { 'content-type': 'text/html' },
+        body: '<html><title>Cloudflare</title></html>',
+      });
+      await expect(
+        httpClient.requestJson({
+          url: 'https://www.olx.pl/api/v1/offers/',
+          method: 'GET',
+          domain: 'olx.pl',
+        })
+      ).rejects.toThrow();
+      expect(httpClient.getWafStatus('olx.pl').blocked).toBe(true);
+
+      // Probe returns HTTP 200 HTML challenge on the JSON endpoint
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        body: '<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>',
+      });
+
+      const report = await performHealthCheck({
+        probeNetwork: true,
+        domain: 'olx.pl',
+        httpClient,
+        authStorage,
+      });
+
+      expect(report.status).toBe('degraded');
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.error).toContain('HTML');
+      expect(report.wafStatus['olx.pl']?.blocked).toBe(true);
+      expect(httpClient.getWafStatus('olx.pl').blocked).toBe(true);
+    });
+
+    it('aggregates requiresManualIntervention and cooldownActive across all supported domains', async () => {
+      const futureCooldownRo = Date.now() + 600_000;
+      await authStorage.saveAutoRefreshState('olx.ro', {
+        cooldownUntil: futureCooldownRo,
+        lastAttemptAt: Date.now() - 1000,
+        lastError: 'invalid_grant on olx.ro',
+        requiresManualIntervention: true,
+      });
+
+      // Checking health for olx.pl still surfaces olx.ro intervention & cooldown
+      const reportForPl = await performHealthCheck({
+        domain: 'olx.pl',
+        httpClient,
+        authStorage,
+      });
+      expect(reportForPl.autoRefresh.requiresManualIntervention).toBe(true);
+      expect(reportForPl.autoRefresh.cooldownActive).toBe(true);
+      expect(reportForPl.autoRefresh.cooldownUntil).toBe(
+        new Date(futureCooldownRo).toISOString()
+      );
+      expect(reportForPl.autoRefresh.lastError).toBe('invalid_grant on olx.ro');
+
+      // When target domain olx.pl also has its own active cooldown and error, target domain fields are preferred
+      const futureCooldownPl = Date.now() + 300_000;
+      await authStorage.saveAutoRefreshState('olx.pl', {
+        cooldownUntil: futureCooldownPl,
+        lastAttemptAt: Date.now() - 500,
+        lastError: 'pl-specific error',
+        requiresManualIntervention: false,
+      });
+      const reportWithBoth = await performHealthCheck({
+        domain: 'olx.pl',
+        httpClient,
+        authStorage,
+      });
+      expect(reportWithBoth.autoRefresh.requiresManualIntervention).toBe(true);
+      expect(reportWithBoth.autoRefresh.cooldownActive).toBe(true);
+      expect(reportWithBoth.autoRefresh.cooldownUntil).toBe(
+        new Date(futureCooldownPl).toISOString()
+      );
+      expect(reportWithBoth.autoRefresh.lastError).toBe('pl-specific error');
     });
 
     it('marks status: degraded on upstream 403 Forbidden (WAF block)', async () => {
