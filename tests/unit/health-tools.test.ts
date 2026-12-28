@@ -18,6 +18,7 @@ import {
   CheckHealthInputSchema,
   maskProxyUrl,
   performHealthCheck,
+  PROBE_TIMEOUT_MS,
   registerHealthTools,
   SERVER_VERSION,
 } from '../../src/tools/health.tools.js';
@@ -472,6 +473,98 @@ describe('Feature 22: check_health Diagnostic Tool', () => {
       expect(report.autoRefresh.requiresManualIntervention).toBe(true);
       expect(report.autoRefresh.lastError).not.toContain('secret-jwt-12345678');
       expect(report.autoRefresh.lastError).toContain('Bearer ***');
+    });
+
+    it('aborts AbortSignal on probeNetwork timeout so queued and in-flight requests cancel cleanly', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+      const loadSpy = vi.spyOn(authStorage, 'load').mockResolvedValue({
+        version: 1,
+        tokens: {},
+        pendingPkce: {},
+      });
+      const createdClients: OlxHttpClient[] = [];
+      try {
+        // Part A: Queued request in pacing sleep is cancelled before requester() is ever invoked
+        const queuedRequester = vi.fn<HttpRequester>().mockResolvedValue({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ data: [] }),
+        });
+        const queuedHttp = new OlxHttpClient({
+          requester: queuedRequester,
+          baseRetryDelayMs: 0,
+          maxRetries: 0,
+          minRequestIntervalMs: 60_000,
+        });
+        createdClients.push(queuedHttp);
+
+        // Seed pacing timestamp so next request waits ~60s in runWithPacing
+        await queuedHttp.requestText({ url: 'https://www.olx.pl/api/v1/offers/', domain: 'olx.pl' });
+        expect(queuedRequester).toHaveBeenCalledTimes(1);
+
+        const queuedProbePromise = performHealthCheck({
+          probeNetwork: true,
+          domain: 'olx.pl',
+          httpClient: queuedHttp,
+          authStorage,
+        });
+
+        // Flush microtasks so authStorage.load() resolves and probeTimer + pacing sleep are registered
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(queuedHttp.getRateLimitStatus('olx.pl').queuedRequests).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        const queuedReport = await queuedProbePromise;
+        expect(queuedReport.status).toBe('degraded');
+        expect(queuedReport.probeResult?.success).toBe(false);
+        expect(queuedReport.probeResult?.error).toMatch(/timed out/i);
+        expect(queuedRequester).toHaveBeenCalledTimes(1);
+        expect(queuedHttp.getRateLimitStatus('olx.pl').queuedRequests).toBe(0);
+
+        // Part B: In-flight request receives AbortSignal and observes signal.aborted === true on timeout
+        let observedSignal: AbortSignal | undefined;
+        let resolveInFlightStarted!: () => void;
+        const inFlightStarted = new Promise<void>((resolve) => {
+          resolveInFlightStarted = resolve;
+        });
+        const inFlightRequester = vi.fn<HttpRequester>().mockImplementation(
+          (opts) =>
+            new Promise(() => {
+              observedSignal = opts.signal as AbortSignal | undefined;
+              resolveInFlightStarted();
+            })
+        );
+        const inFlightHttp = new OlxHttpClient({
+          requester: inFlightRequester,
+          baseRetryDelayMs: 0,
+          maxRetries: 0,
+          minRequestIntervalMs: 0,
+        });
+        createdClients.push(inFlightHttp);
+
+        const inFlightPromise = performHealthCheck({
+          probeNetwork: true,
+          domain: 'olx.pl',
+          httpClient: inFlightHttp,
+          authStorage,
+        });
+
+        await inFlightStarted;
+        expect(observedSignal).toBeDefined();
+        expect(observedSignal?.aborted).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        const inFlightReport = await inFlightPromise;
+        expect(inFlightReport.status).toBe('degraded');
+        expect(observedSignal?.aborted).toBe(true);
+      } finally {
+        loadSpy.mockRestore();
+        for (const client of createdClients) {
+          client.destroy();
+        }
+        vi.useRealTimers();
+      }
     });
   });
 

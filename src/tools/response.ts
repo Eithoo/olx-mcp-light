@@ -6,6 +6,7 @@
  */
 
 import { OlxError } from '../http/errors.js';
+import { redactSensitiveText } from '../utils/redact.js';
 
 /**
  * Shared options for MCP tool registration helpers.
@@ -123,7 +124,7 @@ export function toToolError(error: unknown): ToolExecutionResult {
       : {
           error: true,
           code: 'UNKNOWN_ERROR',
-          message: error instanceof Error ? error.message : String(error),
+          message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
         };
   return {
     isError: true,

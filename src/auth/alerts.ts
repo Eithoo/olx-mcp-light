@@ -10,7 +10,7 @@ import https from 'node:https';
 import { isIP, isIPv4, isIPv6, type LookupFunction } from 'node:net';
 import type { OlxDomain } from '../config/domains.js';
 import { OlxError } from '../http/errors.js';
-import { redactSensitiveText } from '../utils/formatters.js';
+import { redactSensitiveText } from '../utils/redact.js';
 import { logger } from '../utils/logger.js';
 
 export type SessionAlertEvent =
@@ -130,6 +130,18 @@ function isDisallowedAlertIpv6(hostname: string): boolean {
     return true;
   }
 
+  // Block NAT64 64:ff9b::/96 (RFC 6052 well-known prefix that can embed IPv4 metadata/unspecified ranges)
+  if (
+    hextets[0] === 0x0064 &&
+    hextets[1] === 0xff9b &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0
+  ) {
+    return true;
+  }
+
   // Block IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96 except ::1) targeting 0.0.0.0/8 or 169.254.0.0/16
   const leadingZeroPrefix =
     hextets[0] === 0 &&
@@ -195,7 +207,10 @@ export function createAlertSafeDnsLookup(
   customAsyncLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>,
   timeoutMs: number = DEFAULT_ALERT_TIMEOUT_MS
 ): LookupFunction {
-  const effectiveTimeoutMs = Math.min(Math.max(Math.floor(timeoutMs), 1), MAX_ALERT_TIMEOUT_MS);
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.max(1, Math.min(Math.floor(timeoutMs), MAX_ALERT_TIMEOUT_MS))
+      : DEFAULT_ALERT_TIMEOUT_MS;
 
   return ((
     hostname: string,
@@ -288,7 +303,7 @@ export function createAlertSafeDnsLookup(
     };
 
     if (customAsyncLookup) {
-      const lookupPromise = customAsyncLookup(normalizedHost);
+      const lookupPromise = Promise.resolve().then(() => customAsyncLookup(normalizedHost));
       lookupPromise.catch(() => undefined);
       void lookupPromise.then(
         (entries) => inspectAndFinish(entries),
@@ -419,7 +434,7 @@ export class SessionAlertNotifier {
       options.timeoutMs !== undefined &&
       Number.isFinite(options.timeoutMs) &&
       options.timeoutMs > 0
-        ? Math.min(Math.floor(options.timeoutMs), MAX_ALERT_TIMEOUT_MS)
+        ? Math.max(1, Math.min(Math.floor(options.timeoutMs), MAX_ALERT_TIMEOUT_MS))
         : DEFAULT_ALERT_TIMEOUT_MS;
 
     this.customFetcher = options.fetcher;
