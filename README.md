@@ -101,8 +101,9 @@ src/
 ├── utils/
 │   ├── currency.ts         # Cross-currency conversion & ceiling rounding across all 9 OLX markets
 │   ├── formatters.ts       # Multi-script transliteration (normalizeSlug), HTML stripper & URL parser
+│   ├── logger.ts           # Stderr-only structured logger preserving stdout for MCP JSON-RPC frames
 │   ├── lru-cache.ts        # Bounded LRU cache with optional TTL for 24/7 daemon memory safety
-│   └── logger.ts           # Stderr-only structured logger preserving stdout for MCP JSON-RPC frames
+│   └── redact.ts           # Zero-dependency proxy, token, header & log/ANSI sanitization helpers
 ├── server.ts               # Dependency injection container & McpServer factory
 └── index.ts                # Public ESM-only library barrel export, CLI dispatcher & stdio entrypoint
 ```

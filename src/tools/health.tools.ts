@@ -28,7 +28,8 @@ import {
 } from '../config/domains.js';
 import { resolveToolMode, type OlxToolMode } from '../config/tool-mode.js';
 import { OlxHttpClient, type RateLimitStatus, type WafStatus } from '../http/client.js';
-import { formatSafeIsoDate, maskProxyUrl, redactSensitiveText } from '../utils/formatters.js';
+import { formatSafeIsoDate } from '../utils/formatters.js';
+import { maskProxyUrl, redactSensitiveText } from '../utils/redact.js';
 import { SERVER_VERSION } from '../version.js';
 import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
 
@@ -290,6 +291,7 @@ export async function performHealthCheck(
             ? `${domainConfig.baseUrl}/api/relevance/v4/search?facet_limit=1&location=${domainConfig.defaultLocationId ?? '1000001'}`
             : `${domainConfig.baseUrl}/api/v1/offers/?limit=1`;
 
+        const controller = new AbortController();
         const probePromise = httpClient.requestText({
           url: probeUrl,
           method: 'GET',
@@ -297,12 +299,15 @@ export async function performHealthCheck(
           timeoutMs: PROBE_TIMEOUT_MS,
           maxRetries: 0,
           bypassWafCheck: true,
+          signal: controller.signal,
         });
         probePromise.catch(() => undefined);
 
         const timeoutPromise = new Promise<never>((_, reject) => {
           probeTimer = setTimeout(() => {
-            reject(new Error(`Network probe timed out after ${PROBE_TIMEOUT_MS}ms`));
+            const timeoutErr = new Error(`Network probe timed out after ${PROBE_TIMEOUT_MS}ms`);
+            controller.abort(timeoutErr);
+            reject(timeoutErr);
           }, PROBE_TIMEOUT_MS);
           if (typeof probeTimer.unref === 'function') {
             probeTimer.unref();

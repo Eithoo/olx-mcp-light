@@ -6,6 +6,8 @@
  * strongly-typed `OlxError` subclass with a machine-readable `code`.
  */
 
+import { redactSensitiveText, sanitizeLogText } from '../utils/redact.js';
+
 /**
  * Machine-readable error codes emitted across `olx-mcp-light`.
  */
@@ -53,37 +55,11 @@ export interface OlxWafErrorDetails {
   readonly strikeCount?: number;
 }
 
-function stripNonLineControlChars(text: string): string {
-  return text
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, ' ')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ');
-}
-
-function redactErrorText(text: string): string {
-  return stripNonLineControlChars(text)
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s]+)@([^/\s@]+)/gi, '$1:***@$3')
-    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '$1: ***')
-    .replace(/\b(authorization)\s*:\s*(?:Bearer|Basic)\s+[^\s;"']+/gi, '$1: ***')
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 ***')
-    .replace(
-      /\b(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)=[^&\s;"']+/gi,
-      '$1=***'
-    )
-    .replace(
-      /"(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)"\s*:\s*"[^"]*"/gi,
-      '"$1":"***"'
-    )
-    .replace(/eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, 'eyJ***.***');
-}
-
 function sanitizeUpstreamRetryAfter(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
-  const normalized = redactErrorText(value)
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const normalized = sanitizeLogText(value).trim();
   if (!normalized) {
     return undefined;
   }
@@ -97,7 +73,7 @@ function truncateResponseBody(body: string | undefined): string | undefined {
   if (body === undefined) {
     return undefined;
   }
-  const redacted = redactErrorText(body);
+  const redacted = redactSensitiveText(body);
   if (redacted.length <= MAX_ERROR_BODY_LENGTH) {
     return redacted;
   }
@@ -111,7 +87,7 @@ export class OlxError extends Error {
   public readonly code: OlxErrorCode | string;
 
   constructor(message: string, code: OlxErrorCode | string = 'OLX_ERROR', options?: ErrorOptions) {
-    super(redactErrorText(message), options);
+    super(redactSensitiveText(message), options);
     this.name = new.target.name;
     this.code = code;
     Object.setPrototypeOf(this, new.target.prototype);
@@ -148,7 +124,7 @@ export class OlxApiError extends OlxError {
   ) {
     super(message, 'OLX_API_ERROR', options);
     this.statusCode = statusCode;
-    this.url = redactErrorText(url);
+    this.url = redactSensitiveText(url);
     this.responseBody = truncateResponseBody(responseBody);
   }
 
@@ -194,8 +170,8 @@ export class OlxWafError extends OlxError {
     retryAfterMs?: number,
     meta?: OlxWafErrorDetails
   ) {
-    const safeUrl = redactErrorText(url);
-    const safeDetails = details !== undefined ? redactErrorText(details) : undefined;
+    const safeUrl = redactSensitiveText(url);
+    const safeDetails = details !== undefined ? redactSensitiveText(details) : undefined;
     super(
       `Request to ${safeUrl} was blocked by WAF / anti-bot protection (HTTP ${statusCode})${
         safeDetails ? `: ${safeDetails}` : ''
@@ -240,7 +216,7 @@ export class OlxGeoBlockError extends OlxError {
   public readonly url: string;
 
   constructor(domain: string, url: string) {
-    const safeUrl = redactErrorText(url);
+    const safeUrl = redactSensitiveText(url);
     super(
       `Access to ${domain} (${safeUrl}) is regionally restricted (Akamai Geo-Fence). Set OLX_PROXY_URL to a regional proxy to query ${domain}.`,
       'OLX_GEO_BLOCKED'

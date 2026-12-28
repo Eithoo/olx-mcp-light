@@ -5,6 +5,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AtlasV1Adapter } from '../../src/adapters/atlas-v1.js';
+import {
+  createAlertSafeDnsLookup,
+  DEFAULT_ALERT_TIMEOUT_MS,
+  MAX_ALERT_TIMEOUT_MS,
+  SessionAlertNotifier,
+  validateAlertWebhookUrl,
+} from '../../src/auth/alerts.js';
 import { AuthManager } from '../../src/auth/manager.js';
 import { parseCallbackInput } from '../../src/auth/pkce.js';
 import { AuthStorage } from '../../src/auth/storage.js';
@@ -20,8 +27,11 @@ import {
 } from '../../src/http/client.js';
 import { OlxApiError, OlxAuthError, OlxError } from '../../src/http/errors.js';
 import { isDirectExecution } from '../../src/index.js';
+import { toToolError } from '../../src/tools/response.js';
 import { getEnvExchangeRatesFromPln } from '../../src/utils/currency.js';
-import { redactSensitiveText, validateOlxHttpsUrl } from '../../src/utils/formatters.js';
+import { validateOlxHttpsUrl } from '../../src/utils/formatters.js';
+import { logger } from '../../src/utils/logger.js';
+import { maskProxyUrl, redactSensitiveText, sanitizeLogText } from '../../src/utils/redact.js';
 
 describe('Security, Auth, HTTP & Runtime Hardening', () => {
   describe('SSRF Protection in validateOlxHttpsUrl & AtlasV1Adapter.resolveOfferId', () => {
@@ -892,6 +902,341 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
         client.destroy();
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
+    });
+  });
+
+  describe('Unified Redaction, Log Sanitization, Error Boundary & Alert SSRF Guards', () => {
+    it.each([
+      {
+        name: 'user:pass@host',
+        input: 'http://alice:s3cr3t@proxy.internal:8080',
+        expected: 'http://alice:***@proxy.internal:8080/',
+      },
+      {
+        name: 'username-only token',
+        input: 'http://token@proxy:8080',
+        expected: 'http://***@proxy:8080/',
+      },
+      {
+        name: 'password-only',
+        input: 'http://:secret@proxy:8080',
+        expected: 'http://:***@proxy:8080/',
+      },
+      {
+        name: 'malformed URL with user:pass and invalid host whitespace',
+        input: 'http://alice:secret@proxy host:8080',
+        expected: 'http://alice:***@proxy host:8080',
+      },
+      {
+        name: 'malformed URL with username-only token',
+        input: 'http://token@bad proxy:8080',
+        expected: 'http://***@bad proxy:8080',
+      },
+      {
+        name: 'malformed URL with password-only',
+        input: 'http://:secret@bad proxy:8080',
+        expected: 'http://:***@bad proxy:8080',
+      },
+      {
+        name: 'schemeless user:pass@host',
+        input: 'alice_user:secret@proxy.internal:8080',
+        expected: 'alice_user:***@proxy.internal:8080',
+      },
+      {
+        name: 'schemeless :pass@host',
+        input: ':secret@proxy.internal:8080',
+        expected: ':***@proxy.internal:8080',
+      },
+      {
+        name: 'schemeless token@host',
+        input: 'token@proxy.internal:8080',
+        expected: '***@proxy.internal:8080',
+      },
+      {
+        name: 'IPv6 user:pass',
+        input: 'https://user:pass@[::1]:8080/path',
+        expected: 'https://user:***@[::1]:8080/path',
+      },
+      {
+        name: 'IPv6 username-only token',
+        input: 'https://token@[::1]:8080/path',
+        expected: 'https://***@[::1]:8080/path',
+      },
+    ])('maskProxyUrl masks $name', ({ input, expected }) => {
+      expect(maskProxyUrl(input)).toBe(expected);
+    });
+
+    it('redactSensitiveText redacts headers, escaped JSON secrets, OAuth ?code=, OLX tokens/JWTs, and decoded proxy creds while preserving query emails', () => {
+      const rawHeaders = [
+        'Authorization: Bearer header-secret-token-123',
+        'Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==',
+        'Cookie: session_id=cookie-secret-1; theme=dark',
+        'Set-Cookie: sid=setcookie-secret-1; Path=/; HttpOnly',
+        'Standalone Bearer standaloneToken1234 and Basic c2VjcmV0VG9rZW4=',
+      ].join('\n');
+      const redactedHeaders = redactSensitiveText(rawHeaders);
+      expect(redactedHeaders).toContain('Authorization: ***');
+      expect(redactedHeaders).toContain('Proxy-Authorization: ***');
+      expect(redactedHeaders).toContain('Cookie: ***');
+      expect(redactedHeaders).toContain('Set-Cookie: ***');
+      expect(redactedHeaders).toContain('Bearer ***');
+      expect(redactedHeaders).toContain('Basic ***');
+      expect(redactedHeaders).not.toContain('header-secret-token-123');
+      expect(redactedHeaders).not.toContain('dXNlcjpwYXNzd29yZA==');
+      expect(redactedHeaders).not.toContain('cookie-secret-1');
+      expect(redactedHeaders).not.toContain('setcookie-secret-1');
+      expect(redactedHeaders).not.toContain('standaloneToken1234');
+      expect(redactedHeaders).not.toContain('c2VjcmV0VG9rZW4=');
+
+      const jsonPayload = JSON.stringify({
+        cookie: 'sid=secret-cookie',
+        'set-cookie': 'sid=secret-set-cookie',
+        authorization: 'Bearer json-auth-secret',
+        'proxy-authorization': 'Basic json-proxy-secret',
+        access_token: 'olx-at-1',
+        refresh_token: 'olx-rt-1',
+        id_token: 'olx-it-1',
+        client_secret: 'olx-cs-1',
+        code_verifier: 'olx-cv-1',
+        accessToken: 'olx-at-2',
+        refreshToken: 'olx-rt-2',
+      });
+      const redactedJson = redactSensitiveText(jsonPayload);
+      for (const secret of [
+        'secret-cookie',
+        'secret-set-cookie',
+        'json-auth-secret',
+        'json-proxy-secret',
+        'olx-at-1',
+        'olx-rt-1',
+        'olx-it-1',
+        'olx-cs-1',
+        'olx-cv-1',
+        'olx-at-2',
+        'olx-rt-2',
+      ]) {
+        expect(redactedJson).not.toContain(secret);
+      }
+
+      const escapedJson = redactSensitiveText(
+        '{"client_secret":"abc\\"def","authorization":"Bearer x\\"y","accessToken":"tok\\"1"}'
+      );
+      expect(escapedJson).toBe(
+        '{"client_secret":"***","authorization":"***","accessToken":"***"}'
+      );
+
+      const oauthAndJwt =
+        'https://www.olx.pl/d/callback/?code=oauthFirst123&state=ok ' +
+        'https://www.olx.pl/d/callback/?state=ok&code=oauthSecond456#done ' +
+        'access_token=q_at&refresh_token=q_rt&id_token=q_it&client_secret=q_cs&code_verifier=q_cv&accessToken=q_at2&refreshToken=q_rt2 ' +
+        'jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sigPart12345';
+      const redactedOAuth = redactSensitiveText(oauthAndJwt);
+      expect(redactedOAuth).toContain('?code=***&state=ok');
+      expect(redactedOAuth).toContain('&code=***#done');
+      expect(redactedOAuth).toContain('eyJ***.***');
+      for (const secret of [
+        'oauthFirst123',
+        'oauthSecond456',
+        'q_at',
+        'q_rt',
+        'q_it',
+        'q_cs',
+        'q_cv',
+        'q_at2',
+        'q_rt2',
+        'sigPart12345',
+      ]) {
+        expect(redactedOAuth).not.toContain(secret);
+      }
+
+      // Username-only and password-only percent-decoded proxy credentials + IPv6 userinfo
+      const tokenProxy = 'http://tok%2Bsecret%3D1@proxy.internal:8443';
+      const redactedTokenLog = redactSensitiveText(
+        `Proxy ${tokenProxy} failed for raw tok+secret=1 and encoded tok%2Bsecret%3D1`,
+        tokenProxy
+      );
+      expect(redactedTokenLog).toContain('http://***@proxy.internal:8443');
+      expect(redactedTokenLog).not.toContain('tok+secret=1');
+      expect(redactedTokenLog).not.toContain('tok%2Bsecret%3D1');
+
+      const colonProxy = 'http://alice:p%40ss%3A123@proxy.internal:8080';
+      const colonRedacted = redactSensitiveText(
+        `Connect via ${colonProxy}/path (decoded p@ss:123 and encoded p%40ss%3A123)`,
+        colonProxy
+      );
+      expect(colonRedacted).not.toContain('p@ss:123');
+      expect(colonRedacted).not.toContain('p%40ss%3A123');
+      expect(redactSensitiveText('Failed https://token@[::1]:8080/path')).toBe(
+        'Failed https://***@[::1]:8080/path'
+      );
+      expect(redactSensitiveText('Failed https://:pass@[::1]:8080/path')).toBe(
+        'Failed https://:***@[::1]:8080/path'
+      );
+
+      // Query emails are never misredacted as URL userinfo
+      expect(redactSensitiveText('https://example.com?email=a@b.com')).toBe(
+        'https://example.com?email=a@b.com'
+      );
+      expect(redactSensitiveText('https://example.com/profile?contact=alice@example.org#top')).toBe(
+        'https://example.com/profile?contact=alice@example.org#top'
+      );
+    });
+
+    it('sanitizeLogText and logger strip ANSI CSI/OSC/2-byte sequences and C0/DEL control chars after redacting secrets', () => {
+      const rawLog =
+        '\u001b[31mCookie: sid=cookieSecretVal\r\n' +
+        'Authorization: Bearer bearerSecret1234\n' +
+        '\u001b]0;spoofedWindowTitle\u0007' +
+        '\u001b]8;;https://evil.example\u001b\\' +
+        '\u001bM\tSAFE_VISIBLE_LINE\u0000\u001f\u007f';
+
+      const sanitized = sanitizeLogText(rawLog);
+      expect(sanitized).not.toContain('cookieSecretVal');
+      expect(sanitized).not.toContain('bearerSecret1234');
+      expect(sanitized).not.toContain('spoofedWindowTitle');
+      expect(sanitized).not.toContain('evil.example');
+      expect(sanitized).not.toMatch(/\u001b/);
+      expect(sanitized).not.toMatch(/[\u0000-\u001f\u007f]/);
+      expect(sanitized).toContain('Cookie: ***');
+      expect(sanitized).toContain('Authorization: ***');
+      expect(sanitized).toContain('SAFE_VISIBLE_LINE');
+
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const prevLevel = process.env.OLX_LOG_LEVEL;
+      process.env.OLX_LOG_LEVEL = 'debug';
+      try {
+        logger.warn(
+          '\u001b[31mCookie: sid=secretCookieVal\r\nFAKE_LOG_LINE\u001b]0;spoofTitle\u0007\u001bM\tAuthorization: Bearer secretBearerTok\u007f',
+          { nested: 'line1\nline2\u001b[32m access_token=metaAccessSecret' }
+        );
+        const lines = stderrSpy.mock.calls.map((c) => String(c[0]));
+        const logged = lines.join('');
+        expect(logged).not.toContain('secretCookieVal');
+        expect(logged).not.toContain('secretBearerTok');
+        expect(logged).not.toContain('metaAccessSecret');
+        expect(logged).not.toContain('spoofTitle');
+        expect(logged).not.toMatch(/\u001b/);
+        expect(logged).not.toMatch(/[\r\t\u0000-\u0008\u000b-\u001f\u007f]/);
+        for (const line of lines) {
+          expect(line.endsWith('\n')).toBe(true);
+          expect(line.slice(0, -1)).not.toContain('\n');
+        }
+        expect(logged).toContain('FAKE_LOG_LINE');
+        expect(logged).toContain('Cookie: ***');
+      } finally {
+        stderrSpy.mockRestore();
+        if (prevLevel === undefined) {
+          delete process.env.OLX_LOG_LEVEL;
+        } else {
+          process.env.OLX_LOG_LEVEL = prevLevel;
+        }
+      }
+    });
+
+    it('toToolError redacts unexpected error messages before returning UNKNOWN_ERROR payload', () => {
+      const unexpectedErrResult = toToolError(
+        new Error(
+          'Unexpected failure via http://user:proxySecret99@127.0.0.1:8080/cb?code=oauthSecret123 ' +
+            'with Proxy-Authorization: Basic dXNlcjpwYXNz access_token=atSecret99 Authorization: Bearer eyJabcd.eyJefgh.ijkl'
+        )
+      );
+      expect(unexpectedErrResult.isError).toBe(true);
+      const unexpectedPayload = JSON.parse(unexpectedErrResult.content[0]!.text) as {
+        code: string;
+        message: string;
+      };
+      expect(unexpectedPayload.code).toBe('UNKNOWN_ERROR');
+      expect(unexpectedPayload.message).not.toContain('proxySecret99');
+      expect(unexpectedPayload.message).not.toContain('oauthSecret123');
+      expect(unexpectedPayload.message).not.toContain('dXNlcjpwYXNz');
+      expect(unexpectedPayload.message).not.toContain('atSecret99');
+      expect(unexpectedPayload.message).not.toContain('eyJabcd');
+      expect(unexpectedPayload.message).toContain('http://user:***@127.0.0.1:8080/cb?code=***');
+      expect(unexpectedPayload.message).toContain('Proxy-Authorization: ***');
+      expect(unexpectedPayload.message).toContain('access_token=***');
+      expect(unexpectedPayload.message).toContain('Authorization: ***');
+    });
+
+    it('blocks NAT64 64:ff9b::/96, falls back to DEFAULT_ALERT_TIMEOUT_MS on invalid timeoutMs, and wraps sync-throwing customAsyncLookup cleanly', async () => {
+      for (const badUrl of [
+        'https://[64:FF9B:0:0::10.0.0.1]/hook',
+        'https://[64:ff9b::169.254.169.254]/hook',
+        'https://[64:ff9b::a9fe:a9fe]/hook',
+      ]) {
+        expect(() => validateAlertWebhookUrl(badUrl)).toThrow(OlxError);
+      }
+
+      const nat64Lookup = createAlertSafeDnsLookup(async (host) => {
+        if (host === 'nat64-upper.example') {
+          return [{ address: '64:FF9B:0:0::10.0.0.1', family: 6 }];
+        }
+        return [{ address: '64:ff9b::a9fe:a9fe', family: 6 }];
+      });
+
+      for (const host of ['nat64-upper.example', 'nat64-comp.example']) {
+        await expect(
+          new Promise((resolve, reject) => {
+            nat64Lookup(host, { all: false }, (err, addr) => (err ? reject(err) : resolve(addr)));
+          })
+        ).rejects.toThrow(/Disallowed resolved IPv6/);
+        await expect(
+          new Promise((resolve, reject) => {
+            nat64Lookup(host, { all: true }, (err, addrs) => (err ? reject(err) : resolve(addrs)));
+          })
+        ).rejects.toThrow(/Disallowed resolved IPv6/);
+      }
+
+      // Invalid/non-positive timeoutMs falls back to DEFAULT_ALERT_TIMEOUT_MS instead of 1ms clamp
+      for (const invalidTimeout of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const fallbackLookup = createAlertSafeDnsLookup(
+          async () => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return [{ address: '93.184.216.34', family: 4 }];
+          },
+          invalidTimeout
+        );
+        const resolved = await new Promise<string>((resolve, reject) => {
+          fallbackLookup('public.example', {}, (err, addr) =>
+            err ? reject(err) : resolve(addr as string)
+          );
+        });
+        expect(resolved).toBe('93.184.216.34');
+
+        const notifier = new SessionAlertNotifier({
+          webhookUrl: 'https://hooks.example.com/hook',
+          timeoutMs: invalidTimeout,
+        });
+        expect((notifier as unknown as { timeoutMs: number }).timeoutMs).toBe(
+          DEFAULT_ALERT_TIMEOUT_MS
+        );
+      }
+
+      const clampedNotifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/hook',
+        timeoutMs: 1e12,
+      });
+      expect((clampedNotifier as unknown as { timeoutMs: number }).timeoutMs).toBe(
+        MAX_ALERT_TIMEOUT_MS
+      );
+
+      // Synchronous throws inside customAsyncLookup convert cleanly into async callback errors
+      const syncThrowLookup = createAlertSafeDnsLookup((() => {
+        throw new Error('synchronous lookup boom');
+      }) as unknown as (host: string) => Promise<Array<{ address: string; family: number }>>);
+
+      let syncThrownDuringCall = false;
+      const asyncErrPromise = new Promise<unknown>((resolve) => {
+        try {
+          syncThrowLookup('sync-throw.example', {}, (err) => resolve(err));
+        } catch {
+          syncThrownDuringCall = true;
+          resolve(undefined);
+        }
+      });
+      expect(syncThrownDuringCall).toBe(false);
+      const callbackErr = await asyncErrPromise;
+      expect(callbackErr).toBeInstanceOf(Error);
+      expect((callbackErr as Error).message).toBe('synchronous lookup boom');
     });
   });
 });

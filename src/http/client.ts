@@ -13,7 +13,7 @@ import https from 'node:https';
 import { isIPv4, isIPv6, type LookupFunction } from 'node:net';
 import { gotScraping } from 'got-scraping';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
-import { redactSensitiveText } from '../utils/formatters.js';
+import { redactSensitiveText } from '../utils/redact.js';
 import { logger } from '../utils/logger.js';
 import {
   OlxApiError,
@@ -51,6 +51,20 @@ export const DEFAULT_PACING_JITTER_MS = 150;
 
 /** Default rolling 60-second per-host request cap when using the live transport requester. */
 export const DEFAULT_MAX_REQUESTS_PER_MINUTE = 60;
+
+/** Minimum allowed environment-configured HTTP request timeout in milliseconds (1s). */
+export const MIN_HTTP_TIMEOUT_MS = 1_000;
+
+/** Maximum allowed environment-configured HTTP request timeout in milliseconds (120s). */
+export const MAX_HTTP_TIMEOUT_MS = 120_000;
+
+/** Maximum number of per-host pacing state entries retained in memory. */
+export const MAX_HOST_PACING_ENTRIES = 256;
+
+/** Idle time-to-live in milliseconds before an inactive host pacing entry is eligible for pruning (5m). */
+export const HOST_PACING_IDLE_TTL_MS = 5 * 60_000;
+
+const MAX_PACING_WAIT_MS = 30_000;
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const MIN_WAF_RETRY_AFTER_MS = 5_000;
@@ -96,6 +110,8 @@ export interface HttpRequestOptions {
   bypassWafCheck?: boolean;
   /** Do not trip the domain-wide WAF circuit breaker if this request encounters a challenge. */
   skipWafBreakerTrip?: boolean;
+  /** Optional AbortSignal to cancel pacing waits, sleep timers, and transport requests. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -185,6 +201,8 @@ export interface OlxHttpClientConfig {
   maxResponseBytes?: number;
   /** Maximum image payload size in bytes for `fetchImageAsBase64` (default: 5 MiB). */
   maxImageBytes?: number;
+  /** Whether to verify TLS server certificates (`true` by default). Set `false` only for controlled test environments. */
+  rejectUnauthorized?: boolean;
   /** Optional external session refresh provider hook. */
   sessionRefreshProvider?: SessionRefreshProvider;
   /** Custom transport requester function (used for deterministic mocking in tests). */
@@ -875,6 +893,25 @@ class OversizedTransientResponseError extends OlxApiError {
   }
 }
 
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    return reason;
+  }
+  return Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+}
+
+function hasHeader(headers: Record<string, string>, targetName: string): boolean {
+  const lower = targetName.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === lower);
+}
+
 const DEFAULT_IMAGE_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -1039,6 +1076,8 @@ const defaultGotScrapingRequester: HttpRequester = async (
       ],
     };
   }
+
+  throwIfAborted(gotOpts.signal as AbortSignal | undefined);
 
   const executeGot = gotScraping as unknown as (
     options: Record<string, unknown>
@@ -1241,6 +1280,7 @@ export class OlxHttpClient {
   private readonly wafCooldownStepsMs: readonly number[];
   private readonly maxResponseBytes: number;
   private readonly maxImageBytes: number;
+  private readonly rejectUnauthorized: boolean;
   private readonly requester: HttpRequester;
   private sessionRefreshProvider?: SessionRefreshProvider;
   private readonly sessionTokens = new Map<OlxDomain, Record<string, never>>();
@@ -1259,12 +1299,26 @@ export class OlxHttpClient {
   public readonly httpsAgent?: https.Agent;
 
   constructor(config: OlxHttpClientConfig = {}) {
-    const envTimeout = parsePositiveIntEnv('OLX_HTTP_TIMEOUT_MS');
+    const rawEnvTimeout = parsePositiveIntEnv('OLX_HTTP_TIMEOUT_MS');
+    let clampedEnvTimeout: number | undefined;
+    if (rawEnvTimeout !== undefined) {
+      if (rawEnvTimeout < MIN_HTTP_TIMEOUT_MS || rawEnvTimeout > MAX_HTTP_TIMEOUT_MS) {
+        clampedEnvTimeout = Math.min(
+          Math.max(rawEnvTimeout, MIN_HTTP_TIMEOUT_MS),
+          MAX_HTTP_TIMEOUT_MS
+        );
+        logger.warn(
+          `OLX_HTTP_TIMEOUT_MS=${rawEnvTimeout} is outside [${MIN_HTTP_TIMEOUT_MS}, ${MAX_HTTP_TIMEOUT_MS}]; clamping to ${clampedEnvTimeout}ms`
+        );
+      } else {
+        clampedEnvTimeout = rawEnvTimeout;
+      }
+    }
     const envMinIntervalMs = parseNonNegativeIntEnv('OLX_MIN_REQUEST_INTERVAL_MS');
     const envMaxRpm = parseNonNegativeIntEnv('OLX_MAX_REQUESTS_PER_MINUTE');
     const envWafCooldownMs = parsePositiveIntEnv('OLX_WAF_COOLDOWN_MS');
 
-    this.timeoutMs = config.timeoutMs ?? envTimeout ?? 15_000;
+    this.timeoutMs = config.timeoutMs ?? clampedEnvTimeout ?? 15_000;
     this.maxRetries = config.maxRetries ?? 2;
     this.baseRetryDelayMs = config.baseRetryDelayMs ?? 300;
     this.minRequestIntervalMs =
@@ -1306,6 +1360,7 @@ export class OlxHttpClient {
 
     this.maxResponseBytes = config.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.maxImageBytes = config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+    this.rejectUnauthorized = config.rejectUnauthorized ?? true;
     if (!Number.isFinite(this.maxResponseBytes) || this.maxResponseBytes <= 0) {
       throw new OlxError('maxResponseBytes must be a positive finite number.', 'INVALID_PARAMETERS');
     }
@@ -1456,6 +1511,7 @@ export class OlxHttpClient {
       entry.reject(new OlxError('HTTP client has been destroyed', 'OLX_HTTP_DESTROYED'));
     }
     this.activeSleepTimers.clear();
+    this.hostPacing.clear();
     this.httpAgent?.destroy();
     this.httpsAgent?.destroy();
     this.sessionTokens.clear();
@@ -1482,17 +1538,49 @@ export class OlxHttpClient {
   }
 
   private getHostPacingState(host: string): HostPacingState {
-    let state = this.hostPacing.get(host);
-    if (!state) {
-      state = {
-        queue: Promise.resolve(),
-        lastRequestCompletedAt: 0,
-        nextAllowedAt: 0,
-        requestTimestamps: [],
-        queuedRequests: 0,
-      };
-      this.hostPacing.set(host, state);
+    const existing = this.hostPacing.get(host);
+    if (existing) {
+      this.hostPacing.delete(host);
+      this.hostPacing.set(host, existing);
+      return existing;
     }
+
+    if (this.hostPacing.size >= MAX_HOST_PACING_ENTRIES) {
+      const now = Date.now();
+      for (const [candidateHost, entry] of this.hostPacing.entries()) {
+        if (entry.queuedRequests !== 0) {
+          continue;
+        }
+        this.pruneRequestTimestamps(entry, now);
+        if (
+          entry.requestTimestamps.length === 0 &&
+          entry.nextAllowedAt <= now &&
+          now - entry.lastRequestCompletedAt >= HOST_PACING_IDLE_TTL_MS
+        ) {
+          this.hostPacing.delete(candidateHost);
+        }
+      }
+    }
+
+    if (this.hostPacing.size >= MAX_HOST_PACING_ENTRIES) {
+      for (const [candidateHost, entry] of this.hostPacing.entries()) {
+        if (entry.queuedRequests === 0) {
+          this.hostPacing.delete(candidateHost);
+          if (this.hostPacing.size < MAX_HOST_PACING_ENTRIES) {
+            break;
+          }
+        }
+      }
+    }
+
+    const state: HostPacingState = {
+      queue: Promise.resolve(),
+      lastRequestCompletedAt: 0,
+      nextAllowedAt: 0,
+      requestTimestamps: [],
+      queuedRequests: 0,
+    };
+    this.hostPacing.set(host, state);
     return state;
   }
 
@@ -1512,6 +1600,8 @@ export class OlxHttpClient {
     }
     const stripped = raw
       .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, ' ')
+      .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, ' ')
+      .replace(/\u001b[@-_]/g, ' ')
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ');
     const sanitized = redactSensitiveText(stripped, this.proxyUrl)
       .replace(/[\u0000-\u001f\u007f]+/g, ' ')
@@ -1699,9 +1789,16 @@ export class OlxHttpClient {
     url: string,
     bypassWafCheck: boolean,
     expectedDestroyGen: number,
+    signal: AbortSignal | undefined,
+    timeoutMs: number | undefined,
     operation: () => Promise<T>
   ): Promise<T> {
     const state = this.getHostPacingState(host);
+    const validTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : this.timeoutMs;
+    const maxPacingWaitMs = Math.min(validTimeoutMs, MAX_PACING_WAIT_MS);
 
     // Non-serializing path when minRequestIntervalMs === 0: preserves concurrent maxSockets pooling
     // while atomically enforcing both nextAllowedAt floors and rolling 60s maxRequestsPerMinute.
@@ -1710,13 +1807,23 @@ export class OlxHttpClient {
       try {
         while (true) {
           this.assertNotDestroyed(expectedDestroyGen);
+          throwIfAborted(signal);
           if (!bypassWafCheck) {
             this.assertWafNotBlocked(domain, url);
           }
 
           const now = Date.now();
           this.pruneRequestTimestamps(state, now);
-          let waitMs = Math.max(0, state.nextAllowedAt - now);
+          const floorWaitMs = bypassWafCheck ? 0 : Math.max(0, state.nextAllowedAt - now);
+          if (!bypassWafCheck && floorWaitMs > maxPacingWaitMs) {
+            throw new OlxApiError(
+              `Host ${host} is rate-limited (Retry-After wait ${floorWaitMs}ms exceeds ${maxPacingWaitMs}ms cap)`,
+              429,
+              redactSensitiveText(url, this.proxyUrl)
+            );
+          }
+
+          let waitMs = floorWaitMs;
 
           if (this.maxRequestsPerMinute > 0) {
             if (state.requestTimestamps.length >= this.maxRequestsPerMinute) {
@@ -1733,10 +1840,14 @@ export class OlxHttpClient {
             break;
           }
 
-          await this.sleep(waitMs, expectedDestroyGen);
+          await this.sleep(waitMs, expectedDestroyGen, signal);
         }
 
         this.assertNotDestroyed(expectedDestroyGen);
+        throwIfAborted(signal);
+        if (!bypassWafCheck) {
+          this.assertWafNotBlocked(domain, url);
+        }
         return await operation();
       } finally {
         state.queuedRequests = Math.max(0, state.queuedRequests - 1);
@@ -1749,6 +1860,7 @@ export class OlxHttpClient {
     const run = async (): Promise<T> => {
       try {
         this.assertNotDestroyed(expectedDestroyGen);
+        throwIfAborted(signal);
         const jitterMs = Math.floor(Math.random() * (DEFAULT_PACING_JITTER_MS + 1));
         const initialNow = Date.now();
         const needsIntervalWait =
@@ -1760,6 +1872,7 @@ export class OlxHttpClient {
 
         while (true) {
           this.assertNotDestroyed(expectedDestroyGen);
+          throwIfAborted(signal);
           if (!bypassWafCheck) {
             this.assertWafNotBlocked(domain, url);
           }
@@ -1771,8 +1884,16 @@ export class OlxHttpClient {
             waitMs = Math.max(waitMs, minNextByIntervalAt - now);
           }
 
-          if (state.nextAllowedAt > now) {
-            waitMs = Math.max(waitMs, state.nextAllowedAt - now);
+          if (!bypassWafCheck && state.nextAllowedAt > now) {
+            const floorWaitMs = state.nextAllowedAt - now;
+            if (floorWaitMs > maxPacingWaitMs) {
+              throw new OlxApiError(
+                `Host ${host} is rate-limited (Retry-After wait ${floorWaitMs}ms exceeds ${maxPacingWaitMs}ms cap)`,
+                429,
+                redactSensitiveText(url, this.proxyUrl)
+              );
+            }
+            waitMs = Math.max(waitMs, floorWaitMs);
           }
 
           if (this.maxRequestsPerMinute > 0) {
@@ -1790,10 +1911,11 @@ export class OlxHttpClient {
             break;
           }
 
-          await this.sleep(waitMs, expectedDestroyGen);
+          await this.sleep(waitMs, expectedDestroyGen, signal);
         }
 
         this.assertNotDestroyed(expectedDestroyGen);
+        throwIfAborted(signal);
         if (!bypassWafCheck) {
           this.assertWafNotBlocked(domain, url);
         }
@@ -1837,6 +1959,10 @@ export class OlxHttpClient {
     const method = options.method ?? 'GET';
     const normalizedMethod = method.toUpperCase();
     const maxRetries = options.maxRetries ?? (normalizedMethod === 'GET' ? this.maxRetries : 0);
+    const startDestroyGen = this.destroyGeneration;
+
+    this.assertNotDestroyed(startDestroyGen);
+    throwIfAborted(options.signal);
 
     if (!options.bypassWafCheck) {
       this.assertWafNotBlocked(domain, options.url);
@@ -1851,21 +1977,39 @@ export class OlxHttpClient {
       }
     }
 
+    const isExternalFetch = Boolean(options.enforcePublicIp);
     const headers: Record<string, string> = {
-      Accept: 'application/json, text/plain, */*',
-      'Accept-Language': domainConfig.acceptLanguage,
-      Referer: `${domainConfig.baseUrl}/`,
-      Origin: domainConfig.baseUrl,
       ...options.headers,
     };
 
+    if (expectJson && !hasHeader(headers, 'accept')) {
+      headers.Accept = 'application/json, text/plain, */*';
+    }
+    if (!hasHeader(headers, 'accept-language')) {
+      headers['Accept-Language'] = domainConfig.acceptLanguage;
+    }
+    if (!isExternalFetch && !hasHeader(headers, 'referer')) {
+      headers.Referer = `${domainConfig.baseUrl}/`;
+    }
+    if (
+      normalizedMethod !== 'GET' &&
+      normalizedMethod !== 'HEAD' &&
+      !isExternalFetch &&
+      !hasHeader(headers, 'origin')
+    ) {
+      headers.Origin = domainConfig.baseUrl;
+    }
+
     let bodyPayload: string | undefined;
     if (options.json !== undefined) {
-      headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
+      if (!hasHeader(headers, 'content-type')) {
+        headers['Content-Type'] = 'application/json';
+      }
       bodyPayload = JSON.stringify(options.json);
     } else if (options.form !== undefined) {
-      headers['Content-Type'] =
-        headers['Content-Type'] ?? 'application/x-www-form-urlencoded;charset=UTF-8';
+      if (!hasHeader(headers, 'content-type')) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+      }
       bodyPayload = new URLSearchParams(options.form).toString();
     }
 
@@ -1874,16 +2018,20 @@ export class OlxHttpClient {
       throw new OlxError('maxBytes must be a positive finite number.', 'INVALID_PARAMETERS');
     }
 
+    const effectiveTimeoutMs = options.timeoutMs ?? this.timeoutMs;
     const requestConfig: Record<string, unknown> = {
       url: options.url,
       method,
       headers,
       http2: true,
+      https: {
+        rejectUnauthorized: this.rejectUnauthorized,
+      },
       throwHttpErrors: false,
       sessionToken: this.getSessionToken(domain),
       maxBytes,
       timeout: {
-        request: options.timeoutMs ?? this.timeoutMs,
+        request: effectiveTimeoutMs,
       },
       headerGeneratorOptions: {
         browsers: [{ name: 'chrome', minVersion: 128 }],
@@ -1898,6 +2046,10 @@ export class OlxHttpClient {
 
     if (options.enforcePublicIp) {
       requestConfig.enforcePublicIp = true;
+    }
+
+    if (options.signal) {
+      requestConfig.signal = options.signal;
     }
 
     if (Object.keys(cleanSearchParams).length > 0) {
@@ -1926,12 +2078,12 @@ export class OlxHttpClient {
     const usedAuthToken = Object.entries(headers).some(
       ([key, value]) => key.toLowerCase() === 'authorization' && value.trim().length > 0
     );
-    const startDestroyGen = this.destroyGeneration;
 
     let attempt = 0;
     while (true) {
       try {
         this.assertNotDestroyed(startDestroyGen);
+        throwIfAborted(options.signal);
         logger.debug(`HTTP ${method} ${safeUrl} (attempt ${attempt + 1})`);
         const response = await this.runWithPacing(
           pacingHost,
@@ -1939,8 +2091,11 @@ export class OlxHttpClient {
           options.url,
           options.bypassWafCheck === true,
           startDestroyGen,
+          options.signal,
+          effectiveTimeoutMs,
           async () => {
             this.assertNotDestroyed(startDestroyGen);
+            throwIfAborted(options.signal);
             const raw = await this.requester(requestConfig);
 
             if (
@@ -2024,15 +2179,14 @@ export class OlxHttpClient {
           logger.warn(
             `Transient status ${response.statusCode} on ${safeUrl}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`
           );
-          await this.sleep(delayMs, startDestroyGen);
+          await this.sleep(delayMs, startDestroyGen, options.signal);
           continue;
         }
 
         this.enforceResponseSizeLimit(response, maxBytes, safeUrl);
         this.inspectForErrors(response, safeUrl);
 
-        const cleanUpperBound = expectJson ? 300 : 400;
-        if (response.statusCode >= 200 && response.statusCode < cleanUpperBound) {
+        if (response.statusCode >= 200 && response.statusCode < 300) {
           const finalHost = this.resolvePacingHost(response.url ?? options.url, domain);
           if (finalHost === domain || finalHost.endsWith(`.${domain}`)) {
             this.wafState.delete(domain);
@@ -2041,6 +2195,8 @@ export class OlxHttpClient {
 
         return response;
       } catch (error) {
+        throwIfAborted(options.signal);
+
         if (error instanceof OversizedTransientResponseError) {
           const retryAfterHeader =
             error.headers?.['retry-after'] ?? error.headers?.['Retry-After'];
@@ -2053,7 +2209,7 @@ export class OlxHttpClient {
             logger.warn(
               `Transient status ${error.statusCode} on ${safeUrl}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`
             );
-            await this.sleep(delayMs, startDestroyGen);
+            await this.sleep(delayMs, startDestroyGen, options.signal);
             continue;
           }
           throw new OlxApiError(error.message, error.statusCode, error.url, undefined, {
@@ -2074,7 +2230,7 @@ export class OlxHttpClient {
           logger.warn(
             `Transient network error on ${safeUrl}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms: ${safeMessage}`
           );
-          await this.sleep(delayMs, startDestroyGen);
+          await this.sleep(delayMs, startDestroyGen, options.signal);
           continue;
         }
 
@@ -2355,23 +2511,45 @@ export class OlxHttpClient {
   /**
    * Waits for the specified delay in milliseconds before retrying or releasing pacing.
    */
-  private async sleep(delayMs: number, expectedDestroyGen?: number): Promise<void> {
+  private async sleep(
+    delayMs: number,
+    expectedDestroyGen?: number,
+    signal?: AbortSignal
+  ): Promise<void> {
     if (expectedDestroyGen !== undefined) {
       this.assertNotDestroyed(expectedDestroyGen);
     }
+    throwIfAborted(signal);
     if (delayMs <= 0) {
       return;
     }
     await new Promise<void>((resolve, reject) => {
+      let onAbort: (() => void) | undefined;
       const entry: {
         timer: ReturnType<typeof setTimeout>;
         reject: (error: Error) => void;
       } = {
         timer: undefined as unknown as ReturnType<typeof setTimeout>,
-        reject,
+        reject: (error: Error) => {
+          if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort);
+          }
+          reject(error);
+        },
       };
+      onAbort = () => {
+        clearTimeout(entry.timer);
+        this.activeSleepTimers.delete(entry);
+        reject(createAbortError(signal));
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       entry.timer = setTimeout(() => {
         this.activeSleepTimers.delete(entry);
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
         resolve();
       }, delayMs);
       this.activeSleepTimers.add(entry);

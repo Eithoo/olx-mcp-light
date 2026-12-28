@@ -330,78 +330,7 @@ export function formatSafeIsoDate(epochMs: number | undefined): string | undefin
   return new Date(epochMs).toISOString();
 }
 
-/**
- * Safely sanitizes a proxy URL by replacing any plaintext password with `***`.
- *
- * @example
- * maskProxyUrl('http://admin:secret123@proxy:8080') // 'http://admin:***@proxy:8080/'
- */
-export function maskProxyUrl(rawUrl: string): string {
-  if (rawUrl.includes('://')) {
-    try {
-      const parsed = new URL(rawUrl);
-      if (parsed.password) {
-        parsed.password = '***';
-      }
-      return parsed.toString();
-    } catch {
-      // Fall back to regex below
-    }
-  }
-  return rawUrl
-    .replace(/(:\/\/[^/\s:@]+):(.+)@([^/\s@]+)/, '$1:***@$3')
-    .replace(/^([^/\s:@]+):(.+)@([^/\s@]+)$/, '$1:***@$3');
-}
-
-/**
- * Redacts embedded proxy URL credentials, Bearer/Basic/JWT tokens, OAuth tokens, and Cookie headers
- * from arbitrary error or log strings.
- */
-export function redactSensitiveText(text: string, proxyUrl?: string): string {
-  let sanitized = text;
-
-  if (proxyUrl && proxyUrl.trim().length > 0) {
-    const trimmedProxy = proxyUrl.trim();
-    const masked = maskProxyUrl(trimmedProxy);
-    if (sanitized.includes(trimmedProxy)) {
-      sanitized = sanitized.split(trimmedProxy).join(masked);
-    }
-
-    try {
-      const parsedProxy = new URL(trimmedProxy);
-      if (parsedProxy.password) {
-        const candidates = new Set<string>([parsedProxy.password]);
-        try {
-          candidates.add(decodeURIComponent(parsedProxy.password));
-        } catch {
-          // Ignore malformed percent-encoding
-        }
-        for (const secret of candidates) {
-          if (secret.length >= 3 && sanitized.includes(secret)) {
-            sanitized = sanitized.split(secret).join('***');
-          }
-        }
-      }
-    } catch {
-      // Fall back to generic URL userinfo redaction below
-    }
-  }
-
-  return sanitized
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s]+)@([^/\s@]+)/gi, '$1:***@$3')
-    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '$1: ***')
-    .replace(/\b(authorization)\s*:\s*(?:Bearer|Basic)\s+[^\s;"']+/gi, '$1: ***')
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 ***')
-    .replace(
-      /\b(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)=[^&\s;"']+/gi,
-      '$1=***'
-    )
-    .replace(
-      /"(access_token|refresh_token|id_token|client_secret|code_verifier|accessToken|refreshToken)"\s*:\s*"[^"]*"/gi,
-      '"$1":"***"'
-    )
-    .replace(/eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g, 'eyJ***.***');
-}
+export { maskProxyUrl, redactSensitiveText } from './redact.js';
 
 /**
  * Validates that a listing URL uses HTTPS without embedded credentials or custom ports

@@ -378,7 +378,7 @@ describe('Empirical Challenger 1: Milestone 7 Stress & Invalidation Suite', () =
     it('handles proxy URLs with username only (no password)', () => {
       const url = 'http://anonymous@proxy.company.com:8080';
       const masked = maskProxyUrl(url);
-      expect(masked).toContain('anonymous@proxy.company.com:8080');
+      expect(masked).toBe('http://***@proxy.company.com:8080/');
     });
   });
 

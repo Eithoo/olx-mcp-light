@@ -333,6 +333,41 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
       circular.self = circular;
       expect(() => logger.debug('Testing circular meta', circular)).not.toThrow();
     });
+
+    it('enforces zero relative internal imports in src/utils/redact.ts', async () => {
+      const redactPath = path.join(ROOT_DIR, 'src', 'utils', 'redact.ts');
+      const redactContent = await fs.readFile(redactPath, 'utf-8');
+      const redactAst = ts.createSourceFile(
+        redactPath,
+        redactContent,
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TS
+      );
+
+      const importSpecifiers: string[] = [];
+      const visit = (node: ts.Node): void => {
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          importSpecifiers.push(node.moduleSpecifier.text);
+        } else if (
+          ts.isCallExpression(node) &&
+          (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) && node.expression.text === 'require')) &&
+          node.arguments[0] &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          importSpecifiers.push(node.arguments[0].text);
+        }
+        ts.forEachChild(node, visit);
+      };
+
+      visit(redactAst);
+      expect(importSpecifiers.filter((spec) => spec.startsWith('.'))).toEqual([]);
+    });
   });
 
   describe('Runtime Engine Alignment & Documentation Consistency', () => {

@@ -913,7 +913,7 @@ describe('Milestone 1 — WAF Detection, Error Redaction, Pacing, Auth & Health'
       ).rejects.toBeInstanceOf(OlxApiError);
       expect(client.getWafStatus('olx.pl').blocked).toBe(true);
 
-      // 302 on requestText (with bypassWafCheck, !expectJson) DOES clear wafState (200..399)
+      // 302 on requestText (with bypassWafCheck) MUST NOT clear wafState; only 2xx clears wafState
       req.mockResolvedValueOnce({
         statusCode: 302,
         headers: { location: 'https://www.olx.pl/d/oferta/123' },
@@ -925,6 +925,19 @@ describe('Milestone 1 — WAF Detection, Error Redaction, Pacing, Auth & Health'
         bypassWafCheck: true,
       });
       expect(textRes.statusCode).toBe(302);
+      expect(client.getWafStatus('olx.pl').blocked).toBe(true);
+
+      // 200 OK clears wafState
+      req.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: {},
+        body: '<html>ok</html>',
+      });
+      const okRes = await client.requestText({
+        url: 'https://www.olx.pl/d/oferta/123',
+        bypassWafCheck: true,
+      });
+      expect(okRes.statusCode).toBe(200);
       expect(client.getWafStatus('olx.pl')).toEqual({ domain: 'olx.pl', blocked: false });
     });
 
