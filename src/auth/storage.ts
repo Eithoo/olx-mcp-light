@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_DOMAIN, type AuthProviderType, type OlxDomain } from '../config/domains.js';
+import { logger } from '../utils/logger.js';
 import { decodeJwtExpiryMs } from './pkce.js';
 
 /**
@@ -79,6 +80,7 @@ export class AuthStorage {
   private readonly filePath: string;
   /** Sequential async lock preventing concurrent read-modify-write lost updates. */
   private mutationLock: Promise<unknown> = Promise.resolve();
+  private pendingCorruptBackup = false;
 
   /**
    * @param customFilePath - Optional override path for the auth JSON file.
@@ -122,6 +124,7 @@ export class AuthStorage {
       const raw = await fs.readFile(this.filePath, 'utf-8');
       const trimmed = raw.trim();
       if (!trimmed) {
+        this.pendingCorruptBackup = false;
         return {
           version: 1,
           tokens: {},
@@ -131,12 +134,14 @@ export class AuthStorage {
 
       const parsedUnknown: unknown = JSON.parse(trimmed);
       if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+        this.pendingCorruptBackup = false;
         return {
           version: 1,
           tokens: {},
           pendingPkce: {},
         };
       }
+      this.pendingCorruptBackup = false;
 
       const parsed = parsedUnknown as Partial<AuthStoreData> & {
         domain?: OlxDomain;
@@ -202,10 +207,19 @@ export class AuthStorage {
 
       return data;
     } catch (error) {
-      if (
-        (error as NodeJS.ErrnoException).code === 'ENOENT' ||
-        error instanceof SyntaxError
-      ) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.pendingCorruptBackup = false;
+        return {
+          version: 1,
+          tokens: {},
+          pendingPkce: {},
+        };
+      }
+      if (error instanceof SyntaxError) {
+        logger.warn('Failed to parse auth storage JSON; backing up before next write', {
+          path: this.filePath,
+        });
+        this.pendingCorruptBackup = true;
         return {
           version: 1,
           tokens: {},
@@ -223,6 +237,25 @@ export class AuthStorage {
     const dir = path.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     await fs.chmod(dir, 0o700).catch(() => undefined);
+
+    if (this.pendingCorruptBackup) {
+      const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
+      try {
+        const rawBytes = await fs.readFile(this.filePath);
+        await fs.writeFile(backupPath, rawBytes, { mode: 0o600 });
+        await fs.chmod(backupPath, 0o600).catch(() => undefined);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          logger.warn('Failed to back up corrupt auth storage JSON', {
+            path: this.filePath,
+            backupPath,
+            code: (error as NodeJS.ErrnoException).code,
+          });
+        }
+      } finally {
+        this.pendingCorruptBackup = false;
+      }
+    }
 
     const activeDomain = data.activeDomain ?? DEFAULT_DOMAIN;
     const activeToken = data.tokens[activeDomain];

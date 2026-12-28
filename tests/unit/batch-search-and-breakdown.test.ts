@@ -304,9 +304,13 @@ describe('Milestone 3 — Batch Search Pipeline, Breakdown, Filtered Scope & WAF
       expect(multiRes.isError).toBeFalsy();
       const multiData = parseTextPayload<NormalizedMultiSearchResult>(multiRes);
 
-      // Each domain bucket capped at 1 per query => PL has [101, 201], RO has [301, 401]
-      expect(multiData.resultsByDomain['olx.pl']?.listings.map((l) => l.id)).toEqual(['101', '201']);
-      expect(multiData.resultsByDomain['olx.ro']?.listings.map((l) => l.id)).toEqual(['301', '401']);
+      // Per-domain listingIds & returnedCount reflect only the final consolidated listings
+      expect(multiData.resultsByDomain['olx.pl']?.listings).toBeUndefined();
+      expect(multiData.resultsByDomain['olx.ro']?.listings).toBeUndefined();
+      expect(multiData.resultsByDomain['olx.pl']?.listingIds).toEqual(['201']);
+      expect(multiData.resultsByDomain['olx.ro']?.listingIds).toEqual(['301']);
+      expect(multiData.resultsByDomain['olx.pl']?.returnedCount).toBe(1);
+      expect(multiData.resultsByDomain['olx.ro']?.returnedCount).toBe(1);
       // Merged sub-query capped at 1 per query => broad contributes 1 (301/101 cheapest) and niche contributes 1 (201)
       expect(multiData.returnedCount).toBe(2);
       expect(multiData.queryBreakdown).toEqual([
@@ -367,7 +371,7 @@ describe('Milestone 3 — Batch Search Pipeline, Breakdown, Filtered Scope & WAF
       ]);
       expect(fetchedDetailIds).toEqual(['501', '502', '601', '602']);
 
-      // With exclude_terms: fetchLimit = min(50, max(20*2, 20)) = 40 (not capped to per_query_limit)
+      // With exclude_terms: adapter receives excludeTerms so AtlasV1Adapter uses upstream fetchLimit=50
       capturedLimits.length = 0;
       const resWithKw = await settleWithFakeTimers(
         client.callTool({
@@ -384,8 +388,8 @@ describe('Milestone 3 — Batch Search Pipeline, Breakdown, Filtered Scope & WAF
       );
       expect(resWithKw.isError).toBeFalsy();
       expect(capturedLimits).toEqual([
-        { query: 'q1', limit: 40 },
-        { query: 'q2', limit: 40 },
+        { query: 'q1', limit: 50 },
+        { query: 'q2', limit: 50 },
       ]);
     });
 

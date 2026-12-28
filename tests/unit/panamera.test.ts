@@ -263,6 +263,109 @@ describe('PanameraAdapter', () => {
       expect(result.listings[9]!.id).toBe('6014');
     });
 
+    it('matches excludeTerms against raw description in summary pass and after includeDetails enrichment while dropping null-price items under price bounds', async () => {
+      // 1. Summary pass: excludeTerms filters raw description while keeping description omitted on NormalizedListingSummary
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              ...mockPanameraItem,
+              id: '7001',
+              title: 'Swift Clean',
+              description: '<p>Mint condition</p>',
+              package_id: null,
+            },
+            {
+              ...mockPanameraItem,
+              id: '7002',
+              title: 'Swift Deal',
+              description: '<p>Accident damage, salvage parts</p>',
+              package_id: null,
+            },
+            {
+              ...mockPanameraItem,
+              id: '7003',
+              title: 'Swift Free Giveaway',
+              description: '<p>Mint condition</p>',
+              package_id: null,
+              price: undefined,
+            },
+          ],
+          metadata: { total_ads: 3 },
+        }),
+      });
+
+      const summaryFiltered = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Swift',
+        minPrice: 1000,
+        excludeTerms: ['salvage'],
+      });
+
+      expect(mockRequester.mock.calls[0]![0].searchParams).toMatchObject({ size: 50 });
+      expect(summaryFiltered.listings.map((l) => l.id)).toEqual(['7001']);
+      expect('description' in summaryFiltered.listings[0]!).toBe(false);
+      expect(summaryFiltered.totalCount).toBe(1);
+      expect(summaryFiltered.upstreamTotalCount).toBe(3);
+      expect(summaryFiltered.totalCountScope).toBe('filtered_exact');
+
+      // 2. Post-enrichment excludeTerms drop decrements totalCount when initial summary lacked description
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                ...mockPanameraItem,
+                id: '7004',
+                title: 'Swift Undescribed',
+                description: undefined,
+                package_id: null,
+              },
+              {
+                ...mockPanameraItem,
+                id: '7005',
+                title: 'Swift Inline OK',
+                description: '<p>Well maintained</p>',
+                package_id: null,
+              },
+            ],
+            metadata: { total_ads: 2 },
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                ...mockPanameraItem,
+                id: '7004',
+                title: 'Swift Undescribed',
+                description: '<p>Engine salvage only</p>',
+                package_id: null,
+              },
+            ],
+          }),
+        });
+
+      const enrichedFiltered = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Swift',
+        excludeTerms: ['salvage'],
+        includeDetails: true,
+        limit: 10,
+      });
+
+      expect(enrichedFiltered.listings.map((l) => l.id)).toEqual(['7005']);
+      expect(enrichedFiltered.totalCount).toBe(1);
+      expect(enrichedFiltered.upstreamTotalCount).toBe(2);
+      expect(enrichedFiltered.totalCountScope).toBe('filtered_exact');
+    });
+
     it('falls back to /item/item-iid-{id} when title contains only non-Latin characters', () => {
       const hindiItem: PanameraItem = {
         ...mockPanameraItem,

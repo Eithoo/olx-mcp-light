@@ -153,9 +153,9 @@ describe('Milestone 6: Defect Remediation & Verification Suite (DEF-01 through D
       expect(parsed.listings.length).toBe(2);
       expect(parsed.resultsByDomain).toBeDefined();
       expect(parsed.resultsByDomain['olx.pl']).toBeDefined();
-      // Verifies that listings from query 2 (Dell Latitude) are present in resultsByDomain and sorted by newest (11:00 before 10:00)
-      const plListings = parsed.resultsByDomain['olx.pl']!.listings;
-      expect(plListings.map((i) => i.id)).toEqual(['102', '101']);
+      // Verifies that listings from query 2 (Dell Latitude) are present in resultsByDomain listingIds and sorted by newest (11:00 before 10:00)
+      expect(parsed.resultsByDomain['olx.pl']!.listings).toBeUndefined();
+      expect(parsed.resultsByDomain['olx.pl']!.listingIds).toEqual(['102', '101']);
       expect(parsed.resultsByDomain['olx.pl']!.returnedCount).toBe(2);
     });
   });

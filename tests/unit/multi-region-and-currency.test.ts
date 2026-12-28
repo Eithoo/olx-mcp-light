@@ -1,3 +1,8 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdapterRegistry } from '../../src/adapters/base.js';
 import {
@@ -9,12 +14,17 @@ import {
 } from '../../src/config/domains.js';
 import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
 import { OlxError, OlxGeoBlockError } from '../../src/http/errors.js';
+import { createOlxMcpServer } from '../../src/server.js';
 import type { ToolImageContent, ToolTextContent } from '../../src/tools/response.js';
-import type { NormalizedListingDetails } from '../../src/types/domain.js';
+import type {
+  NormalizedListingDetails,
+  NormalizedMultiSearchResult,
+} from '../../src/types/domain.js';
 import {
   convertPrice,
   convertPriceExact,
   convertPriceFilter,
+  convertPriceFloor,
   filterListingsByConvertedPrice,
   isSupportedCurrency,
   normalizeCurrencyCode,
@@ -144,8 +154,8 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
         originalMinPrice: 100,
         originalMaxPrice: 400,
         originalCurrency: 'PLN',
-        effectiveMinPrice: 24, // 100 * 0.233 = 23.3 -> 24
-        effectiveMaxPrice: 94, // 400 * 0.233 = 93.2 -> 94
+        effectiveMinPrice: 23, // 100 * 0.233 = 23.3 -> floor 23
+        effectiveMaxPrice: 94, // 400 * 0.233 = 93.2 -> ceil 94
         targetCurrency: 'EUR',
         isConverted: true,
       });
@@ -154,6 +164,33 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
       expect(safeConvertPrice(-5, 'EUR', 'PLN')).toBeNull();
       expect(safeConvertPrice(100, 'UNKNOWN_CURRENCY', 'PLN')).toBeNull();
       expect(safeConvertPrice(100, 'EUR', 'PLN')).toBe(430);
+    });
+
+    it('floor-rounds lower bounds via convertPriceFloor and widens tight equal min/max cross-currency ranges', () => {
+      expect(convertPriceFloor(0, 'PLN', 'EUR')).toBe(0);
+      expect(convertPriceFloor(100, 'PLN', 'PLN')).toBe(100);
+      expect(convertPriceFloor(100, 'PLN', 'EUR')).toBe(23); // 23.3 -> 23
+      expect(convertPriceFloor(100, 'EUR', 'PLN')).toBe(429); // 429.1845... -> 429
+      expect(convertPriceFloor(0.1, 'EUR', 'PLN')).toBe(0); // 0.429 -> 0
+      expect(convertPriceFloor(100, 'EUR', 'PLN', { EUR: 0.25 })).toBe(400);
+      expect(() => convertPriceFloor(-5, 'EUR', 'PLN')).toThrow(OlxError);
+
+      // Tight equal bounds: 100..100 EUR in PLN -> effective [429, 430]
+      const tightFilter = convertPriceFilter(100, 100, 'EUR', 'PLN');
+      expect(tightFilter).toEqual({
+        originalMinPrice: 100,
+        originalMaxPrice: 100,
+        originalCurrency: 'EUR',
+        effectiveMinPrice: 429,
+        effectiveMaxPrice: 430,
+        targetCurrency: 'PLN',
+        isConverted: true,
+      });
+
+      // Exact rate override (1 EUR = 4 PLN) yields exact [400, 400]
+      const exactFilter = convertPriceFilter(100, 100, 'EUR', 'PLN', { EUR: 0.25 });
+      expect(exactFilter?.effectiveMinPrice).toBe(400);
+      expect(exactFilter?.effectiveMaxPrice).toBe(400);
     });
 
     it('computes exact unrounded conversion via convertPriceExact and post-filters foreign-currency bounds via filterListingsByConvertedPrice', () => {
@@ -748,6 +785,301 @@ describe('Multi-Region Search, Currency Conversion & Image Content Blocks', () =
         includeDetails: true,
       });
       expect(panameraDetailed.listings).toEqual([]);
+    });
+
+    it('supports tight equal-bound cross-currency search (100..100 EUR on olx.pl) via floor/ceil upstream bounds', async () => {
+      const exactPlnFor100Eur = 100 / 0.233; // 429.184549356...
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              id: 401,
+              title: 'Slightly below 100 EUR',
+              url: 'https://www.olx.pl/d/oferta/below-ID401.html',
+              params: [{ key: 'price', value: { value: 429, currency: 'PLN', label: '429 zł' } }],
+            },
+            {
+              id: 402,
+              title: 'Exact 100 EUR equivalent',
+              url: 'https://www.olx.pl/d/oferta/exact-ID402.html',
+              params: [
+                {
+                  key: 'price',
+                  value: { value: exactPlnFor100Eur, currency: 'PLN', label: '429.18 zł' },
+                },
+              ],
+            },
+            {
+              id: 403,
+              title: 'Slightly above 100 EUR',
+              url: 'https://www.olx.pl/d/oferta/above-ID403.html',
+              params: [{ key: 'price', value: { value: 430, currency: 'PLN', label: '430 zł' } }],
+            },
+          ],
+          metadata: { visible_total_count: 3 },
+          links: {},
+        }),
+      });
+
+      const res = await registry.getAdapter('olx.pl').searchListings({
+        domain: 'olx.pl',
+        query: 'router',
+        minPrice: 100,
+        maxPrice: 100,
+        currency: 'EUR',
+        limit: 10,
+      });
+
+      expect(mockRequester.mock.calls[0]![0].searchParams).toMatchObject({
+        limit: 50,
+        'filter_float_price:from': 429,
+        'filter_float_price:to': 430,
+      });
+      expect(res.listings.map((l) => l.id)).toEqual(['402']);
+      expect(res.totalCount).toBe(1);
+      expect(res.totalCountScope).toBe('filtered_exact');
+    });
+
+    it('drops amount === null free and exchange listings whenever explicit or converted price bounds are active', async () => {
+      // 1. AtlasV1Adapter: explicit same-currency minPrice drops free/exchange items
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              id: 501,
+              title: 'Paid item',
+              url: 'https://www.olx.pl/d/oferta/paid-ID501.html',
+              params: [{ key: 'price', value: { value: 150, currency: 'PLN', label: '150 zł' } }],
+            },
+            {
+              id: 502,
+              title: 'Free item',
+              url: 'https://www.olx.pl/d/oferta/free-ID502.html',
+              params: [{ key: 'price', value: { value: null, type: 'free', label: 'Za darmo' } }],
+            },
+            {
+              id: 503,
+              title: 'Exchange item',
+              url: 'https://www.olx.pl/d/oferta/swap-ID503.html',
+              params: [{ key: 'price', value: { value: null, type: 'exchange', label: 'Zamienię' } }],
+            },
+          ],
+          metadata: { visible_total_count: 3 },
+          links: {},
+        }),
+      });
+
+      const atlasBounded = await registry.getAdapter('olx.pl').searchListings({
+        domain: 'olx.pl',
+        minPrice: 50,
+      });
+      expect(atlasBounded.listings.map((l) => l.id)).toEqual(['501']);
+      expect(atlasBounded.totalCount).toBe(1);
+      expect(atlasBounded.totalCountScope).toBe('filtered_exact');
+
+      // 2. AtlasV1Adapter: converted cross-currency maxPrice also drops amount === null items
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            {
+              id: 504,
+              title: 'PT Paid',
+              url: 'https://www.olx.pt/d/anuncio/paid-ID504.html',
+              params: [{ key: 'price', value: { value: 50, currency: 'EUR', label: '50 €' } }],
+            },
+            {
+              id: 505,
+              title: 'PT Free',
+              url: 'https://www.olx.pt/d/anuncio/free-ID505.html',
+              params: [{ key: 'price', value: { value: null, type: 'free', label: 'Grátis' } }],
+            },
+          ],
+          metadata: { visible_total_count: 2 },
+          links: {},
+        }),
+      });
+
+      const atlasConverted = await registry.getAdapter('olx.pt').searchListings({
+        domain: 'olx.pt',
+        maxPrice: 300,
+        currency: 'PLN',
+      });
+      expect(atlasConverted.listings.map((l) => l.id)).toEqual(['504']);
+
+      // 3. PanameraAdapter: explicit maxPrice and post-enrichment price drop amount === null items
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: 'in-501',
+                title: 'IN Paid',
+                price: { value: { raw: 5000, currency: { iso_4217: 'INR' }, display: '₹ 5000' } },
+              },
+              {
+                id: 'in-502',
+                title: 'IN No Price',
+              },
+            ],
+            metadata: { total_ads: 2 },
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: 'in-501',
+                title: 'IN Paid became unpriced',
+                description: '<p>Updated</p>',
+              },
+            ],
+          }),
+        });
+
+      const panameraBounded = await registry.getAdapter('olx.in').searchListings({
+        domain: 'olx.in',
+        maxPrice: 10000,
+        includeDetails: true,
+      });
+      expect(panameraBounded.listings).toEqual([]);
+      expect(panameraBounded.totalCount).toBe(0);
+      expect(panameraBounded.totalCountScope).toBe('filtered_exact');
+    });
+
+    it('applies global offset > 0 and total limit across domains in searchMultiRegion and executeMultiDomainSearchPipeline without duplicating listings in resultsByDomain', async () => {
+      mockRequester.mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('olx.pl')) {
+          return {
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              data: [
+                {
+                  id: 1,
+                  title: 'PL 100',
+                  url: 'https://www.olx.pl/d/oferta/1-ID1.html',
+                  params: [{ key: 'price', value: { value: 100, currency: 'PLN', label: '100 zł' } }],
+                },
+                {
+                  id: 2,
+                  title: 'PL 300',
+                  url: 'https://www.olx.pl/d/oferta/2-ID2.html',
+                  params: [{ key: 'price', value: { value: 300, currency: 'PLN', label: '300 zł' } }],
+                },
+              ],
+              metadata: { visible_total_count: 2 },
+              links: {},
+            }),
+          };
+        }
+        return {
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                id: 3,
+                title: 'RO 200',
+                url: 'https://www.olx.ro/d/oferta/3-ID3.html',
+                params: [{ key: 'price', value: { value: 200, currency: 'PLN', label: '200 zł' } }],
+              },
+              {
+                id: 4,
+                title: 'RO 400',
+                url: 'https://www.olx.ro/d/oferta/4-ID4.html',
+                params: [{ key: 'price', value: { value: 400, currency: 'PLN', label: '400 zł' } }],
+              },
+            ],
+            metadata: { visible_total_count: 2 },
+            links: {},
+          }),
+        };
+      });
+
+      // Merged sorted by price_asc: [1(PL,100), 3(RO,200), 2(PL,300), 4(RO,400)]
+      // With offset=1, limit=2 -> [3(RO), 2(PL)]
+      const directMulti = await registry.searchMultiRegion({
+        domains: ['olx.pl', 'olx.ro'],
+        query: 'ssd',
+        sortBy: 'price_asc',
+        currency: 'PLN',
+        offset: 1,
+        limit: 2,
+      });
+
+      // Upstream adapters were called with offset: 0 and limit: offset + limit (3)
+      for (const call of mockRequester.mock.calls) {
+        expect(call[0].searchParams).toMatchObject({ offset: 0, limit: 3 });
+      }
+      expect(directMulti.returnedCount).toBe(2);
+      expect(directMulti.listings.map((l) => l.id)).toEqual(['3', '2']);
+      expect(directMulti.resultsByDomain['olx.pl']?.listings).toBeUndefined();
+      expect(directMulti.resultsByDomain['olx.ro']?.listings).toBeUndefined();
+      expect(directMulti.resultsByDomain['olx.pl']?.listingIds).toEqual(['2']);
+      expect(directMulti.resultsByDomain['olx.ro']?.listingIds).toEqual(['3']);
+      const directSum = Object.values(directMulti.resultsByDomain).reduce(
+        (acc, d) => acc + (d?.returnedCount ?? 0),
+        0
+      );
+      expect(directSum).toBe(directMulti.returnedCount);
+
+      // Verify identical total limit & offset > 0 semantics via MCP search_listings (executeMultiDomainSearchPipeline)
+      const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'olx-multi-offset-'));
+      const serverCtx = createOlxMcpServer({
+        httpClientConfig: { requester: mockRequester, baseRetryDelayMs: 0 },
+        authFilePath: path.join(tempDir, 'auth.json'),
+        enableKeepAlive: false,
+      });
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      await serverCtx.server.connect(sT);
+      const mcpClient = new Client({ name: 'multi-offset-client', version: '1.0.0' });
+      await mcpClient.connect(cT);
+
+      try {
+        const toolRes = await mcpClient.callTool({
+          name: 'search_listings',
+          arguments: {
+            query: 'ssd',
+            domains: ['olx.pl', 'olx.ro'],
+            sort_by: 'price_asc',
+            currency: 'PLN',
+            offset: 1,
+            limit: 2,
+          },
+        });
+        expect(toolRes.isError).toBeFalsy();
+        const toolData = JSON.parse(
+          (toolRes.content as ToolTextContent[])[0]!.text
+        ) as NormalizedMultiSearchResult;
+
+        expect(toolData.returnedCount).toBe(2);
+        expect(toolData.listings.map((l) => l.id)).toEqual(['3', '2']);
+        expect(toolData.resultsByDomain['olx.pl']?.listings).toBeUndefined();
+        expect(toolData.resultsByDomain['olx.ro']?.listings).toBeUndefined();
+        expect(toolData.resultsByDomain['olx.pl']?.listingIds).toEqual(['2']);
+        expect(toolData.resultsByDomain['olx.ro']?.listingIds).toEqual(['3']);
+        const pipelineSum = Object.values(toolData.resultsByDomain).reduce(
+          (acc, d) => acc + (d?.returnedCount ?? 0),
+          0
+        );
+        expect(pipelineSum).toBe(toolData.returnedCount);
+      } finally {
+        await mcpClient.close().catch(() => undefined);
+        await serverCtx.server.close().catch(() => undefined);
+        serverCtx.destroy();
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     });
   });
 });

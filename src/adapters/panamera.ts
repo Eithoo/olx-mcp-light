@@ -32,6 +32,7 @@ import {
 } from '../utils/currency.js';
 import {
   extractDomainFromUrl,
+  filterListingKeywords,
   matchesTitleTokens,
   normalizeItemCondition,
   parseListingIdOrUrl,
@@ -87,11 +88,17 @@ export class PanameraAdapter implements OlxAdapter {
     const effectiveMinPrice = priceFilter ? priceFilter.effectiveMinPrice : params.minPrice;
     const effectiveMaxPrice = priceFilter ? priceFilter.effectiveMaxPrice : params.maxPrice;
 
+    const hasExplicitPriceBounds =
+      effectiveMinPrice !== undefined ||
+      effectiveMaxPrice !== undefined ||
+      params.minPrice !== undefined ||
+      params.maxPrice !== undefined;
+    const hasExcludeTerms = Boolean(params.excludeTerms?.some((t) => t.trim().length > 0));
     const needsPricePostFilter = Boolean(
       priceFilter?.isConverted && (params.minPrice !== undefined || params.maxPrice !== undefined)
     );
     const needsClientFiltering = Boolean(
-      params.excludePromoted || params.titleOnly || needsPricePostFilter
+      params.excludePromoted || params.titleOnly || hasExcludeTerms || needsPricePostFilter
     );
     const fetchSize = needsClientFiltering ? 50 : limit;
     const page = Math.floor(offset / fetchSize);
@@ -155,6 +162,26 @@ export class PanameraAdapter implements OlxAdapter {
       pairedEntries = pairedEntries.filter(({ summary }) => matchesTitleTokens(summary.title, query));
     }
 
+    if (hasExcludeTerms) {
+      const allowedSummaries = new Set(
+        filterListingKeywords(
+          pairedEntries.map(({ item, summary }) => ({
+            summary,
+            title: summary.title,
+            description: item.description !== undefined ? stripHtml(item.description) : undefined,
+          })),
+          { excludeTerms: params.excludeTerms }
+        ).map((entry) => entry.summary)
+      );
+      pairedEntries = pairedEntries.filter(({ summary }) => allowedSummaries.has(summary));
+    }
+
+    const prePriceNullDropCount = pairedEntries.length;
+    if (hasExplicitPriceBounds) {
+      pairedEntries = pairedEntries.filter(({ summary }) => summary.price.amount !== null);
+    }
+    const droppedNullPriceInSummary = pairedEntries.length < prePriceNullDropCount;
+
     if (needsPricePostFilter) {
       const allowedSummaries = new Set(
         filterListingsByConvertedPrice(
@@ -167,7 +194,7 @@ export class PanameraAdapter implements OlxAdapter {
 
     const matchedAfterFilterCount = pairedEntries.length;
 
-    if (needsClientFiltering && pairedEntries.length > limit) {
+    if ((needsClientFiltering || droppedNullPriceInSummary) && pairedEntries.length > limit) {
       pairedEntries = pairedEntries.slice(0, limit);
     }
     const slicedCount = pairedEntries.length;
@@ -248,9 +275,20 @@ export class PanameraAdapter implements OlxAdapter {
     }
 
     let postEnrichmentDropped = 0;
-    if (needsPricePostFilter) {
+    if (params.includeDetails || needsPricePostFilter) {
       const prePostEnrichmentCount = listings.length;
-      listings = filterListingsByConvertedPrice(listings, priceFilter);
+      if (params.includeDetails && hasExcludeTerms) {
+        listings = filterListingKeywords(
+          listings as Array<NormalizedListingSummary & { description?: string }>,
+          { excludeTerms: params.excludeTerms }
+        );
+      }
+      if (hasExplicitPriceBounds) {
+        listings = listings.filter((listing) => listing.price.amount !== null);
+      }
+      if (needsPricePostFilter) {
+        listings = filterListingsByConvertedPrice(listings, priceFilter);
+      }
       postEnrichmentDropped = prePostEnrichmentCount - listings.length;
     }
 
@@ -274,7 +312,10 @@ export class PanameraAdapter implements OlxAdapter {
     const clientSideFiltered = Boolean(
       params.excludePromoted ||
         (params.titleOnly && params.query?.trim()) ||
-        needsPricePostFilter
+        hasExcludeTerms ||
+        needsPricePostFilter ||
+        droppedNullPriceInSummary ||
+        postEnrichmentDropped > 0
     );
     const rawUpstreamTotalCount = response.metadata?.total_ads ?? items.length;
     const hasMoreUpstream =

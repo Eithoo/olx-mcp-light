@@ -87,6 +87,8 @@ export interface SearchListingsParams<TDomain extends string = OlxDomain> {
   excludePromoted?: boolean;
   /** When `true`, requires every whitespace-delimited query token to appear in the listing title. */
   titleOnly?: boolean;
+  /** Drop listings matching any whole term/phrase in title or description (case- and diacritic-insensitive). */
+  excludeTerms?: string[];
 }
 
 /**
@@ -106,6 +108,11 @@ export interface MultiRegionSearchParams<TDomain extends string = OlxDomain>
   domains?: string | readonly string[];
   /** Fallback default domain used to infer default price currency if `currency` is omitted. */
   defaultDomain?: TDomain;
+  /**
+   * Internal-only flag used by the tool pipeline to retrieve un-sliced merged listings and
+   * per-domain buckets before outer keyword filtering, multi-query merging, and pagination slicing.
+   */
+  skipFinalSlice?: boolean;
 }
 
 /**
@@ -372,7 +379,8 @@ export interface DomainSearchSummary<TDomain extends string = OlxDomain> {
   skippedQueries?: string[];
   wafError?: Record<string, unknown>;
   queryBreakdown?: BatchQueryBreakdown[];
-  listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
+  listingIds?: string[];
+  listings?: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }
 
 /**
