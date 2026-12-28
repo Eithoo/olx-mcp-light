@@ -598,7 +598,7 @@ const ATLAS_SORT_MAP: Readonly<Record<SortOption, string | undefined>> = Object.
 export class AtlasV1Adapter implements OlxAdapter {
   public readonly adapterName = 'atlas-v1';
   private readonly httpClient: OlxHttpClient;
-  private readonly locationCache = new LruCache<string, ResolvedLocationResult>(500);
+  private readonly locationCache = new LruCache<string, ResolvedLocationResult>(500, 60 * 60_000);
   private readonly categoryCache = new LruCache<string, number>(500);
   private readonly breadcrumbCache = new LruCache<string, CategorySuggestion>(500);
   private readonly offerIdCache = new LruCache<string, ResolvedOfferIdMeta>(500);
@@ -1077,18 +1077,6 @@ export class AtlasV1Adapter implements OlxAdapter {
           this.locationCache.set(cacheKey, result);
           return result;
         }
-      }
-
-      const firstWithCity = (sample.data ?? []).find((offer) => offer.location?.city?.id);
-      if (firstWithCity?.location?.city) {
-        const result: ResolvedLocationResult = {
-          cityId: firstWithCity.location.city.id,
-          regionId: firstWithCity.location.region?.id,
-          cityName: firstWithCity.location.city.name,
-          regionName: firstWithCity.location.region?.name,
-        };
-        this.locationCache.set(cacheKey, result);
-        return result;
       }
     } catch (error) {
       if (

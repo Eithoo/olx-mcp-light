@@ -468,6 +468,8 @@ export const DOMAIN_GROUP_ALIASES: Readonly<Record<string, readonly OlxDomain[]>
   panamera: Object.freeze(['olx.in', 'olx.co.id'] as const),
 });
 
+const UZBEK_APOSTROPHE_VARIANTS_REGEX = /['\u02bb\u02bc\u2018\u2019`]/g;
+
 /**
  * Resolves a single domain string, ISO country code (e.g. `'PL'`, `'RO'`), or country name
  * (e.g. `'Poland'`, `'Romania'`) into its canonical `OlxDomain`.
@@ -477,7 +479,7 @@ export const DOMAIN_GROUP_ALIASES: Readonly<Record<string, readonly OlxDomain[]>
  * @throws {OlxError} If the input does not match any supported OLX marketplace.
  */
 export function resolveSingleDomain(input: string = DEFAULT_DOMAIN): OlxDomain {
-  const normalized = input.trim().toLowerCase();
+  const normalized = input.trim().toLowerCase().replace(UZBEK_APOSTROPHE_VARIANTS_REGEX, '');
   if (Object.prototype.hasOwnProperty.call(COUNTRY_TO_DOMAIN_MAP, normalized)) {
     return COUNTRY_TO_DOMAIN_MAP[normalized]!;
   }
@@ -536,7 +538,7 @@ export function resolveTargetDomains(input: string | readonly string[]): OlxDoma
 
   const resolvedSet = new Set<OlxDomain>();
   for (const token of rawTokens) {
-    const lower = token.toLowerCase();
+    const lower = token.toLowerCase().replace(UZBEK_APOSTROPHE_VARIANTS_REGEX, '');
     if (Object.prototype.hasOwnProperty.call(DOMAIN_GROUP_ALIASES, lower)) {
       for (const groupDomain of DOMAIN_GROUP_ALIASES[lower]!) {
         resolvedSet.add(groupDomain);

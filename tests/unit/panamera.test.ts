@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PanameraAdapter } from '../../src/adapters/panamera.js';
 import { OlxHttpClient, type HttpRequester } from '../../src/http/client.js';
-import { OlxApiError, OlxGeoBlockError } from '../../src/http/errors.js';
+import { OlxApiError, OlxError, OlxGeoBlockError } from '../../src/http/errors.js';
 import type { PanameraItem } from '../../src/types/api.js';
 
 describe('PanameraAdapter', () => {
@@ -374,6 +374,181 @@ describe('PanameraAdapter', () => {
       };
       const summary = adapter.normalizeItemSummary(hindiItem, 'olx.in');
       expect(summary.url).toBe('https://www.olx.in/item/item-iid-1729384950');
+    });
+
+    it('rejects non-numeric cityId, regionId, and categoryId with INVALID_PARAMETERS without issuing HTTP requests', async () => {
+      const invalidCases: Array<{
+        field: 'cityId' | 'regionId' | 'categoryId';
+        value: string | number;
+      }> = [
+        { field: 'cityId', value: 'mumbai' },
+        { field: 'cityId', value: '-5' },
+        { field: 'cityId', value: 0 },
+        { field: 'cityId', value: -5 },
+        { field: 'cityId', value: 12.5 },
+        { field: 'regionId', value: 'maharashtra' },
+        { field: 'regionId', value: '' },
+        { field: 'regionId', value: -1 },
+        { field: 'categoryId', value: 'electronics/phones' },
+        { field: 'categoryId', value: 'abc123' },
+        { field: 'categoryId', value: 0 },
+      ];
+
+      for (const { field, value } of invalidCases) {
+        await expect(
+          adapter.searchListings({
+            domain: 'olx.in',
+            query: 'phone',
+            [field]: value,
+          })
+        ).rejects.toSatisfy(
+          (err: unknown) => err instanceof OlxError && err.code === 'INVALID_PARAMETERS'
+        );
+      }
+
+      expect(mockRequester).not.toHaveBeenCalled();
+
+      // Valid digit-only string and positive integer IDs succeed
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data: [], metadata: { total_ads: 0 } }),
+      });
+      await adapter.searchListings({
+        domain: 'olx.in',
+        cityId: '4058877',
+        regionId: 2001,
+        categoryId: 84,
+      });
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+      expect(mockRequester.mock.calls[0]![0].searchParams).toMatchObject({
+        location: '4058877',
+        category: 84,
+      });
+    });
+
+    it('post-filters condition, sellerType, and deliveryOnly with accurate totalCount and totalCountScope (including includeDetails)', async () => {
+      const makeConditionItem = (
+        id: string,
+        opts: { condition?: 'new' | 'used'; userType?: string; omitParams?: boolean }
+      ): PanameraItem => ({
+        ...mockPanameraItem,
+        id,
+        title: `Phone ${id}`,
+        package_id: null,
+        user_type: opts.userType ?? 'regular',
+        parameters: opts.omitParams
+          ? undefined
+          : opts.condition
+            ? [{ key: 'condition', name: 'Condition', value: opts.condition }]
+            : [],
+      });
+
+      // 1. condition + sellerType filtering on summary pass (size=50, filtered_exact)
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            makeConditionItem('8001', { condition: 'new', userType: 'regular' }),
+            makeConditionItem('8002', { condition: 'used', userType: 'regular' }),
+            makeConditionItem('8003', { condition: 'new', userType: 'business' }),
+            makeConditionItem('8004', { condition: 'new', userType: 'dealer' }),
+          ],
+          metadata: { total_ads: 4 },
+        }),
+      });
+
+      const privateNew = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Phone',
+        condition: 'new',
+        sellerType: 'private',
+        limit: 10,
+      });
+      expect(mockRequester.mock.calls[0]![0].searchParams).toMatchObject({ size: 50 });
+      expect(privateNew.listings.map((l) => l.id)).toEqual(['8001']);
+      expect(privateNew.totalCount).toBe(1);
+      expect(privateNew.upstreamTotalCount).toBe(4);
+      expect(privateNew.totalCountScope).toBe('filtered_exact');
+
+      // 2. sellerType='business' matches both 'business' and 'dealer'
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            makeConditionItem('8011', { condition: 'new', userType: 'regular' }),
+            makeConditionItem('8012', { condition: 'used', userType: 'business' }),
+            makeConditionItem('8013', { condition: 'new', userType: 'dealer' }),
+          ],
+          metadata: { total_ads: 3 },
+        }),
+      });
+
+      const businessOnly = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Phone',
+        sellerType: 'business',
+      });
+      expect(businessOnly.listings.map((l) => l.id)).toEqual(['8012', '8013']);
+      expect(businessOnly.totalCount).toBe(2);
+      expect(businessOnly.upstreamTotalCount).toBe(3);
+      expect(businessOnly.totalCountScope).toBe('filtered_exact');
+
+      // 3. deliveryOnly filters cleanly when Panamera items lack delivery
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          data: [makeConditionItem('8021', { condition: 'new' })],
+          metadata: { total_ads: 1 },
+        }),
+      });
+
+      const deliveryOnlyRes = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Phone',
+        deliveryOnly: true,
+      });
+      expect(deliveryOnlyRes.listings).toEqual([]);
+      expect(deliveryOnlyRes.totalCount).toBe(0);
+      expect(deliveryOnlyRes.upstreamTotalCount).toBe(1);
+      expect(deliveryOnlyRes.totalCountScope).toBe('filtered_exact');
+
+      // 4. includeDetails=true with omitted summary parameters resolves condition post-enrichment
+      // and downgrades totalCountScope to 'filtered_window' when matchedAfterFilterCount > slicedCount
+      mockRequester
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              makeConditionItem('8031', { omitParams: true }),
+              makeConditionItem('8032', { omitParams: true }),
+            ],
+            metadata: { total_ads: 2 },
+          }),
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            data: [makeConditionItem('8031', { condition: 'used' })],
+          }),
+        });
+
+      const detailsWindowRes = await adapter.searchListings({
+        domain: 'olx.in',
+        query: 'Phone',
+        condition: 'new',
+        includeDetails: true,
+        limit: 1,
+      });
+      expect(detailsWindowRes.listings).toEqual([]);
+      expect(detailsWindowRes.totalCount).toBe(1);
+      expect(detailsWindowRes.upstreamTotalCount).toBe(2);
+      expect(detailsWindowRes.totalCountScope).toBe('filtered_window');
     });
   });
 

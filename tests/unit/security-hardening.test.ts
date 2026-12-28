@@ -253,6 +253,45 @@ describe('Security, Auth, HTTP & Runtime Hardening', () => {
       expect(freshStatus.hasPendingLogin).toBe(true);
     });
 
+    it('savePendingPkce does not overwrite activeDomain or top-level token mirror fields', async () => {
+      const now = Date.now();
+      const plExpiry = now + 3_600_000;
+      await authStorage.saveTokens({
+        domain: 'olx.pl',
+        accessToken: 'pl-active-access',
+        refreshToken: 'pl-active-refresh',
+        tokenType: 'Bearer',
+        expiresAt: plExpiry,
+        obtainedAt: now,
+      });
+
+      await authStorage.savePendingPkce({
+        domain: 'olx.ro',
+        codeVerifier: 'ro-verifier-123',
+        state: 'ro-state-123',
+        redirectUri: 'https://www.olx.ro/d/callback/',
+        createdAt: now,
+        authProvider: 'auth0',
+      });
+
+      const rawStore = JSON.parse(await fs.readFile(authPath, 'utf-8')) as {
+        activeDomain?: string;
+        access_token?: string;
+        refresh_token?: string;
+        expires_at?: number;
+        pendingPkce?: Record<string, { state?: string; codeVerifier?: string }>;
+        tokens?: Record<string, { accessToken?: string }>;
+      };
+
+      expect(rawStore.activeDomain).toBe('olx.pl');
+      expect(rawStore.access_token).toBe('pl-active-access');
+      expect(rawStore.refresh_token).toBe('pl-active-refresh');
+      expect(rawStore.expires_at).toBe(plExpiry);
+      expect(rawStore.tokens?.['olx.pl']?.accessToken).toBe('pl-active-access');
+      expect(rawStore.pendingPkce?.['olx.ro']?.state).toBe('ro-state-123');
+      expect(rawStore.pendingPkce?.['olx.ro']?.codeVerifier).toBe('ro-verifier-123');
+    });
+
     it('serializes getTokens behind concurrent saveTokens mutations', async () => {
       const now = Date.now();
       const writePromise = authStorage.saveTokens({

@@ -17,7 +17,7 @@ import { SessionAlertNotifier } from '../auth/alerts.js';
 import type { AuthManager } from '../auth/manager.js';
 import { decodeJwtExpiryMs, decodeJwtIssuer, validateTokenValue } from '../auth/pkce.js';
 import { ExecFileSessionRefreshProvider } from '../auth/refresh-providers.js';
-import { AuthStorage, type AuthStoreData } from '../auth/storage.js';
+import { AuthStorage, hashEnvToken, type AuthStoreData } from '../auth/storage.js';
 import {
   DEFAULT_DOMAIN,
   getDomainConfig,
@@ -237,7 +237,55 @@ export async function performHealthCheck(
         continue;
       }
 
-      if (domain === envAuthDomain && (envAccessToken || envRefreshToken)) {
+      const envTarget = envRefreshToken ?? envAccessToken;
+      const envTokenHash = envTarget ? hashEnvToken(envTarget) : undefined;
+      const isEnvSuperseded = Boolean(
+        envTokenHash &&
+          (storeData.supersededEnvTokenHashes?.[domain] === envTokenHash ||
+            options.authManager?.hasSupersededEnvHash(domain, envTokenHash))
+      );
+
+      if (domain === envAuthDomain && (envAccessToken || envRefreshToken) && !isEnvSuperseded) {
+        const envRefreshHash = envRefreshToken ? hashEnvToken(envRefreshToken) : undefined;
+        const storedToken = storeData.tokens[domain];
+        const matchesPersistedEnv = Boolean(
+          envRefreshHash && storedToken?.envSourceHash === envRefreshHash
+        );
+        const inMemoryEnv = options.authManager?.getInMemoryEnvTokenSet(
+          domain,
+          envAccessToken,
+          envRefreshToken
+        );
+        const useInMemory = Boolean(
+          inMemoryEnv &&
+            (!matchesPersistedEnv ||
+              !storedToken ||
+              inMemoryEnv.obtainedAt > storedToken.obtainedAt)
+        );
+        const rotatedEnvToken = useInMemory
+          ? inMemoryEnv
+          : matchesPersistedEnv
+            ? storedToken
+            : undefined;
+
+        if (rotatedEnvToken) {
+          const hasAccessToken = Boolean(rotatedEnvToken.accessToken);
+          const isExpired = !hasAccessToken || rotatedEnvToken.expiresAt <= now;
+          const hasRefreshToken = Boolean(rotatedEnvToken.refreshToken || envRefreshToken);
+          const envExpIso = hasAccessToken
+            ? formatSafeIsoDate(rotatedEnvToken.expiresAt)
+            : undefined;
+
+          authStatus[domain] = {
+            authenticated: (hasAccessToken && !isExpired) || hasRefreshToken,
+            source: 'env',
+            authProvider: rotatedEnvToken.authProvider ?? config.authProvider ?? 'cognito',
+            ...(envExpIso ? { expiresAt: envExpIso } : {}),
+            hasRefreshToken,
+          };
+          continue;
+        }
+
         const envExpMs = envAccessToken ? decodeJwtExpiryMs(envAccessToken) : undefined;
         const accessValid = Boolean(envAccessToken) && (envExpMs === undefined || envExpMs > now);
         const envIssuer = envAccessToken ? decodeJwtIssuer(envAccessToken) : undefined;
@@ -260,7 +308,7 @@ export async function performHealthCheck(
       const hasToken = Boolean(token?.accessToken);
       const isExpired = !token || token.expiresAt <= now;
       const hasRefreshToken = Boolean(token?.refreshToken);
-      const authenticated = hasToken && (!isExpired || hasRefreshToken);
+      const authenticated = (hasToken && !isExpired) || hasRefreshToken;
       const storedExpIso = token && token.accessToken ? formatSafeIsoDate(token.expiresAt) : undefined;
 
       authStatus[domain] = {
@@ -292,7 +340,7 @@ export async function performHealthCheck(
             : `${domainConfig.baseUrl}/api/v1/offers/?limit=1`;
 
         const controller = new AbortController();
-        const probePromise = httpClient.requestText({
+        const probePromise = httpClient.requestJson<unknown>({
           url: probeUrl,
           method: 'GET',
           domain: targetDomain,
@@ -314,20 +362,15 @@ export async function performHealthCheck(
           }
         });
 
-        const response = await Promise.race([probePromise, timeoutPromise]);
+        await Promise.race([probePromise, timeoutPromise]);
         const latencyMs = Math.round(performance.now() - start);
-        const isSuccess = response.statusCode >= 200 && response.statusCode < 400;
 
         probeResult = {
-          success: isSuccess,
-          statusCode: response.statusCode,
+          success: true,
+          statusCode: 200,
           latencyMs,
           domain: targetDomain,
         };
-
-        if (!isSuccess) {
-          overallStatus = 'degraded';
-        }
       } catch (error) {
         const latencyMs = Math.round(performance.now() - start);
         const statusCode =
@@ -384,9 +427,40 @@ export async function performHealthCheck(
       ? options.authManager.isKeepAliveEnabled()
       : keepAliveEnvActive;
 
-    const arState = storeData.autoRefresh?.[targetHealthDomain];
-    const cooldownActive = Boolean(arState?.cooldownUntil && arState.cooldownUntil > now);
-    const cooldownUntilIso = formatSafeIsoDate(arState?.cooldownUntil);
+    const targetState = storeData.autoRefresh?.[targetHealthDomain];
+    const allAutoRefreshStates = SUPPORTED_DOMAINS.map((d) => ({
+      domain: d,
+      state: storeData.autoRefresh?.[d],
+    })).filter((entry): entry is { domain: OlxDomain; state: NonNullable<typeof entry.state> } =>
+      Boolean(entry.state)
+    );
+
+    const requiresManualIntervention = allAutoRefreshStates.some((entry) =>
+      Boolean(entry.state.requiresManualIntervention)
+    );
+    const activeCooldownEntries = allAutoRefreshStates.filter((entry) =>
+      Boolean(entry.state.cooldownUntil && entry.state.cooldownUntil > now)
+    );
+    const cooldownActive = activeCooldownEntries.length > 0;
+
+    const preferredCooldownUntil =
+      targetState?.cooldownUntil && targetState.cooldownUntil > now
+        ? targetState.cooldownUntil
+        : activeCooldownEntries[0]?.state.cooldownUntil ?? targetState?.cooldownUntil;
+    const cooldownUntilIso = formatSafeIsoDate(preferredCooldownUntil);
+
+    const flaggedOrActiveErrorEntry = allAutoRefreshStates.find(
+      (entry) =>
+        Boolean(entry.state.lastError) &&
+        (Boolean(entry.state.requiresManualIntervention) ||
+          Boolean(entry.state.cooldownUntil && entry.state.cooldownUntil > now))
+    );
+    const anyErrorEntry = allAutoRefreshStates.find((entry) => Boolean(entry.state.lastError));
+    const preferredLastError =
+      targetState?.lastError ??
+      flaggedOrActiveErrorEntry?.state.lastError ??
+      anyErrorEntry?.state.lastError;
+
     const autoRefresh: HealthAutoRefreshSummary = {
       configuredMode,
       webhookConfigured: alertNotifier.isEnabled(),
@@ -394,9 +468,9 @@ export async function performHealthCheck(
       keepAliveEnabled,
       cooldownActive,
       ...(cooldownUntilIso ? { cooldownUntil: cooldownUntilIso } : {}),
-      requiresManualIntervention: Boolean(arState?.requiresManualIntervention),
-      ...(arState?.lastError
-        ? { lastError: redactSensitiveText(arState.lastError, rawProxy) }
+      requiresManualIntervention,
+      ...(preferredLastError
+        ? { lastError: redactSensitiveText(preferredLastError, rawProxy) }
         : {}),
     };
 
