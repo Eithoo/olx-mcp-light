@@ -83,6 +83,93 @@ describe('MCP Server Integration Tests', () => {
     }
   });
 
+  describe('read_thread image attachments', () => {
+    const url = 'https://www.olx.pl/api/partner/threads/abc-123/messages/def-456/attachments/0';
+    const jpeg = Buffer.from('ffd8ffe000104a46494600ffd9', 'hex');
+    const photo = {
+      statusCode: 200, body: '', rawBody: jpeg, headers: { 'content-type': 'image/jpeg' },
+    };
+
+    beforeEach(async () => {
+      await serverContext.authStorage.saveTokens({
+        domain: 'olx.pl', accessToken: 'test-token', tokenType: 'Bearer',
+        expiresAt: Date.now() + 3600_000, obtainedAt: Date.now(),
+      });
+    });
+
+    function read(urls: string[], options: Record<string, unknown> = {}) {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ data: [{
+          id: 'm1', thread_id: '123', type: 'interlocutor', text: '',
+          attachments: urls.map((url) => ({ url })),
+        }] }),
+      });
+      return client.callTool({ name: 'read_thread', arguments: { thread_id: '123', ...options } });
+    }
+
+    it('does not request attachments by default', async () => {
+      const result = await read([url]);
+      expect(result.content).toEqual([{ type: 'text', text: expect.stringContaining(url) }]);
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+    });
+
+    it('labels image blocks and bounds downloads even with an empty message body', async () => {
+      mockRequester.mockResolvedValue(photo);
+      const result = await read([url, url], { include_images: true, max_images: 1 });
+      expect(result.content).toEqual([
+        { type: 'text', text: expect.stringContaining(url) },
+        { type: 'text', text: 'Message m1, attachment 1' },
+        { type: 'image', data: jpeg.toString('base64'), mimeType: 'image/jpeg' },
+      ]);
+      expect(mockRequester).toHaveBeenCalledTimes(2);
+      expect(mockRequester.mock.calls[1]![0]).toMatchObject({
+        url, followRedirect: false, enforcePublicIp: true,
+        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+      });
+    });
+
+    it('never sends credentials to other hosts, paths or query strings', async () => {
+      const result = await read([
+        url.replace('olx.pl', 'olx.pl.example.org'), url + '?x', url.replace('threads', 'users'),
+      ], { include_images: true });
+      expect(result.content).toHaveLength(4);
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the transcript and remaining photos after invalid data and reduces the budget', async () => {
+      const pending = read([url, url, url], { include_images: true });
+      mockRequester.mockResolvedValueOnce({ ...photo, rawBody: Buffer.from('<html>') })
+        .mockResolvedValue(photo);
+      const result = await pending;
+      expect(result.content).toMatchObject([
+        { type: 'text' }, { text: 'Message m1, attachment 1: image unavailable' },
+        { type: 'text' }, { type: 'image' }, { type: 'text' }, { type: 'image' },
+      ]);
+      expect(mockRequester.mock.calls[3]![0].maxBytes).toBe(5 * 1024 * 1024 - jpeg.length);
+    });
+
+    it('keeps metadata on redirects and oversized responses without leaking errors', async () => {
+      const pending = read([url, url], { include_images: true });
+      mockRequester
+        .mockResolvedValueOnce({ ...photo, statusCode: 302, headers: { location: 'https://example.org/' } })
+        .mockResolvedValueOnce({ ...photo, headers: { ...photo.headers, 'content-length': '6000000' } });
+      const result = await pending;
+      expect(result.content).toEqual([
+        { type: 'text', text: expect.stringContaining(url) },
+        { type: 'text', text: 'Message m1, attachment 1: image unavailable' },
+        { type: 'text', text: 'Message m1, attachment 2: image unavailable' },
+      ]);
+      expect(mockRequester).toHaveBeenCalledTimes(3);
+    });
+
+    it('rejects invalid limits before requesting a thread', async () => {
+      const result = await read([url], { include_images: true, max_images: 6 });
+      expect(result.isError).toBe(true);
+      expect(mockRequester).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Tool Registration', () => {
     it('registers all 15 required tools with valid schemas and descriptions in default full mode', async () => {
       const instructions = client.getInstructions() ?? '';

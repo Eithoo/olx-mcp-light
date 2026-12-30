@@ -12,7 +12,10 @@ import { z } from 'zod';
 import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import type { MessagingService, SendMessageDryRunResult } from '../features/messaging.js';
 import type { NormalizedMessage } from '../types/domain.js';
-import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
+import {
+  executeToolHandler, normalizeToolPrefix, withExtraContent,
+  type RegisterToolsOptions, type ToolContentBlock,
+} from './response.js';
 
 /**
  * Registers the 3 buyer/seller direct messaging tools on the MCP server instance.
@@ -69,8 +72,11 @@ export function registerMessagingTools(
     {
       title: 'Read Thread',
       description:
-        '[Requires login] Read chronological messages within a specific OLX chat conversation thread.',
+        '[Requires login] Read chronological messages and optionally include Partner attachment images.',
       inputSchema: {
+        include_images: z.boolean().default(false).describe('Attach image blocks from this page'),
+        max_images: z.number().int().min(1).max(5).default(3)
+          .describe('Maximum attachment attempts per page (1–5, 5 MiB total)'),
         thread_id: z
           .string()
           .min(1)
@@ -104,10 +110,33 @@ export function registerMessagingTools(
         openWorldHint: true,
       },
     },
-    async ({ thread_id, domain, limit, offset }) =>
-      executeToolHandler(() =>
-        messagingService.readThread(thread_id, resolveSingleDomain(domain), limit, offset)
-      )
+    async ({ thread_id, domain, limit, offset, include_images, max_images }) =>
+      executeToolHandler(async () => {
+        const market = resolveSingleDomain(domain);
+        const page = await messagingService.readThread(thread_id, market, limit, offset);
+        if (!include_images) return page;
+
+        const blocks: ToolContentBlock[] = [];
+        let remaining = 5 * 1024 * 1024;
+        let attempts = 0;
+        // Bound both network work and peak memory, including on pages full of broken links.
+        messages: for (const message of page.messages) {
+          for (const [index, attachment] of message.attachments.entries()) {
+            if (attempts >= max_images || remaining <= 0) break messages;
+            attempts++;
+            const label = `Message ${message.id}, attachment ${index + 1}`;
+            try {
+              const image = await messagingService.getThreadImage(attachment.url, market, remaining);
+              remaining -= image.byteLength;
+              blocks.push({ type: 'text', text: label });
+              blocks.push({ type: 'image', data: image.base64, mimeType: image.mimeType });
+            } catch {
+              blocks.push({ type: 'text', text: `${label}: image unavailable` });
+            }
+          }
+        }
+        return withExtraContent(page, blocks);
+      })
   );
 
   server.registerTool(

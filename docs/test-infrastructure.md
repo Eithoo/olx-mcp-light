@@ -74,13 +74,13 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **877 tests across 32 test files** organized into integration (`21` tests; `19` offline by default + `2` live smoke tests gated behind `OLX_RUN_LIVE_TESTS=1`) and unit (`856` tests across `31` unit test files) directories:
+The test suite encompasses **883 tests across 32 test files** organized into integration (`27` tests; `25` offline by default + `2` live smoke tests gated behind `OLX_RUN_LIVE_TESTS=1`) and unit (`856` tests across `31` unit test files) directories:
 
 ```
 olx-mcp-light/
 ├── tests/
 │   ├── integration/
-│   │   └── mcp-server.test.ts                  <-- (21 tests) MCP Server tool discovery, stdio subprocess, WAF batch incident replay, probe recovery & opt-in live smoke tests (`OLX_RUN_LIVE_TESTS=1`)
+│   │   └── mcp-server.test.ts                  <-- (27 tests) MCP Server tool discovery, stdio subprocess, WAF batch incident replay, probe recovery & opt-in live smoke tests (`OLX_RUN_LIVE_TESTS=1`)
 │   └── unit/
 │       ├── atlas-adapter.test.ts               <-- (51 tests) Atlas V1 European/Central Asian adapter tests
 │       ├── atlas-waf-fallback.test.ts          <-- (24 tests) Atlas V1 CloudFront WAF multi-tier fallback & HTML parser tests
@@ -168,7 +168,7 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 32 test files (877 tests total: 875 offline passed + 2 opt-in live skipped unless `OLX_RUN_LIVE_TESTS=1`).
+- [ ] `npm test` passes with 100% success rate across all 32 test files (883 tests total: 881 offline passed + 2 opt-in live skipped unless `OLX_RUN_LIVE_TESTS=1`).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.

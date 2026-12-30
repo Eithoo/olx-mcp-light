@@ -477,6 +477,18 @@ export class MessagingService {
     });
   }
 
+  /** Load an attachment using the same session and API version as Partner messages. */
+  public async getThreadImage(url: string, domain: OlxDomain, remainingBytes: number) {
+    return this.authManager.withAuth(domain, (token) => {
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        Version: PARTNER_API_VERSION,
+        Accept: 'image/jpeg,image/png,image/webp,image/gif',
+      };
+      return this.httpClient.fetchThreadImage(url, domain, headers, remainingBytes);
+    });
+  }
+
   /**
    * Reads chronological messages within a specific conversation thread (`threadId`),
    * routing U2U conversation UUIDs to `api.chat.{domain}` and numeric IDs to `/api/partner/threads`.

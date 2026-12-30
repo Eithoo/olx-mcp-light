@@ -2296,6 +2296,47 @@ export class OlxHttpClient {
     }
   }
 
+  /** Fetch only Partner attachment routes. Never forward credentials to a redirect or CDN. */
+  public async fetchThreadImage(
+    url: string,
+    domain: OlxDomain,
+    headers: Record<string, string>,
+    remainingBytes: number
+  ): Promise<FetchedImageResult> {
+    const base = getDomainConfig(domain).baseUrl;
+    // Partner responses may use UUIDs even when read_thread received a numeric ID.
+    const route = /^\/api\/partner\/threads\/[\da-f-]+\/messages\/[\da-f-]+\/attachments\/\d+$/i;
+    if (!url.startsWith(base) || !route.test(url.slice(base.length))) {
+      throw new OlxError('Invalid Partner attachment URL.', 'INVALID_PARAMETERS');
+    }
+    const maxBytes = Math.min(this.maxImageBytes, remainingBytes);
+    const response = await this.requestText({
+      url,
+      domain,
+      method: 'GET',
+      headers,
+      maxBytes,
+      followRedirect: false,
+      enforcePublicIp: true,
+      maxRetries: 0,
+    });
+    const data = Buffer.isBuffer(response.rawBody)
+      ? response.rawBody
+      : Buffer.from(response.rawBody ?? []);
+    const type = response.headers['content-type'] ?? response.headers['Content-Type'];
+    const mimeType = (Array.isArray(type) ? type[0] : type)?.split(';')[0]?.trim().toLowerCase();
+    const signature = data.subarray(0, 12).toString('hex');
+    const valid =
+      (mimeType === 'image/jpeg' && signature.startsWith('ffd8ff')) ||
+      (mimeType === 'image/png' && signature.startsWith('89504e470d0a1a0a')) ||
+      (mimeType === 'image/webp' && /^52494646.{8}57454250/.test(signature)) ||
+      (mimeType === 'image/gif' && /^47494638(37|39)61/.test(signature));
+    if (response.statusCode !== 200 || !valid || !mimeType || data.length > maxBytes) {
+      throw new OlxError('Unsupported attachment image.', 'INVALID_PARAMETERS');
+    }
+    return { url, mimeType, base64: data.toString('base64'), byteLength: data.length };
+  }
+
   /**
    * Downloads a listing image from OLX's CDN and returns its base64-encoded binary content
    * and resolved MIME type for inclusion in MCP `ImageContent` tool responses.
