@@ -74,13 +74,13 @@ The automated test suite is structured across four distinct verification tiers:
 
 ## 4. Test Directory Layout
 
-The test suite encompasses **883 tests across 32 test files** organized into integration (`27` tests; `25` offline by default + `2` live smoke tests gated behind `OLX_RUN_LIVE_TESTS=1`) and unit (`856` tests across `31` unit test files) directories:
+The test suite encompasses **894 tests across 32 test files** organized into integration (`31` tests; `29` offline by default + `2` live smoke tests gated behind `OLX_RUN_LIVE_TESTS=1`) and unit (`863` tests across `31` unit test files) directories:
 
 ```
 olx-mcp-light/
 ├── tests/
 │   ├── integration/
-│   │   └── mcp-server.test.ts                  <-- (27 tests) MCP Server tool discovery, stdio subprocess, WAF batch incident replay, probe recovery & opt-in live smoke tests (`OLX_RUN_LIVE_TESTS=1`)
+│   │   └── mcp-server.test.ts                  <-- (31 tests) MCP Server tool discovery, stdio subprocess, WAF batch incident replay, probe recovery & opt-in live smoke tests (`OLX_RUN_LIVE_TESTS=1`)
 │   └── unit/
 │       ├── atlas-adapter.test.ts               <-- (51 tests) Atlas V1 European/Central Asian adapter tests
 │       ├── atlas-waf-fallback.test.ts          <-- (24 tests) Atlas V1 CloudFront WAF multi-tier fallback & HTML parser tests
@@ -101,7 +101,7 @@ olx-mcp-light/
 │       ├── features.test.ts                    <-- (72 tests) Favorites and messaging domain service tests
 │       ├── filtered-counts-and-details-waf.test.ts <-- (33 tests) Filtered totalCount/upstreamTotalCount/totalCountScope, Atlas chunk-1 probe & partial includeDetails WAF recovery
 │       ├── health-tools.test.ts                <-- (30 tests) check_health tool schema and execution unit tests
-│       ├── http-client.test.ts                 <-- (40 tests) HTTP client connection pooling & persistent agents
+│       ├── http-client.test.ts                 <-- (47 tests) HTTP client pooling, persistent agents and attachment images
 │       ├── http-client-stress.test.ts          <-- (21 tests) Retry with jitter, transient error recovery & proxy bypass
 │       ├── keyword-filter-currency.test.ts     <-- (31 tests) exclude_terms, require_all_terms & FX normalization
 │       ├── multi-query.test.ts                 <-- (31 tests) Multi-query batching (queries[]), pacing & deduplication
@@ -168,7 +168,7 @@ npm.cmd test
 ## 7. Quality Gates & Verification Checklist
 
 Before publishing milestone releases or submitting pull requests:
-- [ ] `npm test` passes with 100% success rate across all 32 test files (883 tests total: 881 offline passed + 2 opt-in live skipped unless `OLX_RUN_LIVE_TESTS=1`).
+- [ ] `npm test` passes with 100% success rate across all 32 test files (894 tests total: 892 offline passed + 2 opt-in live skipped unless `OLX_RUN_LIVE_TESTS=1`).
 - [ ] `npm run typecheck` passes with 0 TypeScript compiler diagnostics.
 - [ ] `npm run build` compiles clean bundles (`dist/index.js`, `dist/index.d.ts`).
 - [ ] All 4 test tiers (Happy Path, Boundaries, Faults, Integration) are verified.

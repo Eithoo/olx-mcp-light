@@ -2318,6 +2318,7 @@ export class OlxHttpClient {
       maxBytes,
       followRedirect: false,
       enforcePublicIp: true,
+      skipWafBreakerTrip: true,
       maxRetries: 0,
     });
     const data = Buffer.isBuffer(response.rawBody)

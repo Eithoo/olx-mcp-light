@@ -11,6 +11,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import type { MessagingService, SendMessageDryRunResult } from '../features/messaging.js';
+import { OlxApiError, OlxAuthError, OlxWafError } from '../http/errors.js';
 import type { NormalizedMessage } from '../types/domain.js';
 import {
   executeToolHandler, normalizeToolPrefix, withExtraContent,
@@ -74,9 +75,6 @@ export function registerMessagingTools(
       description:
         '[Requires login] Read chronological messages and optionally include Partner attachment images.',
       inputSchema: {
-        include_images: z.boolean().default(false).describe('Attach image blocks from this page'),
-        max_images: z.number().int().min(1).max(5).default(3)
-          .describe('Maximum attachment attempts per page (1–5, 5 MiB total)'),
         thread_id: z
           .string()
           .min(1)
@@ -102,6 +100,9 @@ export function registerMessagingTools(
           .min(0)
           .default(0)
           .describe('Pagination offset (default: 0)'),
+        include_images: z.boolean().default(false).describe('Attach image blocks from this page'),
+        max_images: z.number().int().min(1).max(5).default(3)
+          .describe('Maximum attachment attempts per page (1–5, 5 MiB total)'),
       },
       annotations: {
         readOnlyHint: true,
@@ -130,7 +131,17 @@ export function registerMessagingTools(
               remaining -= image.byteLength;
               blocks.push({ type: 'text', text: label });
               blocks.push({ type: 'image', data: image.base64, mimeType: image.mimeType });
-            } catch {
+            } catch (error) {
+              // withAuth already handles one 401 retry. Never repeat it for each attachment.
+              const blocked = error instanceof OlxWafError ||
+                (error instanceof OlxApiError && error.statusCode === 429);
+              const unauthorized = error instanceof OlxAuthError ||
+                (error instanceof OlxApiError && error.statusCode === 401);
+              if (blocked || unauthorized) {
+                const reason = blocked ? 'blocked or rate limited' : 'authorization failed';
+                blocks.push({ type: 'text', text: `${label}: image downloads stopped (${reason})` });
+                break messages;
+              }
               blocks.push({ type: 'text', text: `${label}: image unavailable` });
             }
           }

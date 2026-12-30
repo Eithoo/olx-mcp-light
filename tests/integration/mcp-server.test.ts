@@ -163,6 +163,52 @@ describe('MCP Server Integration Tests', () => {
       expect(mockRequester).toHaveBeenCalledTimes(3);
     });
 
+    it('keeps earlier images and stops on a WAF challenge', async () => {
+      const pending = read([url, url, url], { include_images: true });
+      mockRequester.mockResolvedValueOnce(photo)
+        .mockResolvedValueOnce({ statusCode: 403, body: '<html>captcha</html>', headers: {} });
+      const result = await pending;
+      expect(result.content).toMatchObject([
+        { type: 'text' }, { type: 'text' }, { type: 'image' },
+        { text: 'Message m1, attachment 2: image downloads stopped (blocked or rate limited)' },
+      ]);
+      expect(mockRequester).toHaveBeenCalledTimes(3);
+    });
+
+    it('stops on a second 401 after one refresh and preserves the transcript', async () => {
+      await serverContext.authStorage.saveTokens({
+        domain: 'olx.pl', accessToken: 'test-token', refreshToken: 'test-refresh',
+        tokenType: 'Bearer', expiresAt: Date.now() + 3600_000, obtainedAt: Date.now(),
+      });
+      const pending = read([url, url, url], { include_images: true });
+      const unauthorized = { statusCode: 401, headers: {}, body: '{}' };
+      mockRequester.mockResolvedValueOnce(unauthorized)
+        .mockResolvedValueOnce({
+          statusCode: 200, headers: {}, body: JSON.stringify({ access_token: 'fresh-token' }),
+        })
+        .mockResolvedValueOnce(unauthorized);
+      const result = await pending;
+      expect(result.content).toEqual([
+        { type: 'text', text: expect.stringContaining(url) },
+        { type: 'text', text: 'Message m1, attachment 1: image downloads stopped (authorization failed)' },
+      ]);
+      expect(mockRequester).toHaveBeenCalledTimes(4);
+      expect(mockRequester.mock.calls[3]![0].headers).toMatchObject({ Authorization: 'Bearer fresh-token' });
+    });
+
+    it.each([
+      [401, 'authorization failed'],
+      [429, 'blocked or rate limited'],
+    ] as const)('stops on HTTP %i without a refresh token', async (statusCode, reason) => {
+      const pending = read([url, url], { include_images: true });
+      mockRequester.mockResolvedValueOnce({ statusCode, headers: {}, body: '{}' });
+      const result = await pending;
+      expect(result.content).toMatchObject([
+        { type: 'text' }, { text: `Message m1, attachment 1: image downloads stopped (${reason})` },
+      ]);
+      expect(mockRequester).toHaveBeenCalledTimes(2);
+    });
+
     it('rejects invalid limits before requesting a thread', async () => {
       const result = await read([url], { include_images: true, max_images: 6 });
       expect(result.isError).toBe(true);

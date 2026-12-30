@@ -166,7 +166,7 @@ Requires an authenticated OLX OAuth session (via `login_start` + `login_complete
 
 **Reading photos in a chat** — Call `read_thread` with `{"thread_id":"123","include_images":true,"max_images":2}`. The first content block retains the original JSON transcript. Each downloaded photo follows a text label with its message ID and one-based attachment number. Enabling this sends private photos to your MCP client.
 
-The tool tries the first `max_images` attachments on the requested page in message order, with a combined 5 MiB limit on returned image bytes before base64 encoding. Only same-market Partner attachment URLs returning JPEG, PNG, GIF or WebP directly are supported. Failed or unsupported attempts produce an unavailable label and count toward the limit. Other attachments remain in the transcript. Omit `include_images` to avoid all attachment requests.
+The tool tries the first `max_images` attachments on the requested page in message order, with a combined 5 MiB limit on returned image bytes before base64 encoding. Only same-market Partner attachment URLs returning JPEG, PNG, GIF or WebP directly are supported. Failed or unsupported attempts produce an unavailable label and count toward the limit. A WAF challenge, rate limit or unresolved authorization failure stops further downloads for that page. The transcript and any images already fetched remain available. Omit `include_images` to avoid all attachment requests.
 
 ### 🔑 Session Setup Tools (Optional — Only Needed for Account Tools)
 
@@ -525,7 +525,7 @@ npx -y olx-mcp-light --debug
 
 - **Installation & Client Recipes**: See [docs/installation.md](docs/installation.md) for OS-specific client configs, Windows PowerShell tips, GitHub direct install, and troubleshooting.
 - **Contributing**: See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for local setup, coding guidelines (modern `const`/`let`, stdio hygiene), testing expectations, and the PR workflow.
-- **Test Infrastructure (`32` test files / `883` tests):** See [docs/test-infrastructure.md](docs/test-infrastructure.md) for test tiers, architecture, and quality gates.
+- **Test Infrastructure (`32` test files / `894` tests):** See [docs/test-infrastructure.md](docs/test-infrastructure.md) for test tiers, architecture, and quality gates.
 - **Security Policy**: See [docs/SECURITY.md](docs/SECURITY.md) for private vulnerability reporting and architectural privacy guarantees.
 - **Companion Allegro Lokalnie Marketplace MCP**: [`allegro-lokalnie-mcp`](https://github.com/Eithoo/allegro-lokalnie-mcp)
 

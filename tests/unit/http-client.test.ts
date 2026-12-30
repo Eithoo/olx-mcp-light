@@ -125,6 +125,54 @@ describe('OlxHttpClient & Connection Pooling (Milestone 1)', () => {
     mockRequester = vi.fn<HttpRequester>();
   });
 
+  describe('fetchThreadImage', () => {
+    const url = 'https://www.olx.pl/api/partner/threads/123/messages/456/attachments/0';
+    let client: OlxHttpClient;
+
+    beforeEach(() => {
+      client = new OlxHttpClient({ requester: mockRequester, maxImageBytes: 64 });
+    });
+    afterEach(() => client.destroy());
+
+    it.each([
+      ['image/jpeg', 'ffd8ff00'],
+      ['image/png', '89504e470d0a1a0a'],
+      ['image/gif', '474946383961'],
+      ['image/webp', '524946460000000057454250'],
+    ])('encodes the original %s bytes and respects the client limit', async (mimeType, hex) => {
+      const rawBody = Buffer.from(hex, 'hex');
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200, body: '', rawBody, headers: { 'content-type': mimeType },
+      });
+      const result = await client.fetchThreadImage(url, 'olx.pl', {}, 1024);
+      expect(result).toEqual({ url, mimeType, byteLength: rawBody.length, base64: rawBody.toString('base64') });
+      expect(mockRequester.mock.calls[0]![0].maxBytes).toBe(64);
+    });
+
+    it('rejects mismatched MIME types and signatures', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200, body: '', rawBody: Buffer.from('ffd8ff', 'hex'),
+        headers: { 'content-type': 'image/png' },
+      });
+      await expect(client.fetchThreadImage(url, 'olx.pl', {}, 64)).rejects.toThrow('Unsupported');
+    });
+
+    it('rejects other markets before making an authenticated request', async () => {
+      await expect(client.fetchThreadImage(url, 'olx.ro', {}, 64)).rejects.toThrow('Invalid Partner');
+      expect(mockRequester).not.toHaveBeenCalled();
+    });
+
+    it('reports an image challenge without locking out subsequent thread reads', async () => {
+      mockRequester
+        .mockResolvedValueOnce({ statusCode: 403, body: '<html>captcha</html>', headers: {} })
+        .mockResolvedValueOnce({ statusCode: 200, body: '{}', headers: {} });
+      await expect(client.fetchThreadImage(url, 'olx.pl', {}, 64)).rejects.toBeInstanceOf(OlxWafError);
+      await expect(client.requestJson({ url: 'https://www.olx.pl/api/partner/threads' }))
+        .resolves.toEqual({});
+      expect(mockRequester).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('Connection Pooling & Agent Configuration', () => {
     it('instantiates persistent http and https agents with default pooling options (maxSockets: 4, maxFreeSockets: 2, keepAlive: true)', () => {
       const client = new OlxHttpClient({ requester: mockRequester });

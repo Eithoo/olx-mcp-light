@@ -79,7 +79,7 @@ Every bug fix or feature enhancement **must** include automated tests.
    - Boundary inputs (empty strings, maximum query bounds, null descriptions).
    - Error handling (network timeouts, HTTP 400/401/403/500).
    - Tool mode isolation (`basic` mode vs `full` mode).
-3. **Verification**: All 877 tests (`875` offline + `2` opt-in live) across 32 test files must pass cleanly (`npm test` runs 100% offline by default; live smoke tests are opt-in via `OLX_RUN_LIVE_TESTS=1`):
+3. **Verification**: All 894 tests (`892` offline + `2` opt-in live) across 32 test files must pass cleanly (`npm test` runs 100% offline by default; live smoke tests are opt-in via `OLX_RUN_LIVE_TESTS=1`):
    ```bash
    npm run typecheck
    npm test
