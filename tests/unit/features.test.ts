@@ -593,6 +593,24 @@ describe('Feature Services (FavoritesService & MessagingService)', () => {
       });
     });
 
+    describe('getThreadImage', () => {
+      const url = 'https://www.olx.pl/api/partner/threads/123/messages/456/attachments/0';
+
+      it.each([
+        ['https://api.chat.olx.pl/attachments/0', 1024],
+        [url, 0],
+        [url, -1],
+        [url, Number.NaN],
+        [url, Number.POSITIVE_INFINITY],
+      ] as const)('rejects %s with budget %s before auth', async (target, budget) => {
+        const auth = vi.spyOn(authManager, 'withAuth');
+        await expect(messagingService.getThreadImage(target, 'olx.pl', budget))
+          .rejects.toMatchObject({ code: 'INVALID_PARAMETERS' });
+        expect(auth).not.toHaveBeenCalled();
+        expect(mockRequester).not.toHaveBeenCalled();
+      });
+    });
+
     describe('readThread', () => {
       it('rejects empty or whitespace-only threadId before making network calls', async () => {
         await expect(messagingService.readThread('   ', 'olx.pl')).rejects.toMatchObject({

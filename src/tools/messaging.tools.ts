@@ -11,7 +11,9 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { DEFAULT_DOMAIN, resolveSingleDomain } from '../config/domains.js';
 import type { MessagingService, SendMessageDryRunResult } from '../features/messaging.js';
-import { OlxApiError, OlxAuthError, OlxWafError } from '../http/errors.js';
+import { DEFAULT_MAX_IMAGE_BYTES } from '../http/client.js';
+import { OlxApiError, OlxAuthError, OlxError, OlxWafError } from '../http/errors.js';
+import { logger } from '../utils/logger.js';
 import type { NormalizedMessage } from '../types/domain.js';
 import {
   executeToolHandler, normalizeToolPrefix, withExtraContent,
@@ -100,9 +102,22 @@ export function registerMessagingTools(
           .min(0)
           .default(0)
           .describe('Pagination offset (default: 0)'),
-        include_images: z.boolean().default(false).describe('Attach image blocks from this page'),
-        max_images: z.number().int().min(1).max(5).default(3)
-          .describe('Maximum attachment attempts per page (1–5, 5 MiB total)'),
+        include_images: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            'Include same-market Partner images as MCP image blocks. Skip U2U chat and external URLs.'
+          ),
+        max_images: z
+          .number()
+          .int()
+          .min(1)
+          .max(5)
+          .default(3)
+          .describe(
+            'Maximum attachment attempts per page when include_images is true (1–5, 5 MiB total). Failed and unsupported attachments count toward the limit.'
+          ),
       },
       annotations: {
         readOnlyHint: true,
@@ -118,20 +133,36 @@ export function registerMessagingTools(
         if (!include_images) return page;
 
         const blocks: ToolContentBlock[] = [];
-        let remaining = 5 * 1024 * 1024;
+        let remaining = DEFAULT_MAX_IMAGE_BYTES;
         let attempts = 0;
         // Bound both network work and peak memory, including on pages full of broken links.
-        messages: for (const message of page.messages) {
+        messages: for (const [messageIndex, message] of page.messages.entries()) {
           for (const [index, attachment] of message.attachments.entries()) {
             if (attempts >= max_images || remaining <= 0) break messages;
             attempts++;
-            const label = `Message ${message.id}, attachment ${index + 1}`;
+            const messageRef = message.id || `#${messageIndex + 1}`;
+            const label = `Message ${messageRef}, attachment ${index + 1}`;
             try {
               const image = await messagingService.getThreadImage(attachment.url, market, remaining);
               remaining -= image.byteLength;
               blocks.push({ type: 'text', text: label });
               blocks.push({ type: 'image', data: image.base64, mimeType: image.mimeType });
             } catch (error) {
+              if (
+                (error instanceof OlxError && error.code === 'OLX_HTTP_DESTROYED') ||
+                (error instanceof Error && error.name === 'AbortError')
+              ) {
+                throw error;
+              }
+              // Avoid logging message IDs, private attachment URLs or response bodies.
+              logger.debug('Thread image download failed', {
+                messageIndex,
+                attachmentIndex: index,
+                code: error instanceof OlxError ? error.code : 'UNKNOWN_ERROR',
+                status: error instanceof OlxApiError || error instanceof OlxWafError
+                  ? error.statusCode
+                  : undefined,
+              });
               // withAuth already handles one 401 retry. Never repeat it for each attachment.
               const blocked = error instanceof OlxWafError ||
                 (error instanceof OlxApiError && error.statusCode === 429);

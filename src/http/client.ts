@@ -31,6 +31,23 @@ export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 /** Default maximum allowed image download payload size (5 MiB). */
 export const DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
+/** Reject unsupported attachment targets and invalid budgets before accessing credentials. */
+export function validateThreadImageRequest(
+  url: string,
+  domain: OlxDomain,
+  remainingBytes: number
+): void {
+  if (!Number.isSafeInteger(remainingBytes) || remainingBytes <= 0) {
+    throw new OlxError('Invalid attachment byte budget.', 'INVALID_PARAMETERS');
+  }
+  const base = getDomainConfig(domain).baseUrl;
+  // Partner responses may use UUIDs even when read_thread received a numeric ID.
+  const route = /^\/api\/partner\/threads\/[\da-f-]+\/messages\/[\da-f-]+\/attachments\/\d+$/i;
+  if (!url.startsWith(base) || !route.test(url.slice(base.length))) {
+    throw new OlxError('Invalid Partner attachment URL.', 'INVALID_PARAMETERS');
+  }
+}
+
 /** Default maximum WAF circuit-breaker cooldown duration in milliseconds (5 minutes). */
 export const DEFAULT_WAF_COOLDOWN_MS = 300_000;
 
@@ -2301,14 +2318,9 @@ export class OlxHttpClient {
     url: string,
     domain: OlxDomain,
     headers: Record<string, string>,
-    remainingBytes: number
+    remainingBytes: number = this.maxImageBytes
   ): Promise<FetchedImageResult> {
-    const base = getDomainConfig(domain).baseUrl;
-    // Partner responses may use UUIDs even when read_thread received a numeric ID.
-    const route = /^\/api\/partner\/threads\/[\da-f-]+\/messages\/[\da-f-]+\/attachments\/\d+$/i;
-    if (!url.startsWith(base) || !route.test(url.slice(base.length))) {
-      throw new OlxError('Invalid Partner attachment URL.', 'INVALID_PARAMETERS');
-    }
+    validateThreadImageRequest(url, domain, remainingBytes);
     const maxBytes = Math.min(this.maxImageBytes, remainingBytes);
     const response = await this.requestText({
       url,
@@ -2317,7 +2329,7 @@ export class OlxHttpClient {
       headers,
       maxBytes,
       followRedirect: false,
-      enforcePublicIp: true,
+      // Partner attachments use the same proxy and DNS handling as authenticated thread reads.
       skipWafBreakerTrip: true,
       maxRetries: 0,
     });

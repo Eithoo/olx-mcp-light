@@ -149,6 +149,17 @@ describe('OlxHttpClient & Connection Pooling (Milestone 1)', () => {
       expect(mockRequester.mock.calls[0]![0].maxBytes).toBe(64);
     });
 
+    it('defaults to the configured per-image limit and rejects an invalid explicit budget', async () => {
+      mockRequester.mockResolvedValueOnce({
+        statusCode: 200, body: '', rawBody: Buffer.from('ffd8ff', 'hex'),
+        headers: { 'content-type': 'image/jpeg' },
+      });
+      await client.fetchThreadImage(url, 'olx.pl', {});
+      expect(mockRequester.mock.calls[0]![0].maxBytes).toBe(64);
+      await expect(client.fetchThreadImage(url, 'olx.pl', {}, 0)).rejects.toThrow('budget');
+      expect(mockRequester).toHaveBeenCalledTimes(1);
+    });
+
     it('rejects mismatched MIME types and signatures', async () => {
       mockRequester.mockResolvedValueOnce({
         statusCode: 200, body: '', rawBody: Buffer.from('ffd8ff', 'hex'),

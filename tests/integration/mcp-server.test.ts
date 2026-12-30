@@ -6,6 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OlxError } from '../../src/http/errors.js';
 import type { HttpRequester } from '../../src/http/client.js';
 import {
   buildServerInstructions,
@@ -97,11 +98,11 @@ describe('MCP Server Integration Tests', () => {
       });
     });
 
-    function read(urls: string[], options: Record<string, unknown> = {}) {
+    function read(urls: string[], options: Record<string, unknown> = {}, id = 'm1') {
       mockRequester.mockResolvedValueOnce({
         statusCode: 200, headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ data: [{
-          id: 'm1', thread_id: '123', type: 'interlocutor', text: '',
+          id, thread_id: '123', type: 'interlocutor', text: '',
           attachments: urls.map((url) => ({ url })),
         }] }),
       });
@@ -123,9 +124,13 @@ describe('MCP Server Integration Tests', () => {
         { type: 'image', data: jpeg.toString('base64'), mimeType: 'image/jpeg' },
       ]);
       expect(mockRequester).toHaveBeenCalledTimes(2);
+      expect(mockRequester.mock.calls[1]![0].enforcePublicIp).toBeUndefined();
       expect(mockRequester.mock.calls[1]![0]).toMatchObject({
-        url, followRedirect: false, enforcePublicIp: true,
-        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+        url, followRedirect: false,
+        headers: expect.objectContaining({
+          Authorization: 'Bearer test-token',
+          Referer: 'https://www.olx.pl/',
+        }),
       });
     });
 
@@ -207,6 +212,39 @@ describe('MCP Server Integration Tests', () => {
         { type: 'text' }, { text: `Message m1, attachment 1: image downloads stopped (${reason})` },
       ]);
       expect(mockRequester).toHaveBeenCalledTimes(2);
+    });
+
+    it('uses the page position for missing IDs and logs only safe failure metadata', async () => {
+      const debug = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      vi.stubEnv('OLX_LOG_LEVEL', 'debug');
+      try {
+        const pending = read([url], { include_images: true }, '');
+        mockRequester.mockResolvedValueOnce({ statusCode: 404, headers: {}, body: 'private' });
+        const result = await pending;
+        expect(result.content).toMatchObject([
+          { type: 'text' }, { text: 'Message #1, attachment 1: image unavailable' },
+        ]);
+        const line = debug.mock.calls.map(([chunk]) => String(chunk))
+          .find((text) => text.includes('Thread image download failed'));
+        expect(line).toContain('OLX_API_ERROR');
+        expect(line).toContain('404');
+        expect(line).not.toContain(url);
+        expect(line).not.toContain('private');
+      } finally {
+        debug.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it.each([
+      new OlxError('Destroyed', 'OLX_HTTP_DESTROYED'),
+      Object.assign(new Error('Cancelled'), { name: 'AbortError' }),
+    ])('propagates %s and stops further downloads', async (error) => {
+      const download = vi.spyOn(serverContext.messagingService, 'getThreadImage')
+        .mockRejectedValue(error);
+      const result = await read([url, url], { include_images: true });
+      expect(result.isError).toBe(true);
+      expect(download).toHaveBeenCalledTimes(1);
     });
 
     it('rejects invalid limits before requesting a thread', async () => {

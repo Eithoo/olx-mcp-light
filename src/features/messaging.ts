@@ -11,7 +11,11 @@ import crypto from 'node:crypto';
 import { AdapterRegistry } from '../adapters/base.js';
 import type { AuthManager } from '../auth/manager.js';
 import { DEFAULT_DOMAIN, getDomainConfig, type OlxDomain } from '../config/domains.js';
-import type { OlxHttpClient } from '../http/client.js';
+import {
+  validateThreadImageRequest,
+  type FetchedImageResult,
+  type OlxHttpClient,
+} from '../http/client.js';
 import { OlxApiError, OlxAuthError, OlxError } from '../http/errors.js';
 import type {
   PartnerMessage,
@@ -478,7 +482,12 @@ export class MessagingService {
   }
 
   /** Load an attachment using the same session and API version as Partner messages. */
-  public async getThreadImage(url: string, domain: OlxDomain, remainingBytes: number) {
+  public async getThreadImage(
+    url: string,
+    domain: OlxDomain,
+    remainingBytes: number
+  ): Promise<FetchedImageResult> {
+    validateThreadImageRequest(url, domain, remainingBytes);
     return this.authManager.withAuth(domain, (token) => {
       const headers = {
         Authorization: `Bearer ${token}`,

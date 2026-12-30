@@ -207,7 +207,7 @@ npm install
 # Step 2: Compile TypeScript into self-contained ESM bundle (dist/index.js)
 npm run build
 
-# Step 3: Run full automated test suite (894 unit & integration tests across 32 files: 892 offline + 2 opt-in live)
+# Step 3: Run full automated test suite (903 unit & integration tests across 32 files: 901 offline + 2 opt-in live)
 npm test
 
 # Step 4: Verify live smoke test with real network call (zero-browser)
@@ -216,7 +216,7 @@ npm run demo:scanner
 
 ### Verification Criteria
 * `dist/index.js` exists and is non-empty.
-* `npm test` reports all 32 test files passing (`892` offline tests passed + `2` opt-in live smoke tests skipped by default, `894` total).
+* `npm test` reports all 32 test files passing (`901` offline tests passed + `2` opt-in live smoke tests skipped by default, `903` total).
 * `npm run demo:scanner` successfully outputs organic matches from `olx.pl` with < 1s latency.
 
 ### Local Build Client Config (`node dist/index.js`)
