@@ -55,7 +55,8 @@ export interface SearchListingsParams<TDomain extends string = OlxDomain> {
   /**
    * Optional ISO 4217 currency code (e.g. `'PLN'`, `'EUR'`) in which `minPrice` and `maxPrice`
    * are specified. Applied directly when the marketplace uses the same currency, or converted
-   * and rounded up (`Math.ceil`) to the marketplace's local currency otherwise.
+   * to the marketplace's local currency with floor/ceiling rounding (`Math.floor` for `minPrice`,
+   * `Math.ceil` for `maxPrice`) otherwise.
    */
   currency?: string;
   /**
@@ -125,7 +126,7 @@ export interface ConvertedPriceFilter {
   originalMaxPrice?: number;
   /** ISO 4217 currency code chosen by the user (e.g. `'PLN'`). */
   originalCurrency: string;
-  /** Effective minimum price sent to the target marketplace in `targetCurrency`. */
+  /** Effective minimum price sent to the target marketplace in `targetCurrency` (rounded down via `Math.floor` if converted). */
   effectiveMinPrice?: number;
   /** Effective maximum price sent to the target marketplace in `targetCurrency` (rounded up via `Math.ceil` if converted). */
   effectiveMaxPrice?: number;

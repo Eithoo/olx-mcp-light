@@ -204,7 +204,7 @@ Only needed if you want to log in or manage credentials for Account Tools above 
 
 ### 5. Unified Cross-Market Currency Normalization
 - Specify target output currency via `currency: "PLN"` (or `"EUR"`, `"USD"`, `"RON"`, etc.).
-- Direct matches keep native amounts; cross-currency offers are converted using reference rates with ceiling rounding (`Math.ceil`) to ensure strict budget caps.
+- Direct matches keep native amounts; cross-currency filters and prices use reference rates with floor/ceiling rounding (`Math.floor` for `min_price`, `Math.ceil` for `max_price` and converted display amounts) to avoid missing valid matches while enforcing strict budget caps.
 - Output models include `convertedAmount`, `targetCurrency`, and `isConverted: true` for downstream financial analysis.
 
 ---

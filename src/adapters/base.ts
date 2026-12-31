@@ -155,8 +155,8 @@ export class AdapterRegistry {
   /**
    * Executes a concurrent search across multiple OLX countries/regions (or all 9 marketplaces),
    * automatically converting `minPrice` and `maxPrice` from the user's chosen currency into each
-   * country's local currency (applied directly when currencies match, or rounded up via `Math.ceil`
-   * when converted).
+   * country's local currency (applied directly when currencies match, or rounded down via
+   * `Math.floor` for `minPrice` and up via `Math.ceil` for `maxPrice` when converted).
    */
   public async searchMultiRegion(
     params: MultiRegionSearchParams
