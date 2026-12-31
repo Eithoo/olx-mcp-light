@@ -295,9 +295,11 @@ describe('MCP Server Integration Tests', () => {
       for (const tool of response.tools) {
         expect(tool.description).toBeDefined();
         expect(tool.description?.length).toBeGreaterThan(10);
+        expect(tool.description).toMatch(/\bOLX\b|olx-mcp-light/i);
         expect(tool.inputSchema).toBeDefined();
         expect(tool.annotations).toBeDefined();
       }
+      expect(descriptionsByName.get('read_thread')).toMatch(/OLX chat conversation thread/i);
 
       const prefixedBasic = buildServerInstructions('basic', 'olx_');
       expect(prefixedBasic).toContain('olx_search_listings_basic');
@@ -398,7 +400,10 @@ describe('MCP Server Integration Tests', () => {
         expect(toolNames).toEqual(['search_listings_basic', 'get_listing_details']);
         for (const tool of response.tools) {
           expect(tool.description?.startsWith('[No login required]')).toBe(true);
+          expect(tool.description).toMatch(/\bOLX\b|olx-mcp-light/i);
         }
+        const basicSearchTool = response.tools.find((t) => t.name === 'search_listings_basic');
+        expect(basicSearchTool?.description).not.toMatch(/\bsearch_listings\b(?!_basic)/);
       } finally {
         await basicClient.close().catch(() => undefined);
         await basicContext.server.close().catch(() => undefined);

@@ -75,7 +75,7 @@ export function registerMessagingTools(
     {
       title: 'Read Thread',
       description:
-        '[Requires login] Read chronological messages and optionally include Partner attachment images.',
+        '[Requires login] Read chronological messages within a specific OLX chat conversation thread, and optionally include Partner attachment images.',
       inputSchema: {
         thread_id: z
           .string()
@@ -107,7 +107,7 @@ export function registerMessagingTools(
           .optional()
           .default(false)
           .describe(
-            'Include same-market Partner images as MCP image blocks. Skip U2U chat and external URLs.'
+            'Include same-market Partner images as MCP image blocks (skips U2U chat and external URLs).'
           ),
         max_images: z
           .number()

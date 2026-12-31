@@ -1238,12 +1238,16 @@ export function registerSearchTools(
   const mode = options.mode ?? 'full';
   const prefix = normalizeToolPrefix(options.toolPrefix);
 
+  const basicSearchDescription =
+    mode === 'full'
+      ? `[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), category, and location. Returns a compact listing summary (~80% fewer output tokens than ${prefix}search_listings). Prefer one queries[] batch with per_query_limit when mixing broad and niche queries (bounded single-pass ceiling: offset + limit <= 50 per sub-query); use ${prefix}search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.`
+      : '[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), category, and location. Returns a compact listing summary. Prefer one queries[] batch with per_query_limit when mixing broad and niche queries (bounded single-pass ceiling: offset + limit <= 50 per sub-query).';
+
   server.registerTool(
     `${prefix}search_listings_basic`,
     {
       title: 'Search Listings (Basic)',
-      description:
-        '[No login required] Fast, token-efficient basic OLX search by keyword, country, price range (with automatic cross-currency conversion when currency is specified), and location. Returns a compact listing summary (~80% fewer output tokens than search_listings). Prefer one queries[] batch with per_query_limit when mixing broad and niche queries (bounded single-pass ceiling: offset + limit <= 50 per sub-query); use search_listings only when advanced filters (multi-country, condition, radius, seller_type, exclude_promoted, title_only, or images) are needed.',
+      description: basicSearchDescription,
       inputSchema: {
       query: z
         .string()
@@ -1428,7 +1432,7 @@ export function registerSearchTools(
         .string()
         .optional()
         .describe(
-          'Optional ISO 4217 currency code (e.g. "PLN", "EUR", "RON", "BGN", "UAH", "KZT", "UZS", "INR", "IDR", "USD") for min_price and max_price. Applied directly where that currency is used, and converted (rounded up via Math.ceil) in other countries.'
+          'Optional ISO 4217 currency code (e.g. "PLN", "EUR", "RON", "BGN", "UAH", "KZT", "UZS", "INR", "IDR", "USD") for min_price and max_price. Applied directly where that currency is used, and converted with floor/ceiling rounding (min_price down via Math.floor, max_price up via Math.ceil) in other countries.'
         ),
       include_details: z
         .boolean()
