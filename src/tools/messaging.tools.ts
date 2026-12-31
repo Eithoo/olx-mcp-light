@@ -34,8 +34,7 @@ export function registerMessagingTools(
     `${prefix}list_messages`,
     {
       title: 'List Messages',
-      description:
-        '[Requires login] List direct message conversation threads and unread counts for the authenticated OLX user. Note: on buyer-initiated threads where OLX Partner API does not expose seller metadata, interlocutorId/interlocutorName may be omitted (use listingId with get_listing_details to inspect seller info).',
+      description: `[Requires login] List direct message conversation threads and unread counts for the authenticated OLX user. Note: on buyer-initiated threads where OLX Partner API does not expose seller metadata, interlocutorId/interlocutorName may be omitted (use listingId with ${prefix}get_listing_details to inspect seller info).`,
       inputSchema: {
         domain: z
           .string()
@@ -81,7 +80,7 @@ export function registerMessagingTools(
           .string()
           .min(1)
           .describe(
-            'Conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (returned by send_message with listing_id)'
+            `Conversation thread ID — accepts either a Partner API numeric thread ID (from ${prefix}list_messages) or a U2U conversation UUID (returned by ${prefix}send_message with listing_id)`
           ),
         domain: z
           .string()
@@ -193,7 +192,7 @@ export function registerMessagingTools(
           .min(1)
           .optional()
           .describe(
-            'Existing conversation thread ID — accepts either a Partner API numeric thread ID (from list_messages) or a U2U conversation UUID (provide either thread_id or listing_id)'
+            `Existing conversation thread ID — accepts either a Partner API numeric thread ID (from ${prefix}list_messages) or a U2U conversation UUID (provide either thread_id or listing_id)`
           ),
         listing_id: z
           .string()

@@ -56,7 +56,7 @@ export const checkHealthToolParameters = {
     .optional()
     .default(DEFAULT_DOMAIN)
     .describe(
-      'Target OLX marketplace domain or country code/name for network probe (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+      'Target OLX marketplace domain or country code/name for the network probe and preferred auto-refresh status (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
     ),
 };
 
@@ -140,7 +140,7 @@ export interface HealthCheckReport {
 export interface HealthCheckOptions {
   /** Whether to execute a 3-second live upstream reachability ping. Defaults to false. */
   readonly probeNetwork?: boolean;
-  /** Target domain for the live reachability probe (e.g. 'olx.pl', 'PL', 'Romania'). */
+  /** Target domain for the live reachability probe and preferred auto-refresh summary (e.g. 'olx.pl', 'PL', 'Romania'). */
   readonly domain?: string;
   /** Server tool mode profile. Defaults to resolved process.env.OLX_TOOL_MODE or 'full'. */
   readonly toolMode?: OlxToolMode;

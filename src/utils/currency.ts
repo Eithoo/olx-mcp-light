@@ -9,8 +9,8 @@
  * 1. If the target marketplace uses the same currency as the user's filter currency
  *    (e.g. `PLN` -> `PLN` on `olx.pl`), the filter value is applied directly without modification.
  * 2. If the target marketplace uses a different currency (e.g. `PLN` -> `EUR` on `olx.pt`),
- *    the price is converted to the marketplace's local currency and rounded UP to the
- *    next full integer value (`Math.ceil`).
+ *    `minPrice` is converted and rounded DOWN (`Math.floor`), while `maxPrice` and converted
+ *    display prices are rounded UP (`Math.ceil`) to full integer values.
  */
 
 import { OlxError } from '../http/errors.js';

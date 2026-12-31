@@ -121,6 +121,27 @@ describe('Multi-Platform & Library Composability (PR 3)', () => {
           expect(names).toContain(`olx_${baseName}`);
         }
 
+        const toolsByName = new Map(listed.tools.map((tool) => [tool.name, tool]));
+        expect(toolsByName.get('olx_search_listings_basic')?.description).toContain(
+          'olx_search_listings'
+        );
+        expect(toolsByName.get('olx_list_messages')?.description).toContain(
+          'olx_get_listing_details'
+        );
+        const readThreadProps = (
+          toolsByName.get('olx_read_thread')?.inputSchema as {
+            properties?: Record<string, { description?: string }>;
+          }
+        )?.properties;
+        expect(readThreadProps?.thread_id?.description).toContain('olx_list_messages');
+        expect(readThreadProps?.thread_id?.description).toContain('olx_send_message');
+        const sendMessageProps = (
+          toolsByName.get('olx_send_message')?.inputSchema as {
+            properties?: Record<string, { description?: string }>;
+          }
+        )?.properties;
+        expect(sendMessageProps?.thread_id?.description).toContain('olx_list_messages');
+
         mockRequester.mockResolvedValueOnce({
           statusCode: 200,
           headers: { 'content-type': 'application/json' },

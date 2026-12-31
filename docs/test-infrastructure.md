@@ -42,7 +42,7 @@ The automated test suite is structured across four distinct verification tiers:
 - Case-insensitivity: Keyword filtering matches uppercase, lowercase, mixed case terms identically.
 - Diacritic insensitivity & transliteration: Polish diacritics (`ą, ć, ę, ł, ń, ó, ś, ź, ż`), Romanian comma-below / cedilla (`ă, â, î, ș/ş, ț/ţ`), Portuguese accents (`ã, á, ç, é, ô`), and Cyrillic variants.
 - Missing / null fields: Filtering resilience when listing descriptions are null, undefined, or empty strings.
-- Currency edge values: Free offers (`amount: null`, `free: true`), barter offers (`exchange: true`), zero price (`0 PLN`), and large amounts (`> 1,000,000 PLN`) with ceiling rounding (`Math.ceil`).
+- Currency edge values: Free offers (`amount: null`, `free: true`), barter offers (`exchange: true`), zero price (`0 PLN`), and large amounts (`> 1,000,000 PLN`) with floor/ceiling rounding (`Math.floor` for `min_price`, `Math.ceil` for `max_price` and converted display amounts).
 
 ### Tier 3: Fault Injection & Resilience
 - Network drop simulation: Mocking socket disconnects (`ECONNRESET`, `ETIMEDOUT`) and validating retry count, delay progression, and final error propagation.

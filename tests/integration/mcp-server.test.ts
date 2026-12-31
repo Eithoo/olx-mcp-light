@@ -403,7 +403,7 @@ describe('MCP Server Integration Tests', () => {
           expect(tool.description).toMatch(/\bOLX\b|olx-mcp-light/i);
         }
         const basicSearchTool = response.tools.find((t) => t.name === 'search_listings_basic');
-        expect(basicSearchTool?.description).not.toMatch(/\bsearch_listings\b(?!_basic)/);
+        expect(basicSearchTool?.description).not.toMatch(/search_listings(?!_basic)/);
       } finally {
         await basicClient.close().catch(() => undefined);
         await basicContext.server.close().catch(() => undefined);

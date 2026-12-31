@@ -1654,7 +1654,7 @@ export function registerSearchTools(
           .string()
           .default(DEFAULT_DOMAIN)
           .describe(
-            'OLX marketplace domain (e.g. "olx.pl", "olx.pt") or country code/name (e.g. "PL", "Portugal", default: olx.pl)'
+            'OLX marketplace domain (e.g. "olx.pl", "olx.pt") or country code/name (e.g. "PL", "Portugal", default: olx.pl; ignored when listing_id is a full OLX URL)'
           ),
         include_images: z
           .boolean()
@@ -1713,7 +1713,7 @@ export function registerSearchTools(
       {
         title: 'Get Seller Listings',
         description:
-          '[No login required] Retrieve all active listings published by a specific seller on OLX.',
+          '[No login required] Retrieve paginated active listings published by a specific seller on OLX.',
         inputSchema: {
           user_id: z
             .union([z.string().trim().min(1), z.number().int().positive()])
