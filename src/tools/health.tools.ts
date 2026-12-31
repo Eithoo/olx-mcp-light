@@ -55,7 +55,9 @@ export const checkHealthToolParameters = {
     .string()
     .optional()
     .default(DEFAULT_DOMAIN)
-    .describe('Target domain for network probe'),
+    .describe(
+      'Target OLX marketplace domain or country code/name for network probe (e.g. "olx.pl", "PL", "Romania", default: olx.pl)'
+    ),
 };
 
 /**
